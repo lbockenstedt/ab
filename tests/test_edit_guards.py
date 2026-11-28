@@ -204,3 +204,111 @@ def test_fleet_owned_reason_needs_every_edit_skipped_and_covers_absent_files(tmp
     ok, _, _ = fix_engine.parse_and_apply(json.dumps({"confidence": 0.9, "edits": [gone, miss]}), str(tmp_path),
                                           feedback_out=fb, repo_full_name="o/pxmx")
     assert not ok and fb["last_reason"] == "edit_anchor_miss"
+
+
+def _fleet_repo(tmp_path):
+    """Make a fleet checkout (lm's marker in fleet-rules.md) holding one own file, app.py."""
+    (tmp_path / ".github").mkdir()
+    (tmp_path / ".github" / "fleet-rules.md").write_text("Edit ONLY lm/.github/fleet-rules.md\n")
+    (tmp_path / "app.py").write_text("x = 1\n")
+    return tmp_path
+
+
+def test_stub_edit_beside_a_fleet_owned_fixes_entry_reports_fleet_owned(tmp_path):
+    """An edit stub for a file also listed in fixes is one target, so a skipped synced fixes entry gives fleet_owned_file."""
+    import json
+    _fleet_repo(tmp_path)
+    path = ".claude/skills/s/SKILL.md"
+    data = {"confidence": 0.9, "edits": [{"file": path}], "fixes": {path: "new\n"}}
+    fb = {}
+    ok, _, _ = fix_engine.parse_and_apply(json.dumps(data), str(tmp_path), feedback_out=fb, repo_full_name="o/pxmx")
+    assert not ok and fb["last_reason"] == "fleet_owned_file"
+
+
+def test_repo_prefixed_absent_synced_path_with_empty_search_is_skipped(tmp_path):
+    """A repo-prefixed new synced path with an empty search is skipped as fleet-owned; the repo's own edit still applies."""
+    import json
+    _fleet_repo(tmp_path)
+    edits = [{"file": "pxmx/.claude/skills/new/SKILL.md", "search": "", "replace": "b"},
+             {"file": "app.py", "search": "x = 1", "replace": "x = 2"}]
+    ok, applied, _ = fix_engine.parse_and_apply(json.dumps({"confidence": 0.9, "edits": edits}), str(tmp_path),
+                                                repo_full_name="o/pxmx")
+    assert ok and set(applied) == {"app.py"}
+    assert not (tmp_path / ".claude").exists() and not (tmp_path / "pxmx").exists()
+
+
+def test_whole_file_fix_of_a_synced_file_is_refused(tmp_path):
+    """A fixes-only whole-file rewrite of a synced file applies nothing, reports fleet_owned_file and leaves the file."""
+    import json
+    _fleet_repo(tmp_path)
+    fb = {}
+    ok, _, _ = fix_engine.parse_and_apply(json.dumps({"confidence": 0.9, "fixes": {".github/fleet-rules.md": "x\n"}}),
+                                          str(tmp_path), feedback_out=fb, repo_full_name="o/pxmx")
+    assert not ok and fb["last_reason"] == "fleet_owned_file"
+    assert (tmp_path / ".github" / "fleet-rules.md").read_text().startswith("Edit ONLY")
+
+
+def test_whole_file_fix_applies_the_own_file_beside_a_synced_one(tmp_path):
+    """In one fixes dict the synced file is skipped and the repo's own file is written."""
+    import json
+    _fleet_repo(tmp_path)
+    fixes = {".github/fleet-rules.md": "x\n", "app.py": "x = 2\n"}
+    ok, applied, _ = fix_engine.parse_and_apply(json.dumps({"confidence": 0.9, "fixes": fixes}), str(tmp_path),
+                                                repo_full_name="o/pxmx")
+    assert ok and set(applied) == {"app.py"} and (tmp_path / "app.py").read_text().strip() == "x = 2"
+    assert (tmp_path / ".github" / "fleet-rules.md").read_text().startswith("Edit ONLY")
+
+
+def test_extra_prefix_cannot_reach_a_synced_file_that_exists(tmp_path):
+    """'pxmx/sub/.github/fleet-rules.md' resolves to the existing synced file, so the guard refuses it."""
+    import json
+    (tmp_path / ".github").mkdir()
+    (tmp_path / ".github" / "fleet-rules.md").write_text("a\nEdit ONLY lm/.github/fleet-rules.md\n")
+    edit = {"file": "pxmx/sub/.github/fleet-rules.md", "search": "a\n", "replace": "b\n"}
+    fb = {}
+    ok, _, _ = fix_engine.parse_and_apply(json.dumps({"confidence": 0.9, "edits": [edit]}), str(tmp_path),
+                                          feedback_out=fb, repo_full_name="o/pxmx")
+    assert not ok and fb["last_reason"] == "fleet_owned_file"
+    assert (tmp_path / ".github" / "fleet-rules.md").read_text().startswith("a\n")
+
+
+def test_full_file_fix_is_checked_on_the_path_it_writes(tmp_path):
+    """A whole-file fix whose odd prefix resolves to the repo's own agent but writes inside synced agents/ is refused."""
+    import json
+    d = tmp_path / ".github" / "agents"
+    d.mkdir(parents=True)
+    (tmp_path / ".github" / "fleet-rules.md").write_text("Edit ONLY lm/.github/fleet-rules.md\n")
+    (d / "pxmx-owner.agent.md").write_text("own\n")
+    path = ".github/agents/sub/.github/agents/pxmx-owner.agent.md"
+    fb = {}
+    ok, _, _ = fix_engine.parse_and_apply(json.dumps({"confidence": 0.9, "fixes": {path: "x\n"}}), str(tmp_path),
+                                          feedback_out=fb, repo_full_name="o/pxmx")
+    assert not ok and not (d / "sub").exists()
+
+
+def test_in_repo_symlink_cannot_reach_a_synced_file(tmp_path):
+    """An alias symlinked to the repo root must not let an edit or whole-file fix write a synced file."""
+    import json
+    import os
+    (tmp_path / ".github").mkdir()
+    rules = tmp_path / ".github" / "fleet-rules.md"
+    rules.write_text("a\nEdit ONLY lm/.github/fleet-rules.md\n")
+    os.symlink(".", tmp_path / "alias")
+    for body in ({"edits": [{"file": "pxmx/alias/.github/fleet-rules.md", "search": "a\n", "replace": "b\n"}]},
+                 {"edits": [{"file": "alias/.github/fleet-rules.md", "search": "a\n", "replace": "b\n"}]},
+                 {"fixes": {"alias/.github/fleet-rules.md": "zzz\n"}}):
+        ok, _, _ = fix_engine.parse_and_apply(json.dumps(dict(body, confidence=0.9)), str(tmp_path),
+                                              repo_full_name="o/pxmx")
+        assert not ok and rules.read_text().startswith("a\n")
+
+
+def test_malformed_file_value_beside_a_synced_fix_still_reports_fleet_owned(tmp_path):
+    """A list-valued file in an edit is ignored; it must not crash the reason selection."""
+    import json
+    (tmp_path / ".github").mkdir()
+    (tmp_path / ".github" / "fleet-rules.md").write_text("Edit ONLY lm/.github/fleet-rules.md\n")
+    body = {"confidence": 0.9, "edits": [{"file": ["x"], "search": "a", "replace": "b"}],
+            "fixes": {".github/fleet-rules.md": "zzz\n"}}
+    fb = {}
+    ok, _, _ = fix_engine.parse_and_apply(json.dumps(body), str(tmp_path), feedback_out=fb, repo_full_name="o/pxmx")
+    assert not ok and fb["last_reason"] == "fleet_owned_file"
