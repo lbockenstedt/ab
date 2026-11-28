@@ -130,3 +130,77 @@ def test_coder_gets_a_capped_issue_but_rules_after_it_stay_whole(monkeypatch):
     assert got.endswith("\n\nRULES-TAIL") and len(got) < 12200 and got.startswith("I" * 12000)
     assert fix_engine._fix_body_for_coder("other", issue) == "other"
     assert fix_engine._fix_body_for_coder("short\n\nTAIL", "short") == "short\n\nTAIL"
+
+
+def test_fleet_synced_files_are_skipped_outside_lm_only():
+    """Files lm syncs in are not editable in another repo; lm itself, the repo's own agent and AGENTS.md are."""
+    f = fix_engine._fleet_synced_path
+    assert f("o/pxmx", ".claude/skills/add-webui-view/SKILL.md") and f("o/pxmx", ".github/fleet-rules.md")
+    assert f("o/pxmx", ".github/hooks/x.py") and f("o/pxmx", "./.github/agents/a.agent.md")
+    assert not f("o/lm", ".claude/skills/add-webui-view/SKILL.md")
+    assert not f("o/pxmx", ".github/agents/pxmx-owner.agent.md") and not f("o/pxmx", "AGENTS.md")
+    assert not f("o/pxmx", "src/app.py") and not f(None, ".github/fleet-rules.md")
+
+
+def test_edit_to_a_synced_file_is_skipped_and_reported_as_fleet_owned(tmp_path):
+    """A fix touching only a synced file applies nothing and reports fleet_owned_file; a real edit beside it still applies."""
+    import json
+    (tmp_path / ".github").mkdir()
+    (tmp_path / ".github" / "fleet-rules.md").write_text("a\nEdit ONLY lm/.github/fleet-rules.md\n")
+    (tmp_path / "app.py").write_text("x = 1\n")
+    synced = {"file": ".github/fleet-rules.md", "search": "a\n", "replace": "b\n"}
+    fb = {}
+    ok, applied, _ = fix_engine.parse_and_apply(json.dumps({"confidence": 0.9, "edits": [synced]}), str(tmp_path),
+                                                feedback_out=fb, repo_full_name="o/pxmx")
+    assert not ok and fb["last_reason"] == "fleet_owned_file" and (tmp_path / ".github" / "fleet-rules.md").read_text().startswith("a\n")
+    fb = {}
+    ok, applied, _ = fix_engine.parse_and_apply(json.dumps({"confidence": 0.9, "edits": [
+        synced, {"file": "app.py", "search": "x = 1", "replace": "x = 2"}]}), str(tmp_path),
+        feedback_out=fb, repo_full_name="o/pxmx")
+    assert ok and set(applied) == {"app.py"} and fb["last_failures"]
+    fb = {}
+    ok, _, _ = fix_engine.parse_and_apply(json.dumps({"confidence": 0.9, "edits": [synced]}), str(tmp_path),
+                                          feedback_out=fb, repo_full_name="o/lm")
+    assert ok
+
+
+def test_guard_does_not_apply_to_a_non_fleet_checkout(tmp_path):
+    """A repo whose .github/fleet-rules.md lacks lm's marker (or has none) is not synced, so its own agent files stay editable."""
+    import json
+    (tmp_path / ".github" / "agents").mkdir(parents=True)
+    (tmp_path / ".github" / "agents" / "a.agent.md").write_text("old\n")
+    edit = {"file": ".github/agents/a.agent.md", "search": "old", "replace": "new"}
+    ok, applied, _ = fix_engine.parse_and_apply(json.dumps({"confidence": 0.9, "edits": [edit]}), str(tmp_path),
+                                                repo_full_name="o/other")
+    assert ok and set(applied) == {".github/agents/a.agent.md"}
+
+
+def test_empty_anchor_on_a_synced_file_does_not_block_the_repos_own_edit(tmp_path):
+    """An empty-search edit to a synced file is skipped as fleet-owned, so the valid edit beside it still applies."""
+    import json
+    (tmp_path / ".github").mkdir()
+    (tmp_path / ".github" / "fleet-rules.md").write_text("Edit ONLY lm/.github/fleet-rules.md\n")
+    (tmp_path / "app.py").write_text("x = 1\n")
+    edits = [{"file": ".github/fleet-rules.md", "search": "", "replace": "b"},
+             {"file": "app.py", "search": "x = 1", "replace": "x = 2"}]
+    ok, applied, _ = fix_engine.parse_and_apply(json.dumps({"confidence": 0.9, "edits": edits}), str(tmp_path),
+                                                repo_full_name="o/pxmx")
+    assert ok and set(applied) == {"app.py"}
+
+
+def test_fleet_owned_reason_needs_every_edit_skipped_and_covers_absent_files(tmp_path):
+    """A synced file absent from the checkout still reports fleet_owned_file; a missed repo-own edit beside it does not."""
+    import json
+    (tmp_path / ".github").mkdir()
+    (tmp_path / ".github" / "fleet-rules.md").write_text("Edit ONLY lm/.github/fleet-rules.md\n")
+    (tmp_path / "app.py").write_text("x = 1\n")
+    gone = {"file": ".claude/skills/s/SKILL.md", "search": "a", "replace": "b"}
+    fb = {}
+    ok, _, _ = fix_engine.parse_and_apply(json.dumps({"confidence": 0.9, "edits": [gone]}), str(tmp_path),
+                                          feedback_out=fb, repo_full_name="o/pxmx")
+    assert not ok and fb["last_reason"] == "fleet_owned_file"
+    miss = {"file": "app.py", "search": "nope", "replace": "b"}
+    fb = {}
+    ok, _, _ = fix_engine.parse_and_apply(json.dumps({"confidence": 0.9, "edits": [gone, miss]}), str(tmp_path),
+                                          feedback_out=fb, repo_full_name="o/pxmx")
+    assert not ok and fb["last_reason"] == "edit_anchor_miss"
