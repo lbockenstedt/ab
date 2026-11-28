@@ -1733,7 +1733,7 @@ _OPERATIONAL_FAULT = re.compile(
     r"|name resolution|could not resolve|\b40[13]\b|forbidden|unauthori[sz]ed|oauth"
     r"|certificate|let'?s encrypt|renew(?:al)? failed|curl: \(28\)"
     r"|ssh connection|ssh: connect|\bssh\b.{0,60}\bfailed|authentication failed"
-    r"|disk is nearly full|memory is nearly full",
+    r"|disk is nearly full|memory is nearly full|out of contact",
     re.I)
 OPS_ALERT_LABEL = "ops-alert"
 
@@ -1745,18 +1745,25 @@ _PERFORMANCE_FINDING = re.compile(
     r"Health check: (?:slow (?:command|page) |\S+ keeps timing out|\S+ is called very often)", re.I)
 
 
+# Commands and pages that are slow by design (a model install or load, a self-update,
+# a backup): a slow-command finding on one is not a code bug, so it is ops, not a fix.
+_BY_DESIGN_SLOW = re.compile(
+    r"Health check: slow (?:command (?:LLM_(?:PREPARE|ACTIVATE|INSTALL|DOWNLOAD|LOAD)\b"
+    r"|\S*_(?:UPDATE|UPGRADE|INSTALL|BACKUP|RESTORE)\b)|page \S+ /setup/update\b)", re.I)
+
 _SLOWNESS = re.compile(r"time[sd]?[ -]?out|timing out|curl: \(28\)", re.I)
 
 
 def is_performance_finding(title):
     """True when an escalation's title is a health-check performance finding."""
-    return bool(_PERFORMANCE_FINDING.search(title or ""))
+    return bool(_PERFORMANCE_FINDING.search(title or "")) and not _BY_DESIGN_SLOW.search(title or "")
 
 
 def is_operational_fault(title):
     """True when an escalation's title names an environment fault (see
     _OPERATIONAL_FAULT) and is not a performance finding."""
-    return not is_performance_finding(title) and bool(_OPERATIONAL_FAULT.search(title or ""))
+    return (not is_performance_finding(title)
+            and bool(_OPERATIONAL_FAULT.search(title or "") or _BY_DESIGN_SLOW.search(title or "")))
 
 
 def escalation_is_operational(summary, log_slice, analysis, verdict):
@@ -1915,6 +1922,16 @@ def reclassify_ops_alerts(repo_obj):
     if moved:
         logger.info(f"{repo_obj.full_name}: performance findings moved from {OPS_ALERT_LABEL} "
                     f"to the fixer: {moved}")
+    # The other way: issues filed before these patterns existed sit in the fixer lane
+    # for findings that are slow by design or a spoke that is offline.
+    # Only AB's own log-detected issues: a person's issue stays in the fixer.
+    for issue in repo_obj.get_issues(labels=["automated-fix", "log-detected"], state="open"):
+        body = issue.body or ""
+        if _OPS_MARK in body or _OPS_SECTION in body or _NO_CHANGE_MARK in body:
+            continue  # already moved once: a person who sent it back keeps it in the fixer
+        if (_BY_DESIGN_SLOW.search(issue.title or "")
+                or re.search(r"\[spoke-alert\].* out of contact", issue.title or "")):
+            _mark_ops_alert(issue)
     return moved
 
 

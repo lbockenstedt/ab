@@ -75,7 +75,7 @@ def test_post_deploy_watch_lists_recent_commits_on_the_deployed_branch():
 
 
 _CONSTS = ("_OPERATIONAL_FAULT", "OPS_ALERT_LABEL", "_PERFORMANCE_FINDING", "_ESCALATION_HEADER",
-           "_OPS_SECTION", "_OPS_MARK", "_SLOWNESS")
+           "_OPS_SECTION", "_OPS_MARK", "_SLOWNESS", "_BY_DESIGN_SLOW", "_NO_CHANGE_MARK")
 
 
 def _fns(*names):
@@ -117,7 +117,12 @@ def test_operational_faults_are_recognised():
                   "Curl request failed for https://#: curl: (#) Connection timed out after # ms",
                   "HTTP error # for GET https://#/api/endpoint: 403 Forbidden",
                   "All OAuth# attempts failed",
-                  "Let's Encrypt certificate renewal failed"):
+                  "Let's Encrypt certificate renewal failed",
+                  "[spoke-alert] cs-spoke-simulation (#) out of contact #s (error threshold #s",
+                  "Health check: slow command LLM_PREPARE on mipbe-ssplm-llm01-llm",
+                  "Health check: slow command LLM_ACTIVATE on mipbe-ssplm-llm01-llm",
+                  "Health check: slow command SPOKE_UPDATE on agent-dxp",
+                  "Health check: slow page POST /setup/update"):
         assert ops(title), title
 
 
@@ -367,8 +372,8 @@ def test_reclassify_moves_only_ab_filed_performance_findings():
         full_name = "o/lm"
 
         def get_issues(self, labels, state):
-            assert labels == ["ops-alert"] and state == "open"
-            return [slow, cert, by_hand, refused, no_change]
+            assert state == "open"
+            return [slow, cert, by_hand, refused, no_change] if labels == ["ops-alert"] else []
 
     assert _filer(None)["reclassify_ops_alerts"](Repo()) == [1]
     assert [lbl.name for lbl in slow.labels] == ["automated-fix"]
@@ -386,3 +391,48 @@ if __name__ == "__main__":
             else:
                 fn()
     print("ok")
+
+
+def test_reclassify_moves_by_design_findings_from_the_fixer_to_ops():
+    ns = _fns("reclassify_ops_alerts", "_mark_ops_alert", "escalation_is_operational", "is_operational_fault")
+    ns.update(logger=type("L", (), {"info": staticmethod(lambda *a, **k: None),
+                                    "warning": staticmethod(lambda *a, **k: None)})())
+
+    class Lbl:
+        """A GitHub label stand-in."""
+        def __init__(self, name):
+            self.name = name
+
+    class Issue:
+        """A GitHub issue stand-in that records label changes."""
+        def __init__(self, title):
+            self.title, self.body, self.labels, self.added = title, "", [Lbl("automated-fix")], []
+        def add_to_labels(self, n):
+            self.added.append(n)
+        def remove_from_labels(self, n):
+            self.labels = [x for x in self.labels if x.name != n]
+        def edit(self, **kw):
+            self.body = kw.get("body", self.body)
+
+    class Repo:
+        """A repo returning fixed issue lists per label."""
+        full_name = "o/r"
+        def __init__(self, issues):
+            self.issues = issues
+        def get_issues(self, labels, state):
+            return self.issues if "log-detected" in labels else []
+
+    slow = Issue("Hub log alert (hub): Health check: slow command LLM_PREPARE on x")
+    real = Issue("Hub log alert (nw): Health check: slow command NW_GET_DEVICE_INFO on y")
+    timeout = Issue("Hub log alert (hub): Request Timeout: [NETBOX_GET_DEVICES] after #s")
+    sent_back = Issue("Hub log alert (hub): Health check: slow command LLM_ACTIVATE on x")
+    sent_back.body = ns["_OPS_MARK"]
+    oc = Issue("[spoke-alert] cs-spoke-simulation (#) out of contact #s")
+    ns["reclassify_ops_alerts"](Repo([slow, real, timeout, sent_back, oc]))
+    assert sent_back.added == [] and "ops-alert" in oc.added
+    assert timeout.added == [] and [l.name for l in timeout.labels] == ["automated-fix"]
+    page = "Hub log alert (hub): Health check: slow page GET /api/other/update"
+    assert not ns["is_operational_fault"](page) and ns["is_performance_finding"](page)
+    assert ns["is_operational_fault"]("Health check: slow page POST /setup/update")
+    assert "ops-alert" in slow.added and not any(l.name == "automated-fix" for l in slow.labels)
+    assert real.added == [] and [l.name for l in real.labels] == ["automated-fix"]
