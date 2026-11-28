@@ -1,6 +1,6 @@
 """AI fix pipeline: issue analysis, sandboxed fix generation/application, verification, and per-issue orchestration (extracted from main.py)."""
 # Standard library and third-party modules used across the pipeline (git = GitPython).
-import base64, contextlib, dataclasses, fnmatch, git, json, os, re, requests, shutil, tempfile, threading, time, traceback
+import base64, contextlib, dataclasses, fnmatch, git, json, os, posixpath, re, requests, shutil, tempfile, threading, time, traceback
 from datetime import datetime, timedelta
 # PyGithub client and its API error type.
 from github import Github, GithubException
@@ -4307,6 +4307,7 @@ _FAILURE_LABELS = {
     "no_json":         "AI replied without a JSON object",
     "truncated_json":  "AI response was cut off mid-object",
     "edit_anchor_miss": "Edit search text did not match the file",
+    "fleet_owned_file": "Fix only touched files synced from lm",
     "no_edits":        "AI returned no edits",
     "unsafe_rewrite":  "Fix rejected as an unsafe/truncated rewrite",
     "unknown":         "No verified fix found",
@@ -5452,13 +5453,42 @@ def _syntax_regressed(rel_path, old_text, new_text):
         return False
 
 
-def parse_and_apply(content, repo_path, *, feedback_out=None):
+def _is_fleet_checkout(repo_root):
+    """Does this checkout carry lm's synced fleet-rules.md? Only then does lm sync files into it.
+
+    Same marker pr_remediate uses for PRs, read from the clone so no GitHub call is needed."""
+    from pr_remediate import _FLEET_RULES_MARKER
+    try:
+        with open(os.path.join(repo_root, ".github", "fleet-rules.md"), encoding="utf-8", errors="replace") as f:
+            return _FLEET_RULES_MARKER in f.read()
+    except OSError:
+        return False
+
+
+def _fleet_synced_path(repo_full_name, rel):
+    """Is rel a file lm syncs into this repo, so a fix to it here is overwritten by the next sync?
+
+    Uses pr_remediate's lists. Always False for lm itself (the source) and for a repo's own
+    <repo>-* agent or skill. AGENTS.md is not listed: only part of it is synced."""
+    name = (repo_full_name or "").rsplit("/", 1)[-1].lower()
+    if not name or name == "lm" or not isinstance(rel, str):
+        return False
+    from pr_remediate import _FLEET_OWNED_FILES, _FLEET_OWNED_DIRS
+    rel = posixpath.normpath(rel.replace("\\", "/"))
+    if rel in _FLEET_OWNED_FILES:
+        return True
+    return any(rel.startswith(d) and not rel[len(d):].lower().startswith(name + "-") for d in _FLEET_OWNED_DIRS)
+
+
+def parse_and_apply(content, repo_path, *, feedback_out=None, repo_full_name=None):
     """Parse a model's fix JSON (targeted edits or whole files) and apply it under repo_path.
     Return (ok, fixes, confidence); write diagnostics to optional caller-owned feedback_out.
+    repo_full_name, when given, skips edits to files lm syncs into that repo (_fleet_synced_path).
     """
     import re as _re, ast as _ast
     feedback = {} if feedback_out is None else feedback_out
     feedback["last_failures"] = []   # reset per call; read by the retry loop
+    feedback["fleet_owned"] = 0      # edits skipped as lm-synced files
     feedback["noop_edits"] = []      # edits skipped because they change nothing; read by the retry loop
     # Coarse reason for the LAST return, read by the retry loop so it can give
     # the model accurate feedback. "invalid_json" is NOT a catch-all: a valid
@@ -5617,6 +5647,8 @@ def parse_and_apply(content, repo_path, *, feedback_out=None):
         feedback["last_edits_total"] = len(edits) if isinstance(edits, list) else 0
         confidence = data.get("confidence", 0.0)
         repo_root = os.path.abspath(repo_path)
+        if repo_full_name and not _is_fleet_checkout(repo_root):
+            repo_full_name = None  # not a fleet repo: lm syncs nothing into it
         applied = {}
 
         # Validate empty anchors before any writes: otherwise a mixed batch can
@@ -5625,6 +5657,9 @@ def parse_and_apply(content, repo_path, *, feedback_out=None):
             for ed in edits:
                 if isinstance(ed, dict) and ed.get("search") == "":
                     filepath = ed.get("file") or ed.get("filepath") or ed.get("path")
+                    if repo_full_name and isinstance(filepath, str) and _fleet_synced_path(
+                            repo_full_name, _strip_repo_prefix(repo_root, filepath) or filepath):
+                        continue  # skipped later as fleet-owned; not an anchor failure
                     feedback["last_failures"].append(
                         f"{filepath}: search must be non-empty exact text from the file; "
                         "to create a new file, provide its full content under 'fixes'")
@@ -5663,6 +5698,14 @@ def parse_and_apply(content, repo_path, *, feedback_out=None):
                     if isinstance(filepath, str) and isinstance(fixes, dict) and filepath in fixes:
                         continue
                     logger.error(f"Skipping malformed edit (need file/search/replace): {str(ed)[:160]!r}")
+                    continue
+                # Checked on the supplied and the repo-prefix-stripped path, before the
+                # existence guard, so neither a prefix nor a file absent here dodges it.
+                if repo_full_name and (_fleet_synced_path(repo_full_name, filepath) or _fleet_synced_path(
+                        repo_full_name, _strip_repo_prefix(repo_root, filepath) or "")):
+                    feedback["last_failures"].append(
+                        f"{filepath} is synced from lm; edit it in lm, not in this repo")
+                    feedback["fleet_owned"] = feedback.get("fleet_owned", 0) + 1
                     continue
                 # The target must be a safe path to an existing file.
                 full_path = _safe_repo_target(repo_root, filepath)
@@ -5760,6 +5803,10 @@ def parse_and_apply(content, repo_path, *, feedback_out=None):
 
         # --- 2) Full-file replacements (legacy / new files) ------------------
         for filepath, code in fixes.items():
+            if repo_full_name and _fleet_synced_path(repo_full_name, filepath):
+                feedback["last_failures"].append(f"{filepath} is synced from lm; edit it in lm, not in this repo")
+                feedback["fleet_owned"] = feedback.get("fleet_owned", 0) + 1
+                continue
             # Confine writes to the cloned repo (abs/traversal/symlink escape).
             full_path = _safe_repo_target(repo_root, filepath)
             if not full_path:
@@ -5838,7 +5885,9 @@ def parse_and_apply(content, repo_path, *, feedback_out=None):
             # anchor missed the file (requote the exact text) vs no edits/fixes
             # at all (return a non-empty edits array).
             feedback["last_reason"] = (
-                "edit_anchor_miss" if feedback["last_failures"]
+                "fleet_owned_file" if feedback.get("fleet_owned") and feedback["fleet_owned"] == (
+                    (len(edits) if isinstance(edits, list) else 0) + (len(fixes) if isinstance(fixes, dict) else 0))
+                else "edit_anchor_miss" if feedback["last_failures"]
                 else "noop_edit" if feedback["noop_edits"] else "no_edits")
             return False, {}, 0.0
         # Success: clear the failure reason.
@@ -6301,6 +6350,8 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
             # Per-run state shared by the attempt loop.
             built_key = None
             _fail_state = {}  # previous reply hash, for the failure log
+            # Files lm syncs in are skipped outside lm (fix_skip_fleet_owned, default on).
+            _fleet_guard_repo = repo_name if config.get("fix_skip_fleet_owned", True) else None
             success = False
             error_context = None
             # Files the previous attempt actually modified — the decoys a review
@@ -6448,7 +6499,8 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                     if pending_fix:
                         logger.info(f"Resuming from queued review for {issue_id} using saved fix.")
                         success_applied, fixes, confidence = parse_and_apply(
-                            json.dumps(pending_fix), path, feedback_out=parse_feedback)
+                            json.dumps(pending_fix), path, feedback_out=parse_feedback,
+                            repo_full_name=_fleet_guard_repo)
                         # Clear the pending status now that we're processing it
                         def resume_review(current):
                             """A deleted record must not be restored by a stale resume."""
@@ -6470,7 +6522,7 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                                                 cloud_ok=bool(attempt == max_attempts and max_attempts > 1
                                                               and config.get("fix_frontier_last_attempt", True)))
                         success_applied, fixes, confidence = parse_and_apply(
-                            fix_code, path, feedback_out=parse_feedback)
+                            fix_code, path, feedback_out=parse_feedback, repo_full_name=_fleet_guard_repo)
                     # Remember which model built this fix.
                     built_key = used_model_out.get("key")
                     # Every attempt's reply hash, so the failure log can flag a repeated reply.
@@ -6508,6 +6560,12 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                                 "correct indentation) into each \"search\", or use a larger unique "
                                 "anchor. Anchors that did not match: " + _detail)
                             _kind = "edit_anchor_miss"
+                        elif _reason == "fleet_owned_file":
+                            failure_msg = (
+                                "Those files are synced from lm and overwritten in this repo. Do not edit "
+                                "them here; change this repo's own files, or say no code change is needed: "
+                                + "; ".join(_misses)[:400])
+                            _kind = "fleet_owned_file"
                         elif _reason == "noop_edit":
                             failure_msg = (
                                 "Your edit only repeats items a set already holds in " +
