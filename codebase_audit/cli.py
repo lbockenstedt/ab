@@ -9,7 +9,7 @@ import sys
 # Support running directly as script or as imported module
 try:
     from .audit_db import export_db, init_db, list_findings, mute_finding, seed_db, unmute_finding
-    from .config import DEFAULT_DB_PATH, DEFAULT_MODEL, DEFAULT_NODES
+    from .config import DEFAULT_DB_PATH, DEFAULT_MODEL, DEFAULT_NODES, SIZING_METRICS_PATH
     from .engine import audit_repository
     from .scenarios import ALL_SCENARIOS
 except (ImportError, ValueError):
@@ -18,7 +18,7 @@ except (ImportError, ValueError):
     if PARENT_DIR not in sys.path:
         sys.path.insert(0, PARENT_DIR)
     from codebase_audit.audit_db import export_db, init_db, list_findings, mute_finding, seed_db, unmute_finding
-    from codebase_audit.config import DEFAULT_DB_PATH, DEFAULT_MODEL, DEFAULT_NODES
+    from codebase_audit.config import DEFAULT_DB_PATH, DEFAULT_MODEL, DEFAULT_NODES, SIZING_METRICS_PATH
     from codebase_audit.engine import audit_repository
     from codebase_audit.scenarios import ALL_SCENARIOS
 
@@ -86,6 +86,40 @@ def cmd_export(args):
     print(f"Database exported: {scenarios} scenarios, {findings} findings.")
 
 
+def cmd_sizing(args):
+    """Displays fleet slice sizing metrics and context headroom rules."""
+    if os.path.exists(SIZING_METRICS_PATH):
+        with open(SIZING_METRICS_PATH, "r") as f:
+            data = json.load(f)
+        if getattr(args, "json", False):
+            print(json.dumps(data, indent=2))
+            return
+
+        print("\n=== Measured Fleet Slice Sizing Distribution ===")
+        print(f"{'Percentile':<12} | {'Lines':<8} | {'Chars':<10} | {'Tokens':<10} | {'Content'}")
+        print("-" * 75)
+        for p in data["slice_percentiles"]:
+            print(f"{p['percentile'] + ' (' + p['label'] + ')':<12} | {str(p['source_lines']) + ' lines':<8} | {str(p['total_characters']) + ' chars':<10} | {'~' + str(p['approximate_tokens']) + ' tok':<10} | {p['typical_content']}")
+
+        lim = data["slice_generation_limits"]
+        print(f"\n• Slice Line Cap: {lim['max_lines_per_slice']} lines | System Prompt Overhead: ~{lim['system_prompt_overhead_chars']} chars (~{lim['system_prompt_overhead_tokens']} tokens)")
+        print(f"• Total Avg Payload: ~{lim['total_average_payload_chars']} chars (~{lim['total_average_payload_tokens']} tokens) | Output Cap: {lim['model_output_limit_tokens']} tokens")
+
+        bud = data["pr_review_panel_budgets"]
+        print(f"\n=== App Builder PR Review Panel Budgets (ab/pr_review.py) ===")
+        print(f"• Per-File Patch Cap: {bud['panel_patch_chars']} chars (~{bud['panel_patch_tokens_approx']} tokens) | PR Diff Budget: {bud['panel_diff_chars']} chars (~{bud['panel_diff_tokens_approx']} tokens)")
+        print(f"• Max Files: {bud['panel_max_files']} | Metadata Body Context: {bud['pr_body_metadata_chars']} chars")
+
+        ctx = data["local_model_context_window"]
+        inv = ctx["context_headroom_invariant"]
+        print(f"\n=== Local Model Context Window (num_ctx) & Headroom Invariant ===")
+        print(f"• num_ctx: {ctx['num_ctx']} tokens (~{ctx['num_ctx_chars_approx']}+ chars) [Ollama default: {ctx['default_ollama_unconfigured']}]")
+        print(f"• Average Slice Utilization: {inv['average_slice_utilization_percent']}% | PR Diff Max Utilization: {inv['max_pr_diff_utilization_percent']}%")
+        print(f"• Invariant: All payloads utilize <{inv['max_allowed_utilization_percent']}% of context window -> {inv['target_prompt_recall']} prompt recall.\n")
+    else:
+        print(f"Sizing metrics file not found at {SIZING_METRICS_PATH}")
+
+
 def cmd_mute(args):
     mute_finding(code_hash=args.hash, title=args.title, reason=args.reason, db_path=args.db or DEFAULT_DB_PATH)
     print(f"Muted finding {args.hash} ({args.title}): {args.reason}")
@@ -138,6 +172,11 @@ def main():
     p_export.add_argument("--db", help="Path to audit.db")
     p_export.add_argument("--target-dir", help="Target directory for JSON exports")
     p_export.set_defaults(func=cmd_export)
+
+    # sizing
+    p_sizing = subparsers.add_parser("sizing", help="Display fleet slice sizing and context headroom rules")
+    p_sizing.add_argument("--json", action="store_true", help="Output as JSON")
+    p_sizing.set_defaults(func=cmd_sizing)
 
     # mute / unmute
     p_mute = subparsers.add_parser("mute", help="Mute a finding by code hash")
