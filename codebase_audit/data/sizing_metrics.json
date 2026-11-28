@@ -1,0 +1,82 @@
+{
+  "version": "1.0",
+  "updated_at": "2026-11-28T14:25:00",
+  "slice_percentiles": [
+    {
+      "percentile": "p10",
+      "label": "Small",
+      "source_lines": 8,
+      "total_characters": 938,
+      "approximate_tokens": 234,
+      "typical_content": "Small standalone utility function"
+    },
+    {
+      "percentile": "p25",
+      "label": "Low",
+      "source_lines": 52,
+      "total_characters": 2700,
+      "approximate_tokens": 675,
+      "typical_content": "Simple helper group"
+    },
+    {
+      "percentile": "p50",
+      "label": "Median",
+      "source_lines": 168,
+      "total_characters": 8614,
+      "approximate_tokens": 2153,
+      "typical_content": "Standard spoke command handler or class"
+    },
+    {
+      "percentile": "p75",
+      "label": "High",
+      "source_lines": 245,
+      "total_characters": 13081,
+      "approximate_tokens": 3270,
+      "typical_content": "Full service manager or protocol parser"
+    },
+    {
+      "percentile": "p90",
+      "label": "Upper",
+      "source_lines": 274,
+      "total_characters": 15473,
+      "approximate_tokens": 3868,
+      "typical_content": "Multi-method dispatch module"
+    },
+    {
+      "percentile": "p95",
+      "label": "Cap",
+      "source_lines": 304,
+      "total_characters": 18875,
+      "approximate_tokens": 4718,
+      "typical_content": "Large multi-role connection adapter"
+    }
+  ],
+  "slice_generation_limits": {
+    "max_lines_per_slice": 250,
+    "system_prompt_overhead_chars": 2500,
+    "system_prompt_overhead_tokens": 650,
+    "total_average_payload_chars": 11000,
+    "total_average_payload_tokens": 2800,
+    "model_output_limit_tokens": 4096
+  },
+  "pr_review_panel_budgets": {
+    "panel_patch_chars": 20000,
+    "panel_patch_tokens_approx": 5000,
+    "panel_diff_chars": 60000,
+    "panel_diff_tokens_approx": 15000,
+    "panel_max_files": 40,
+    "pr_body_metadata_chars": 1000
+  },
+  "local_model_context_window": {
+    "num_ctx": 32768,
+    "num_ctx_chars_approx": 131072,
+    "default_ollama_unconfigured": 2048,
+    "context_headroom_invariant": {
+      "average_slice_utilization_percent": 8.5,
+      "p95_slice_utilization_percent": 14.4,
+      "max_pr_diff_utilization_percent": 45.7,
+      "max_allowed_utilization_percent": 50.0,
+      "target_prompt_recall": "100%"
+    }
+  }
+}
