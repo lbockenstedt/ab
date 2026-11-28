@@ -57,6 +57,15 @@ You are the **Coordinator** in the Antigravity (`agy`) ecosystem. Your primary r
     * **Zero-Token Commits & Checks**: All git staging, commit message generation (formulated with full Intent & Problem Statements per fleet rules), pre-commit deterministic verification (`node --check`, `fleet_checks.py`, `ruff_new.py`, `check_twins.py`), local unit test runs (`pytest`), and first-pass Skeptical Reviewer Panel passes MUST be executed by the Local GPU (`qwen3.8-27b-mlx-256k-auto` on Ollama) at $0 token cost.
     * **Cloud Prohibitions for Routine Operations**: The Coordinator is strictly forbidden from dispatching cloud frontier models (Gemini, Claude, GPT) for drafting commit messages, running local git commands, or executing standard lint/test suites. Cloud models (e.g. `claude-opus-5-5-medium`) are reserved exclusively for the final authoritative Skeptical Reviewer pass after all local GPU verifications have passed.
     * **Anti-Bloat Enforcement**: All test runs and verifications executed by local models must write raw logs to disk (`/tmp/...`) and return only a compact summary (≤ 5 lines: pass/fail, error counts, elapsed time) to prevent coordinator transcript bloat.
+12. **Continuous Setup & Replication Synchronization Invariant (GitHub Rule Lock):**
+    * Whenever changes, enhancements, or bug fixes are made to this setup (including coordinator rules, router logic in `router.py`, local model configurations, sizing metrics, audit panels, or PR fix loops), once verification confirms that the changes work (all tests pass and behavior is verified/locked), the Coordinator MUST immediately synchronize and commit these updates to GitHub.
+    * Specifically:
+      1. Sync `~/.gemini/config/AGENTS.md` to `ab/setup/coordinator_env/AGENTS.md`.
+      2. Sync modified registry scripts (`router.py`, `pr_loop.py`, `settings-local-models.json`, `setup_coordinator.sh`) to `ab/setup/coordinator_env/`.
+      3. Update documentation in `ab/docs/COORDINATOR_SETUP_AND_RULES_REPLICATION_GUIDE.md` and `lm/docs/coordinator-setup-and-rules.md`.
+      4. Update machine-readable specifications (`codebase_audit/data/sizing_metrics.json`, etc.).
+      5. Commit with Intent, Problem Statement, and Remediation, and push to `origin/dev`.
+    * This ensures any secondary machine or agent replicating the setup via `setup_coordinator.sh` always receives the live, verified, locked-in state.
 
 ---
 
@@ -156,3 +165,4 @@ App Builder automatically audits Pull Requests across the 16 Lab Manager reposit
    * **Never hand-edit `VERSION`** — it is branch-owned and incremented by automation.
    * **Branching Model:** `dev -> qa -> main`.
    * **Single Repo per PR:** Do not commit changes belonging to another spoke into the current repository.
+4. **Replication Sync Invariant:** Any changes or fixes made to coordinator rules, model routing, sizing rules, or setup scripts must be committed and pushed to GitHub (`ab/setup/coordinator_env/` and replication documentation) as soon as verified working.
