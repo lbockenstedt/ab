@@ -77,7 +77,7 @@ CHAT_CONFIG_DEFAULTS = {
     # complete and parseable.
     "FIX_MAX_FILES": 5,                # Max relevant files included in one fix prompt.
     "FIX_MAX_FILE_CHARS": 12000,       # Max chars per file in the prompt (truncated past this).
-    "FIX_MAX_CONTEXT_CHARS": 60000,   # Max total chars across all files in one prompt.
+    "FIX_MAX_CONTEXT_CHARS": 30000,   # Max total chars across all files in one prompt (small prompts keep the pool coder targeted).
     "FIX_MAX_OUTPUT_TOKENS": 8192,     # max_tokens sent on OpenAI-compatible fix requests (output headroom).
     # Per-module heartbeat triage. scan_heartbeats reads the raw Hub logs and
     # files/reopens an issue when an expected module's [heartbeat] line is
