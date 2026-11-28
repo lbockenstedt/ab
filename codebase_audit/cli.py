@@ -1,13 +1,14 @@
 """Unified CLI interface for App Builder Codebase Audit Engine."""
 
 import argparse
+import json
 import os
 import subprocess
 import sys
 
 # Support running directly as script or as imported module
 try:
-    from .audit_db import init_db, list_findings, mute_finding, unmute_finding
+    from .audit_db import export_db, init_db, list_findings, mute_finding, seed_db, unmute_finding
     from .config import DEFAULT_DB_PATH, DEFAULT_MODEL, DEFAULT_NODES
     from .engine import audit_repository
     from .scenarios import ALL_SCENARIOS
@@ -16,7 +17,7 @@ except (ImportError, ValueError):
     PARENT_DIR = os.path.dirname(PACKAGE_DIR)
     if PARENT_DIR not in sys.path:
         sys.path.insert(0, PARENT_DIR)
-    from codebase_audit.audit_db import init_db, list_findings, mute_finding, unmute_finding
+    from codebase_audit.audit_db import export_db, init_db, list_findings, mute_finding, seed_db, unmute_finding
     from codebase_audit.config import DEFAULT_DB_PATH, DEFAULT_MODEL, DEFAULT_NODES
     from codebase_audit.engine import audit_repository
     from codebase_audit.scenarios import ALL_SCENARIOS
@@ -46,6 +47,10 @@ def cmd_test(args):
 
 def cmd_scenarios(args):
     """Lists registered attack scenarios."""
+    if getattr(args, "json", False):
+        print(json.dumps([s.__dict__ for s in ALL_SCENARIOS], indent=2))
+        return
+
     print("\n=== Registered Repeatable Attack Scenarios ===")
     print(f"{'ID':<8} | {'Vector':<6} | {'Status':<14} | {'Title'}")
     print("-" * 75)
@@ -57,12 +62,28 @@ def cmd_scenarios(args):
 def cmd_findings(args):
     """Lists findings from audit.db."""
     findings = list_findings(repo=args.repo, status=args.status, db_path=args.db or DEFAULT_DB_PATH)
+    if getattr(args, "json", False):
+        print(json.dumps(findings, indent=2))
+        return
+
     print(f"\n=== Audit Database Findings ({len(findings)}) ===")
     print(f"{'ID':<5} | {'Sev':<8} | {'Repo':<8} | {'Status':<8} | {'Title'}")
     print("-" * 75)
     for f in findings:
         print(f"{f['id']:<5} | {f['severity']:<8} | {f['repo']:<8} | {f['status']:<8} | {f['title']}")
     print()
+
+
+def cmd_seed(args):
+    """Seeds the database from bundled data files."""
+    scenarios, findings = seed_db(db_path=args.db or DEFAULT_DB_PATH, force=args.force)
+    print(f"Database seeded: {scenarios} scenarios, {findings} findings.")
+
+
+def cmd_export(args):
+    """Exports the database to bundled JSON data files."""
+    scenarios, findings = export_db(db_path=args.db or DEFAULT_DB_PATH, target_dir=args.target_dir)
+    print(f"Database exported: {scenarios} scenarios, {findings} findings.")
 
 
 def cmd_mute(args):
@@ -95,6 +116,7 @@ def main():
 
     # scenarios
     p_scenarios = subparsers.add_parser("scenarios", help="List registered attack scenarios")
+    p_scenarios.add_argument("--json", action="store_true", help="Output as JSON")
     p_scenarios.set_defaults(func=cmd_scenarios)
 
     # findings
@@ -102,7 +124,20 @@ def main():
     p_findings.add_argument("--repo", help="Filter by repository")
     p_findings.add_argument("--status", help="Filter by status (OPEN, MUTED, RESOLVED)")
     p_findings.add_argument("--db", help="Path to audit.db")
+    p_findings.add_argument("--json", action="store_true", help="Output as JSON")
     p_findings.set_defaults(func=cmd_findings)
+
+    # seed
+    p_seed = subparsers.add_parser("seed", help="Seed database from data/ JSON files")
+    p_seed.add_argument("--db", help="Path to audit.db")
+    p_seed.add_argument("--force", action="store_true", help="Force overwrite existing records")
+    p_seed.set_defaults(func=cmd_seed)
+
+    # export
+    p_export = subparsers.add_parser("export", help="Export database to data/ JSON files")
+    p_export.add_argument("--db", help="Path to audit.db")
+    p_export.add_argument("--target-dir", help="Target directory for JSON exports")
+    p_export.set_defaults(func=cmd_export)
 
     # mute / unmute
     p_mute = subparsers.add_parser("mute", help="Mute a finding by code hash")

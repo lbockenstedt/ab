@@ -14,16 +14,22 @@ DEFAULT_NODES: List[str] = [
     ).split(",") if endpoint.strip()
 ]
 
+# Package filesystem paths
+PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.path.join(PACKAGE_DIR, "data")
+LOCAL_DB_PATH = os.path.join(DATA_DIR, "audit.db")
+GLOBAL_DB_PATH = os.path.expanduser("~/.gemini/config/registry/audit.db")
+
 # Database path for storing findings, code hashes, and attack scenarios
 DEFAULT_DB_PATH = os.environ.get(
     "AB_AUDIT_DB",
-    os.path.expanduser("~/.gemini/config/registry/audit.db")
+    GLOBAL_DB_PATH if os.path.exists(GLOBAL_DB_PATH) else LOCAL_DB_PATH
 )
 
 # Output directory for markdown audit reports
 DEFAULT_REPORTS_DIR = os.environ.get(
     "AB_AUDIT_REPORTS_DIR",
-    "/tmp/audit_reports"
+    os.path.join(PACKAGE_DIR, "reports")
 )
 
 # Execution tuning
