@@ -54,7 +54,16 @@ python3 -m ab.codebase_audit.cli findings --status OPEN
 python3 -m ab.codebase_audit.cli findings --status OPEN --json
 ```
 
-### 4. Run a Distributed Multi-Node Audit Across 3 Servers
+### 4. Inspect Fleet Sizing Metrics & Context Rules
+```bash
+# Formatted table
+python3 -m ab.codebase_audit.cli sizing
+
+# Raw JSON (for automation / subagents)
+python3 -m ab.codebase_audit.cli sizing --json
+```
+
+### 5. Run a Distributed Multi-Node Audit Across 3 Servers
 ```bash
 python3 -m ab.codebase_audit.cli run \
   --repo /path/to/repo \
