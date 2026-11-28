@@ -5082,6 +5082,8 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
             local_first = False
         requirements = dataclasses.replace(
             requirements, min_context_tokens=max(requirements.min_context_tokens, len(prompt) // 4))
+        if isinstance(used_model_out, dict):
+            used_model_out["prompt_chars"] = len(prompt)  # for the failure log
         # Hold the model that WRITES the fix to the same bar as the panel that
         # judges it. Applied here because every fix path -- PR remediation,
         # issue fixing, retries that escalate complexity -- funnels through this
@@ -5259,6 +5261,76 @@ def _snippet_language_mismatch_hint(search, filepath):
     return None
 
 
+_FIX_FAIL_TALLY = {}
+_FIX_FAIL_LOCK = threading.Lock()  # fixes run in threads: rotate and append as one step
+
+
+def _edits_shape(edits):
+    """What a fix reply's edits tried to change, safe to log by construction: for each edit its file
+    (only a plain path to a code file), a hash of the first line of its search text (to spot a
+    repeated anchor) and its line count. Reply text is never kept. At most 10 edits are listed;
+    the caller records the total. Works on the edits parse_and_apply itself accepted."""
+    import hashlib
+    out = []
+    for e in (edits if isinstance(edits, list) else []):
+        if not isinstance(e, dict):
+            continue
+        search = str(e.get("search") or "")
+        first = next((ln.strip() for ln in search.splitlines() if ln.strip()), "")
+        fname = str(e.get("file") or e.get("filepath") or e.get("path") or "")
+        out.append({"file": fname[:200] if re.fullmatch(r"[A-Za-z0-9_./-]{1,200}\.(?:py|js|mjs|ts|sh|html)", fname) else "(unusual name)",
+                    "search_first_line_sha": hashlib.sha1(first.encode("utf-8", "replace")).hexdigest()[:12],
+                    "search_lines": len(search.splitlines())})
+    return out[:10]
+
+
+def _fix_model_label(built_key, used_model_out):
+    """Name the model behind a fix attempt: the picker key, else provider/model (the LM pool
+    path sets only those), else "unknown"."""
+    if built_key:
+        return "/".join(str(p) for p in built_key if p)
+    out = used_model_out or {}
+    return "/".join(str(out[k]) for k in ("provider", "model") if out.get(k)) or "unknown"
+
+
+def _log_fix_failure(config, issue_id, attempt, max_attempts, kind, model, parse_feedback,
+                     used_model_out, detail, state):
+    """Append one JSON line per issue-fix attempt whose reply could not be applied (unusable reply,
+    anchor miss, no edits, or some edits applied while others missed; review and QA rejections and PR remediation are not covered) to fix_failures.jsonl beside the log (knob
+    fix_failure_log, default on): the cause, the model, prompt size, a bounded excerpt of the
+    reply and whether it repeats the previous attempt's reply. Lines naming a secret are dropped
+    from the excerpt. state is a per-issue dict that carries the previous reply's hash. Returns
+    the running count of failures of this kind. Never raises: diagnostics must not stop a fix."""
+    import hashlib
+    _FIX_FAIL_TALLY[kind] = _FIX_FAIL_TALLY.get(kind, 0) + 1
+    if not config.get("fix_failure_log", True):
+        return _FIX_FAIL_TALLY[kind]
+    try:
+        digest = parse_feedback.get("last_raw_sha") or ""
+        state.setdefault("cur", digest)
+        excerpt = parse_feedback.get("last_edits_shape") or []
+        rec = {"ts": datetime.utcnow().isoformat(timespec="seconds") + "Z", "issue": issue_id,
+               "attempt": attempt, "of": max_attempts, "kind": kind, "model": model,
+               "prompt_chars": (used_model_out or {}).get("prompt_chars"),
+               "reply_chars": parse_feedback.get("last_raw_len", 0), "reply_sha": digest,
+               "same_as_previous": bool(state.get("prev")) and state.get("prev") == state.get("cur"), "closest_lines": [int(n) for n in re.findall(r"closest line in the file is (\d+)", detail or "")][:10],
+               "anchor_misses": (detail or "").count("not found"),
+               "edits_total": parse_feedback.get("last_edits_total", 0), "edits": excerpt}
+        from main import get_log_path  # the log folder AB actually writes to (it may fall back to ./)
+        path = os.path.join(os.path.dirname(get_log_path()) or ".", "fix_failures.jsonl")
+        with _FIX_FAIL_LOCK:
+            if os.path.exists(path) and os.path.getsize(path) > 2_000_000:
+                os.replace(path, path + ".1")  # one rotated generation keeps the disk bounded
+                os.chmod(path + ".1", 0o600)
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            os.fchmod(fd, 0o600)  # also tighten a file an older run or a person created wider
+            with os.fdopen(fd, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec) + "\n")
+    except Exception as e:  # noqa: BLE001 - diagnostics only
+        logger.debug(f"fix failure log not written: {e}")
+    return _FIX_FAIL_TALLY[kind]
+
+
 def _closest_line_hint(current, search, filepath):
     """For a search snippet that is not in the file, name the file's closest real line so the
     retry can anchor on text that exists (pool models often write anchors from memory).
@@ -5377,6 +5449,9 @@ def parse_and_apply(content, repo_path, *, feedback_out=None):
     # being called at all. Bounded hard: this is untrusted model output on its
     # way into the log.
     feedback["last_raw_prefix"] = (content or "")[:240]
+    import hashlib
+    feedback["last_raw_sha"] = hashlib.sha1((content or "").encode("utf-8", "replace")).hexdigest()[:12]  # whole reply
+    feedback["last_raw_len"] = len(content or "")
     # --- Locate a JSON / Python-dict object in the LLM response ---
     if not content or not content.strip():
         logger.debug("parse_and_apply: empty content — expected retry case.")
@@ -5510,6 +5585,8 @@ def parse_and_apply(content, repo_path, *, feedback_out=None):
         # Read the fixes, edits and confidence from the parsed object.
         fixes = data.get("fixes", {}) or {}
         edits = data.get("edits", []) or []
+        feedback["last_edits_shape"] = _edits_shape(edits)
+        feedback["last_edits_total"] = len(edits) if isinstance(edits, list) else 0
         confidence = data.get("confidence", 0.0)
         repo_root = os.path.abspath(repo_path)
         applied = {}
@@ -6195,6 +6272,7 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
             reqs = base_reqs
             # Per-run state shared by the attempt loop.
             built_key = None
+            _fail_state = {}  # previous reply hash, for the failure log
             success = False
             error_context = None
             # Files the previous attempt actually modified — the decoys a review
@@ -6363,8 +6441,18 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                             fix_code, path, feedback_out=parse_feedback)
                     # Remember which model built this fix.
                     built_key = used_model_out.get("key")
+                    # Every attempt's reply hash, so the failure log can flag a repeated reply.
+                    _fail_state["prev"], _fail_state["cur"] = _fail_state.get("cur"), parse_feedback.get("last_raw_sha")
                     if isinstance(built_key, tuple) and built_key:
                         _progress(issue_id, model=built_key[-1])
+                    # Some edits applied but others missed their anchor: still evidence worth keeping.
+                    if success_applied and parse_feedback.get("last_failures"):
+                        _pk = ("partial_anchor_miss" if any("not found" in f for f in parse_feedback["last_failures"])
+                               else "partial_edit_rejected")  # an edit rejected for other reasons, e.g. bad Python
+                        _n = _log_fix_failure(config, issue_id, attempt, max_attempts, _pk,
+                                              _fix_model_label(built_key, used_model_out), parse_feedback,
+                                              used_model_out, "; ".join(parse_feedback["last_failures"]), _fail_state)
+                        logger.info(f"Fix failure tally since start: {_FIX_FAIL_TALLY} ({_pk} #{_n})")
 
                     # The fix could not be applied: explain why to the next attempt.
                     if not success_applied:
@@ -6434,13 +6522,18 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                             _kind = "invalid_json"
                         # Log the start of the raw reply and which model produced it.
                         _raw_prefix = parse_feedback.get("last_raw_prefix") or ""
-                        _model = "/".join(str(p) for p in built_key if p) if built_key else "unknown"
+                        _model = _fix_model_label(built_key, used_model_out)
                         # The only evidence of WHY an unusable reply happened —
                         # it was captured but never logged, leaving "invalid JSON"
                         # with no trail (cs#184).
                         logger.warning(
                             f"Unusable fix response for {issue_id} (attempt {attempt}/{max_attempts}, "
                             f"model {_model}): {_kind} — raw prefix: {_raw_prefix!r}")
+                        _n = _log_fix_failure(config, issue_id, attempt, max_attempts, _kind, _model,
+                                              parse_feedback, used_model_out,
+                                              "; ".join(parse_feedback.get("last_failures") or []),
+                                              _fail_state)
+                        logger.info(f"Fix failure tally since start: {_FIX_FAIL_TALLY} ({_kind} #{_n})")
                         # Record the failure and use it as context for the next attempt.
                         last_failure = {"kind": _kind, "detail": failure_msg,
                                         "model": _model, "raw_excerpt": _raw_prefix}

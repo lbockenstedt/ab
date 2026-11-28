@@ -17,6 +17,7 @@ edits that scale to any file size.
 """
 import ast
 import base64
+import hashlib
 import json
 import os
 import re
@@ -37,7 +38,7 @@ def _load_funcs():
             "_json_string_spans", "_looks_truncated_json", "_close_truncated_json",
             "_fetch_repo_file_for_review", "_repo_file_text",
             "_snippet_language_mismatch_hint", "_syntax_regressed", "_closest_line_hint", "_set_duplicate_noop", "_repo_grep_context", "_mask_line_values", "_GREP_EXTS",
-            "_relaxed_edit_span", "_strip_repo_prefix"}
+            "_relaxed_edit_span", "_strip_repo_prefix", "_edits_shape"}
     want_assign = {"_ISSUE_STOP_TOKENS", "_inflight_lock", "_inflight_issues",
                     "_JSON_BAD_ESCAPE_RE", "_JS_ONLY_TOKENS_RE", "_PY_ONLY_TOKENS_RE",
                     "_JS_EXTS", "_PY_EXTS", "_EDIT_OBJECT_KEYS",
@@ -61,7 +62,7 @@ def _load_funcs():
             return lambda *a, **k: None
 
     ns = {"os": os, "json": json, "re": re, "threading": threading,
-          "base64": base64, "logger": _L()}
+          "base64": base64, "hashlib": hashlib, "logger": _L()}
     exec("\n\n".join(segs), ns)
     ns["_captured_errors"] = captured_errors
     return ns
