@@ -75,6 +75,9 @@ The rules below are loaded into the Coordinator's session prompt via `~/.gemini/
     * Dispatched workers write all code and test outputs directly to disk/git, returning only a compact summary (≤ 10 lines) to the coordinator.
 11. **Mandatory Local GPU Execution for Commits & Verifications:**
     * Git staging, commit message drafting (with Intent & Problem Statements), deterministic verifications (`node --check`, `fleet_checks.py`), and test runs (`pytest`) MUST be executed locally on Ollama at $0 cost.
+12. **Continuous Setup & Replication Synchronization Invariant (GitHub Rule Lock):**
+    * Whenever changes, enhancements, or bug fixes are made to this setup (including coordinator rules, router logic in `router.py`, local model configurations, sizing metrics, audit panels, or PR fix loops), once verification confirms that the changes work (all tests pass and behavior is verified/locked), the Coordinator MUST immediately synchronize and commit these updates to GitHub (`ab/setup/coordinator_env/` and replication documentation).
+    * This guarantees that any machine replicating the setup via `setup_coordinator.sh` always receives the live, verified, locked-in state.
 
 ---
 
