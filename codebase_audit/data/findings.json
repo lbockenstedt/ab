@@ -6731,12 +6731,12 @@
     "title": "Hardcoded Fallback HMAC Secret Enables Trivial Session Token Forgery (Authentication Bypass)",
     "description": "The _get_secret() function falls back to a hardcoded, publicly-known secret (b'fallback-secret-for-auth') whenever id_encryption.fernet._signing_key raises any exception (e.g., module not yet initialized, import error, race condition during startup). Because this fallback is embedded in source code, any attacker with repository access can compute valid HMAC-SHA256 signatures for arbitrary session tokens. An attacker crafts a token as base64url({\"sub\": 1, \"exp\": <far-future>}) + '.' + hmac_sha256(fallback_secret, payload_b64), achieving full authentication bypass as any user_id (including root/admin). This directly undermines the HMAC verification integrity referenced in Vector 2.1: if the signing key is predictable, all downstream frame/payload validation that relies on token authenticity is defeated. The broad 'except Exception' catch-all ensures this path is reachable under virtually any transient failure of the encryption subsystem.",
     "code_hash": "5df88888234c4acf",
-    "status": "OPEN",
+    "status": "REMEDIATED",
     "mute_reason": null,
     "muted_at": null,
     "created_at": "2026-11-28T13:43:20.810826",
-    "updated_at": "2026-11-28T13:43:20.810826",
-    "remediated_in_pr": null,
-    "remediated_at": null
+    "updated_at": "2026-11-28T21:31:56.230869",
+    "remediated_in_pr": "commit 5ca793f",
+    "remediated_at": "2026-11-28T21:31:56.230869"
   }
 ]
