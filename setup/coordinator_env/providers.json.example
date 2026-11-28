@@ -1,0 +1,14 @@
+{
+  "providers": {
+    "openrouter": {
+      "api_key": "YOUR_OPENROUTER_API_KEY",
+      "base_url": "https://openrouter.ai/api/v1"
+    },
+    "anthropic": {
+      "api_key": "YOUR_ANTHROPIC_API_KEY"
+    },
+    "openai": {
+      "api_key": "YOUR_OPENAI_API_KEY"
+    }
+  }
+}
