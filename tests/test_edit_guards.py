@@ -109,3 +109,24 @@ def test_fix_failure_log_concurrent_writes_across_rotation_keep_every_record(tmp
     assert oct((tmp_path / "fix_failures.jsonl.1").stat().st_mode & 0o777) == "0o600"
     assert oct((tmp_path / "fix_failures.jsonl").stat().st_mode & 0o777) == "0o600"
     assert fix_engine._edits_shape([{"file": "src/my-mod.py", "search": "x"}])[0]["file"] == "src/my-mod.py"
+
+
+def test_fix_prompt_text_is_capped_and_a_zero_knob_turns_it_off():
+    """A long issue body and retry error are cut to their knobs (head kept); short text and 0 pass unchanged."""
+    issue, err = "I" * 20000, "E" * 9000
+    got_i, got_e = fix_engine._cap_fix_prompt_text({}, issue, err)
+    assert len(got_i) < 12100 and got_i.startswith("I" * 12000) and "truncated" in got_i
+    assert len(got_e) < 6100 and "truncated" in got_e
+    assert fix_engine._cap_fix_prompt_text({}, "short", None) == ("short", None)
+    assert fix_engine._cap_fix_prompt_text({"fix_prompt_issue_chars": 0, "fix_prompt_error_chars": 0}, issue, err) == (issue, err)
+
+
+def test_coder_gets_a_capped_issue_but_rules_after_it_stay_whole(monkeypatch):
+    """Only the leading issue text is cut for the coder; text after it is kept, and a body not starting with it is untouched."""
+    monkeypatch.setattr(fix_engine, "load_config", lambda: {})
+    issue = "I" * 20000
+    body = issue + "\n\nRULES-TAIL"
+    got = fix_engine._fix_body_for_coder(body, issue)
+    assert got.endswith("\n\nRULES-TAIL") and len(got) < 12200 and got.startswith("I" * 12000)
+    assert fix_engine._fix_body_for_coder("other", issue) == "other"
+    assert fix_engine._fix_body_for_coder("short\n\nTAIL", "short") == "short\n\nTAIL"

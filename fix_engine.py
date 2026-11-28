@@ -4947,6 +4947,31 @@ def _publication_boundary_requirement(repo_git, config, repo_name):
     return True, reason
 
 
+def _cap_fix_prompt_text(config, issue_body, error_context):
+    """Return (issue_body, error_context) cut to the fix_prompt_issue_chars and
+    fix_prompt_error_chars knobs (defaults 12000 and 6000; 0 turns a cap off).
+    Keeps the head of each: the title and first findings carry the cause."""
+    issue_cap = int(config.get("fix_prompt_issue_chars", 12000) or 0)
+    error_cap = int(config.get("fix_prompt_error_chars", 6000) or 0)
+    if issue_cap > 0 and issue_body and len(str(issue_body)) > issue_cap:
+        logger.info(f"apply_ai_fix: issue text cut from {len(str(issue_body))} to {issue_cap} chars")
+        issue_body = _trunc(issue_body, issue_cap)
+    if error_cap > 0 and error_context and len(str(error_context)) > error_cap:
+        logger.info(f"apply_ai_fix: retry error text cut from {len(str(error_context))} to {error_cap} chars")
+        error_context = _trunc(error_context, error_cap)
+    return issue_body, error_context
+
+
+def _fix_body_for_coder(fix_body, issue_text):
+    """Return fix_body with its leading issue_text cut to the fix_prompt_issue_chars knob, the
+    rest (rules, skills, regression and prior-failure context) kept whole. The reviewers keep
+    the uncut fix_body, so they judge against the full issue."""
+    capped = _cap_fix_prompt_text(load_config(), issue_text, None)[0]
+    if capped == issue_text or not fix_body.startswith(issue_text):
+        return fix_body
+    return capped + fix_body[len(issue_text):]
+
+
 def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_override=None, requirements=None, used_model_out=None, retarget=False, avoid_paths=None, local_first=False, cloud_ok=False):
     """local_first: try the LM-hosted local coder (llm_client.lm_complete, task
     "fix") before any cloud model -- used when the frontier reviewer's findings
@@ -5045,6 +5070,9 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
         "Example: {\"confidence\": 0.97, \"edits\": [{\"file\": \"WebUI/main.js\", "
         "\"search\": \"    await badName();\", \"replace\": \"    await goodName();\"}]}"
     )
+    # Cap the retry error too: file context was bounded above, but it was not, and prompts
+    # reached 120-130k chars on the pool coder. The issue text is capped where it is assembled.
+    error_context = _cap_fix_prompt_text(config, None, error_context)[1]
     # Build the prompt: the issue, the code, any previous error, and the edit format.
     if error_context:
         prompt = (
@@ -6303,7 +6331,11 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
             # For auto-filed error issues, _module_log_fix_context appends the
             # source module's surrounding logs from the local hub-log mirror so
             # the fix is informed by related log data, not just the error snippet.
-            fix_body = (issue.body or "") + _bug_report_fix_context(issue.body or "") + _module_log_fix_context(issue.body or "")
+            # Kept whole for review_fix. The fixer gets a capped copy of the issue's own text
+            # (fix_issue_text) so its prompt stays small; the rules, skills and retry context
+            # appended below are instructions the coder keeps whole.
+            fix_issue_text = (issue.body or "") + _bug_report_fix_context(issue.body or "") + _module_log_fix_context(issue.body or "")
+            fix_body = fix_issue_text
             # Inject the project skills ("agents") so the fix follows their recipes +
             # boundaries (dual-copy rules, add-simulation touch-points, etc.).
             try:
@@ -6431,7 +6463,7 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                     # Otherwise generate a new fix (re-targeting after a review rejection) and apply
                     # it.
                     elif not pending_fix:
-                        fix_code = apply_ai_fix(path, fix_body, error_context, task_id=issue_id, requirements=reqs, used_model_out=used_model_out,
+                        fix_code = apply_ai_fix(path, _fix_body_for_coder(fix_body, fix_issue_text), error_context, task_id=issue_id, requirements=reqs, used_model_out=used_model_out,
                                                 retarget=(last_failure.get("kind") == "review_rejected"),
                                                 avoid_paths=sorted(modified_paths),
                                                 local_first=_frontier_rework_local(last_failure, used_model_out),
