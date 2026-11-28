@@ -5480,6 +5480,42 @@ def _fleet_synced_path(repo_full_name, rel):
     return any(rel.startswith(d) and not rel[len(d):].lower().startswith(name + "-") for d in _FLEET_OWNED_DIRS)
 
 
+def _resolve_target_path(repo_root, filepath, repo_full_name):
+    """Return the repo-relative path a model's file name means, resolved once for every guard.
+
+    A path that exists as given is kept. Otherwise a leading directory equal to the repo name
+    is dropped even when the file is absent here (a new file under a synced dir), else the
+    path unchanged. The longest trailing part that exists (_strip_repo_prefix) is tried first."""
+    if not isinstance(filepath, str) or os.path.isfile(os.path.join(repo_root, filepath)):
+        return filepath
+    # An existing file wins, so this agrees with the edit loop's own prefix fallback that does the write.
+    existing = _strip_repo_prefix(repo_root, filepath)
+    if existing:
+        return existing
+    name = (repo_full_name or "").rsplit("/", 1)[-1].lower()
+    parts = [s for s in filepath.replace("\\", "/").split("/") if s not in ("", ".")]
+    if name and len(parts) > 1 and parts[0].lower() == name and ".." not in parts:
+        return "/".join(parts[1:])
+    return filepath
+
+
+def _is_synced_target(repo_root, filepath, repo_full_name):
+    """Would a write for filepath land on a file lm syncs in? Checks every spelling it can take.
+
+    The path as given (what the whole-file loop writes), the resolved path (_resolve_target_path,
+    what the edit loop writes) and the real path after symlinks, so an in-repo alias cannot hide it."""
+    if not repo_full_name or not isinstance(filepath, str):
+        return False
+    cands = [filepath, _resolve_target_path(repo_root, filepath, repo_full_name)]
+    root = os.path.realpath(repo_root)
+    for c in list(cands):
+        try:
+            cands.append(os.path.relpath(os.path.realpath(os.path.join(root, c)), root))
+        except (OSError, ValueError):
+            pass
+    return any(_fleet_synced_path(repo_full_name, c) for c in cands)
+
+
 def parse_and_apply(content, repo_path, *, feedback_out=None, repo_full_name=None):
     """Parse a model's fix JSON (targeted edits or whole files) and apply it under repo_path.
     Return (ok, fixes, confidence); write diagnostics to optional caller-owned feedback_out.
@@ -5650,6 +5686,9 @@ def parse_and_apply(content, repo_path, *, feedback_out=None, repo_full_name=Non
         if repo_full_name and not _is_fleet_checkout(repo_root):
             repo_full_name = None  # not a fleet repo: lm syncs nothing into it
         applied = {}
+        # Unique targets (resolved paths) skipped as lm-synced; compared with all unique
+        # targets at the end so an edit stub plus its 'fixes' entry count once, not twice.
+        fleet_skipped = set()
 
         # Validate empty anchors before any writes: otherwise a mixed batch can
         # report success while silently dropping part of the requested fix.
@@ -5657,8 +5696,7 @@ def parse_and_apply(content, repo_path, *, feedback_out=None, repo_full_name=Non
             for ed in edits:
                 if isinstance(ed, dict) and ed.get("search") == "":
                     filepath = ed.get("file") or ed.get("filepath") or ed.get("path")
-                    if repo_full_name and isinstance(filepath, str) and _fleet_synced_path(
-                            repo_full_name, _strip_repo_prefix(repo_root, filepath) or filepath):
+                    if _is_synced_target(repo_root, filepath, repo_full_name):
                         continue  # skipped later as fleet-owned; not an anchor failure
                     feedback["last_failures"].append(
                         f"{filepath}: search must be non-empty exact text from the file; "
@@ -5701,11 +5739,12 @@ def parse_and_apply(content, repo_path, *, feedback_out=None, repo_full_name=Non
                     continue
                 # Checked on the supplied and the repo-prefix-stripped path, before the
                 # existence guard, so neither a prefix nor a file absent here dodges it.
-                if repo_full_name and (_fleet_synced_path(repo_full_name, filepath) or _fleet_synced_path(
-                        repo_full_name, _strip_repo_prefix(repo_root, filepath) or "")):
+                _resolved = _resolve_target_path(repo_root, filepath, repo_full_name)
+                if _is_synced_target(repo_root, filepath, repo_full_name):
                     feedback["last_failures"].append(
                         f"{filepath} is synced from lm; edit it in lm, not in this repo")
-                    feedback["fleet_owned"] = feedback.get("fleet_owned", 0) + 1
+                    fleet_skipped.add(_resolved)
+                    feedback["fleet_owned"] = len(fleet_skipped)
                     continue
                 # The target must be a safe path to an existing file.
                 full_path = _safe_repo_target(repo_root, filepath)
@@ -5803,9 +5842,11 @@ def parse_and_apply(content, repo_path, *, feedback_out=None, repo_full_name=Non
 
         # --- 2) Full-file replacements (legacy / new files) ------------------
         for filepath, code in fixes.items():
-            if repo_full_name and _fleet_synced_path(repo_full_name, filepath):
+            _resolved = _resolve_target_path(repo_root, filepath, repo_full_name)
+            if _is_synced_target(repo_root, filepath, repo_full_name):
                 feedback["last_failures"].append(f"{filepath} is synced from lm; edit it in lm, not in this repo")
-                feedback["fleet_owned"] = feedback.get("fleet_owned", 0) + 1
+                fleet_skipped.add(_resolved)
+                feedback["fleet_owned"] = len(fleet_skipped)
                 continue
             # Confine writes to the cloned repo (abs/traversal/symlink escape).
             full_path = _safe_repo_target(repo_root, filepath)
@@ -5884,9 +5925,12 @@ def parse_and_apply(content, repo_path, *, feedback_out=None, repo_full_name=Non
             # the retry can give targeted feedback: edits present but every
             # anchor missed the file (requote the exact text) vs no edits/fixes
             # at all (return a non-empty edits array).
+            _targets = {_resolve_target_path(repo_root, k, repo_full_name) for k in (
+                [(e.get("file") or e.get("filepath") or e.get("path")) for e in edits if isinstance(e, dict)]
+                if isinstance(edits, list) else []) + (list(fixes) if isinstance(fixes, dict) else [])
+                if isinstance(k, str)}  # a non-string file value is malformed and never a target
             feedback["last_reason"] = (
-                "fleet_owned_file" if feedback.get("fleet_owned") and feedback["fleet_owned"] == (
-                    (len(edits) if isinstance(edits, list) else 0) + (len(fixes) if isinstance(fixes, dict) else 0))
+                "fleet_owned_file" if fleet_skipped and fleet_skipped == _targets
                 else "edit_anchor_miss" if feedback["last_failures"]
                 else "noop_edit" if feedback["noop_edits"] else "no_edits")
             return False, {}, 0.0
