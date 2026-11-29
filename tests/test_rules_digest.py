@@ -59,3 +59,13 @@ def test_digest_keeps_bullets_after_a_colon():
     d = fleet_checks.rules_digest()
     line = [ln for ln in d.splitlines() if "Caching contract" in ln][0]
     assert "in-memory cache" in line
+
+
+def test_rules_quoted_in_the_issue_do_not_block_the_issue_cap(monkeypatch):
+    """Rules pasted into the issue are left alone and the issue prefix is still capped."""
+    full = fleet_checks.rules_text()
+    issue = "X" * 500 + full
+    monkeypatch.setattr(fix_engine, "load_config",
+                        lambda: {"fix_prompt_rules_digest": True, "fix_prompt_issue_chars": 1000})
+    out = fix_engine._fix_body_for_coder(issue + "\n\n" + full + "\n\nTAIL", issue)
+    assert out.endswith("TAIL") and len(out) < len(issue) + len(full)

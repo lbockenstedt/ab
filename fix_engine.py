@@ -4972,18 +4972,21 @@ def _fix_body_for_coder(fix_body, issue_text):
     When fix_prompt_rules_digest is truthy, the full fleet rules text is replaced
     by a short digest to save tokens for small local coders."""
     cfg = load_config()
+    capped = _cap_fix_prompt_text(cfg, issue_text, None)[0]
+    # Only the text AB appended after the issue is swapped: rules quoted in the issue stay as written.
+    if fix_body.startswith(issue_text):
+        head, tail = capped, fix_body[len(issue_text):]
+    else:
+        head, tail = "", fix_body
     if cfg.get("fix_prompt_rules_digest", True):
         try:
             import fleet_checks as _fc
             full = _fc.rules_text()
-            if full and full in fix_body:
-                fix_body = fix_body.replace(full, _fc.rules_digest(int(cfg.get("fix_prompt_rules_chars", 0) or 0)))
-        except Exception:
+            if full and full in tail:
+                tail = tail.replace(full, _fc.rules_digest(int(cfg.get("fix_prompt_rules_chars", 0) or 0)))
+        except Exception:  # noqa: BLE001
             pass
-    capped = _cap_fix_prompt_text(cfg, issue_text, None)[0]
-    if capped == issue_text or not fix_body.startswith(issue_text):
-        return fix_body
-    return capped + fix_body[len(issue_text):]
+    return head + tail
 
 
 def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_override=None, requirements=None, used_model_out=None, retarget=False, avoid_paths=None, local_first=False, cloud_ok=False):
