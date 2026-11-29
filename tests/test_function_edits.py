@@ -150,3 +150,14 @@ def test_identical_copy_shown_does_not_stand_in(tmp_path):
     assert not ok and out == src
     ok, out, _ = _apply(tmp_path, edit, src=src, shown_text={"m.py": one + "\n" + one})
     assert ok and "return 1" in out
+
+
+def test_earlier_edit_cannot_hide_an_identical_unseen_copy(tmp_path):
+    """Editing the shown copy first must not make the unseen identical copy look shown."""
+    src = "class A:\n    def run(self):\n        return 0\n\n\nclass B:\n    def run(self):\n        return 0\n"
+    (tmp_path / "m.py").write_text(src)
+    one = "    def run(self):\n        return 0"
+    edits = [_fe("A.run", "def run(self):\n    return 5"), _fe("B.run", "def run(self):\n    return 1")]
+    ok, _, _ = fix_engine.parse_and_apply(json.dumps({"confidence": 0.9, "edits": edits}), str(tmp_path),
+                                          feedback_out={}, shown_text={"m.py": one})
+    assert "return 1" not in (tmp_path / "m.py").read_text()
