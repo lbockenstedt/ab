@@ -116,12 +116,15 @@ def test_extra_statement_after_function_is_a_miss(tmp_path):
     assert not ok and out == SRC
 
 
-def test_file_not_shown_in_full_is_a_miss(tmp_path):
-    """A function edit to a file the model saw only in windows is refused; a whole file is fine."""
+def test_function_not_shown_in_full_is_a_miss(tmp_path):
+    """A function edit is refused unless the old def appears whole in the code the model was shown."""
     edit = _fe("top", "def top(a):\n    return 1")
-    ok, out, fb = _apply(tmp_path, edit, whole_files=set())
-    assert not ok and out == SRC and "shown in full" in fb["last_failures"][0]
-    ok, out, _ = _apply(tmp_path, edit, whole_files={"m.py"})
+    ok, out, fb = _apply(tmp_path, edit, shown_text={})
+    assert not ok and out == SRC and "not shown in full" in fb["last_failures"][0]
+    half = {"m.py": "... (showing lines 1-5) ...\ndef top(a):\n"}
+    ok, out, _ = _apply(tmp_path, edit, shown_text=half)
+    assert not ok and out == SRC
+    ok, out, _ = _apply(tmp_path, edit, shown_text={"m.py": "x\n" + SRC.split("\n\n\n")[1] + "\n...\n"})
     assert ok and "return 1" in out
 
 
@@ -129,3 +132,54 @@ def test_generation_schema_allows_function_edits():
     """The structured-output schema must not require 'search', or providers cannot emit the function form."""
     item = fix_engine._FIX_GENERATION_JSON_SCHEMA["properties"]["edits"]["items"]
     assert "function" in item["properties"] and "search" not in item["required"]
+
+
+def test_shown_in_prompt_keeps_the_part_before_the_cap():
+    """A file cut by the total-context cap keeps its leading part; a file the cap removed is dropped."""
+    ctx = "\n--- FILE: a.py ---\nAAAA\nBBBB\n--- FILE: b.py ---\nCC"
+    out = fix_engine._shown_in_prompt(ctx, {"a.py": (ctx.index("AAAA"), "AAAA\nBBBB"),
+                                            "b.py": (ctx.index("CC"), "CCCCCC"), "c.py": (len(ctx), "D")})
+    assert out == {"a.py": "AAAA\nBBBB", "b.py": "CC"}
+
+
+def test_identical_copy_shown_does_not_stand_in(tmp_path):
+    """Two identical defs but only one shown: an edit naming the unseen one is refused."""
+    src = "class A:\n    def run(self):\n        return 0\n\n\nclass B:\n    def run(self):\n        return 0\n"
+    one = "    def run(self):\n        return 0"
+    edit = _fe("B.run", "def run(self):\n    return 1")
+    ok, out, _ = _apply(tmp_path, edit, src=src, shown_text={"m.py": one})
+    assert not ok and out == src
+    ok, out, _ = _apply(tmp_path, edit, src=src, shown_text={"m.py": one + "\n" + one})
+    assert ok and "return 1" in out
+
+
+def test_earlier_edit_cannot_hide_an_identical_unseen_copy(tmp_path):
+    """Editing the shown copy first must not make the unseen identical copy look shown."""
+    src = "class A:\n    def run(self):\n        return 0\n\n\nclass B:\n    def run(self):\n        return 0\n"
+    (tmp_path / "m.py").write_text(src)
+    one = "    def run(self):\n        return 0"
+    edits = [_fe("A.run", "def run(self):\n    return 5"), _fe("B.run", "def run(self):\n    return 1")]
+    ok, _, _ = fix_engine.parse_and_apply(json.dumps({"confidence": 0.9, "edits": edits}), str(tmp_path),
+                                          feedback_out={}, shown_text={"m.py": one})
+    assert "return 1" not in (tmp_path / "m.py").read_text()
+
+
+def test_search_edit_cannot_make_unseen_function_look_shown(tmp_path):
+    """A search/replace that rewrites an unseen def must not let a function edit replace it."""
+    src = "def a():\n    return 0\n\n\ndef b():\n    return 0\n"
+    (tmp_path / "m.py").write_text(src)
+    edits = [{"file": "m.py", "search": "def b():\n    return 0", "replace": "def b():\n    return 9"},
+             _fe("b", "def b():\n    return 1")]
+    fix_engine.parse_and_apply(json.dumps({"confidence": 0.9, "edits": edits}), str(tmp_path),
+                               feedback_out={}, shown_text={"m.py": "def a():\n    return 0"})
+    assert "return 1" not in (tmp_path / "m.py").read_text()
+
+
+def test_shown_in_prompt_uses_recorded_offsets_not_quoted_headers():
+    """A file block quoted inside a.py, with b's code after it, must not count for b when the
+    real b block was cut by the cap."""
+    body = "x = 1\ndef f():\n    return 0\n"
+    a = "s = 1\n# --- FILE: b.py ---\n" + body
+    ctx = "\n--- FILE: a.py ---\n" + a
+    out = fix_engine._shown_in_prompt(ctx, {"a.py": (ctx.index(a), a), "b.py": (len(ctx) + 40, body)})
+    assert "b.py" not in out and out["a.py"] == a
