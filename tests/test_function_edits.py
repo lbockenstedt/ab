@@ -108,3 +108,18 @@ def test_span_helper_edges():
     """Unparseable source and a missing name give None."""
     assert fix_engine._function_edit_span("def (:", "x") is None
     assert fix_engine._function_edit_span(SRC, "Svc.nothing") is None
+
+
+def test_extra_statement_after_function_is_a_miss(tmp_path):
+    """A replacement with a second function or statement is not a single-function replace."""
+    ok, out, _ = _apply(tmp_path, _fe("top", "def top(a):\n    return a\n\ndef extra():\n    pass"))
+    assert not ok and out == SRC
+
+
+def test_file_not_shown_in_full_is_a_miss(tmp_path):
+    """A function edit to a file the model saw only in windows is refused; a whole file is fine."""
+    edit = _fe("top", "def top(a):\n    return 1")
+    ok, out, fb = _apply(tmp_path, edit, whole_files=set())
+    assert not ok and out == SRC and "shown in full" in fb["last_failures"][0]
+    ok, out, _ = _apply(tmp_path, edit, whole_files={"m.py"})
+    assert ok and "return 1" in out

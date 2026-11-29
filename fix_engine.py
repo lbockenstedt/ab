@@ -5006,6 +5006,7 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
     relevant_files = relevant_files[:max_files]
     identifiers = _issue_identifiers(issue_body)
     context_code = ""
+    whole_files = set()  # files shown in full: only these may take a whole-function edit
     # Read each file into the prompt context.
     for f_path in relevant_files:
         full_p = os.path.join(repo_path, f_path)
@@ -5013,6 +5014,7 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
             try:
                 with open(full_p, 'r') as f:
                     content = f.read()
+                _orig_content = content
                 if len(content) > max_file_chars:
                     # Large file: window around the buggy region (identifiers from
                     # the issue) so the model actually SEES the bug. A blind head
@@ -5028,6 +5030,8 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
                         content = windowed
                         logger.info(f"apply_ai_fix: {f_path} windowed around issue identifiers ({len(content)} chars)")
                 # Add the file and stop once the total context limit is reached.
+                if len(context_code) + len(content) < max_ctx_chars and content == _orig_content:
+                    whole_files.add(f_path)
                 context_code += f"\n--- FILE: {f_path} ---\n{content}\n"
                 if len(context_code) >= max_ctx_chars:
                     context_code = context_code[:max_ctx_chars] + "\n…[context truncated to stay under provider limit]\n"
@@ -5120,6 +5124,7 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
             requirements, min_context_tokens=max(requirements.min_context_tokens, len(prompt) // 4))
         if isinstance(used_model_out, dict):
             used_model_out["prompt_chars"] = len(prompt)  # for the failure log
+            used_model_out["whole_files"] = whole_files
         # Hold the model that WRITES the fix to the same bar as the panel that
         # judges it. Applied here because every fix path -- PR remediation,
         # issue fixing, retries that escalate complexity -- funnels through this
@@ -5576,7 +5581,7 @@ def _apply_function_edit(source, qualname, replacement):
         stmts = _ast.parse(body).body
     except (SyntaxError, ValueError):
         return None
-    if not stmts or not isinstance(stmts[0], (_ast.FunctionDef, _ast.AsyncFunctionDef)) \
+    if len(stmts) != 1 or not isinstance(stmts[0], (_ast.FunctionDef, _ast.AsyncFunctionDef)) \
             or stmts[0].name != qualname.split(".")[-1]:
         return None
     new = "".join((indent + ln if ln.strip() else ln) for ln in body.splitlines(keepends=True))
@@ -5585,11 +5590,13 @@ def _apply_function_edit(source, qualname, replacement):
     return source[:start] + new + source[end:]
 
 
-def parse_and_apply(content, repo_path, *, feedback_out=None, repo_full_name=None, function_edits=True):
+def parse_and_apply(content, repo_path, *, feedback_out=None, repo_full_name=None, function_edits=True, whole_files=None):
     """Parse a model's fix JSON (targeted edits or whole files) and apply it under repo_path.
     Return (ok, fixes, confidence); write diagnostics to optional caller-owned feedback_out.
     repo_full_name, when given, skips edits to files lm syncs into that repo (_fleet_synced_path).
     function_edits=False rejects {"file","function","replace"} edits (see _apply_function_edit).
+    whole_files, when a set, limits those edits to files the model saw in full, so a function
+    edit cannot delete lines that were outside the shown windows.
     """
     import re as _re, ast as _ast
     feedback = {} if feedback_out is None else feedback_out
@@ -5850,11 +5857,14 @@ def parse_and_apply(content, repo_path, *, feedback_out=None, repo_full_name=Non
                 current = file_contents[full_path]
                 if is_func:
                     # Replace the whole function by its ast line span; no verbatim anchor needed.
+                    _seen = whole_files is None or os.path.relpath(full_path, repo_root) in whole_files
                     _new = (_apply_function_edit(current, ed["function"], replace)
-                            if function_edits else None)
+                            if function_edits and _seen else None)
                     if _new is None:
                         _miss.append(
                             f"{filepath}: function edits are disabled" if not function_edits else
+                            f"{filepath}: function edits need a file shown in full; use search/replace"
+                            if not _seen else
                             f"{filepath}: function '{ed['function']}' not found or ambiguous "
                             "(or replacement does not parse)")
                     else:
@@ -6633,7 +6643,8 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                         logger.info(f"Resuming from queued review for {issue_id} using saved fix.")
                         success_applied, fixes, confidence = parse_and_apply(
                             json.dumps(pending_fix), path, feedback_out=parse_feedback,
-                            repo_full_name=_fleet_guard_repo, function_edits=_func_edits)
+                            repo_full_name=_fleet_guard_repo, function_edits=_func_edits,
+                            whole_files=set())
                         # Clear the pending status now that we're processing it
                         def resume_review(current):
                             """A deleted record must not be restored by a stale resume."""
@@ -6656,7 +6667,8 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                                                               and config.get("fix_frontier_last_attempt", True)))
                         success_applied, fixes, confidence = parse_and_apply(
                             fix_code, path, feedback_out=parse_feedback, repo_full_name=_fleet_guard_repo,
-                            function_edits=_func_edits)
+                            function_edits=_func_edits,
+                            whole_files=used_model_out.get("whole_files"))
                     # Remember which model built this fix.
                     built_key = used_model_out.get("key")
                     # Every attempt's reply hash, so the failure log can flag a repeated reply.
