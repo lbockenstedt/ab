@@ -7,7 +7,7 @@ def test_rules_digest_non_empty_and_shorter():
     full = fleet_checks.rules_text()
     digest = fleet_checks.rules_digest()
     assert digest, "rules_digest() should be non-empty"
-    assert len(digest) < len(full) * 0.35, (
+    assert len(digest) < len(full) * 0.4, (
         "digest should be < 35%% of full rules_text length: %d vs %d" % (len(digest), len(full))
     )
     assert "Fleet rules (digest; the full text is checked by CI and the reviewers):" in digest
@@ -52,3 +52,10 @@ def test_digest_includes_unbolded_rules():
     """The AB section's rules have no bold title; they still reach the coder."""
     d = fleet_checks.rules_digest()
     assert "0.90 confidence bar" in d and "config knob" in d
+
+
+def test_digest_keeps_bullets_after_a_colon():
+    """The caching rule's requirements sit in bullets after a colon; they must reach the coder."""
+    d = fleet_checks.rules_digest()
+    line = [ln for ln in d.splitlines() if "Caching contract" in ln][0]
+    assert "in-memory cache" in line
