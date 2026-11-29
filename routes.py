@@ -2784,6 +2784,7 @@ async def settings_page(request: Request):
     settings["feature_boundaries_json"] = json.dumps(config.get("feature_boundaries") or [], indent=2)
     # Self-log scan on by default.
     config.setdefault("self_log_scan_enabled", True)
+    config.setdefault("dismiss_no_code_change", True)
     # PR pre-review defaults OFF (opt-in); display-only default so the checkbox renders.
     config.setdefault("pr_review_enabled", False)
     config.setdefault("pr_review_lm_summary_repos", [])
@@ -3848,6 +3849,7 @@ async def save_settings(request: Request):
     # as GitHub issues in self_diagnosis_repo. On by default (self-diagnosis);
     # turn OFF to stop AppBuilder from monitoring/filing its own logs.
     config_data["self_log_scan_enabled"] = data.get("self_log_scan_enabled") == "on"
+    config_data["dismiss_no_code_change"] = data.get("dismiss_no_code_change") == "on"
     # Chat tools on or off.
     config_data["CHAT_TOOLS_ENABLED"] = data.get("CHAT_TOOLS_ENABLED") == "on"
     # Daily AI spend gate on or off (fleet rule 1.10).

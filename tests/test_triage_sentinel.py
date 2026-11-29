@@ -55,12 +55,14 @@ def test_no_change_hands_the_issue_to_ops_and_redacts_the_reason(monkeypatch):
                 if isinstance(n, ast.FunctionDef) and n.name == "_stop_no_code_change")
     store, comments, labelled = {"o/r:1": {"title": "T", "auto_retries": 1}}, [], []
     log = type("L", (), {"__getattr__": lambda s, _: (lambda *a, **k: None)})()
-    scan = type("S", (), {"mark_no_code_change": staticmethod(lambda i: labelled.append(i) or True)})
+    dismissed, cfg = [], {}
+    scan = type("S", (), {"mark_no_code_change": staticmethod(lambda i: labelled.append(i) or True),
+                          "dismiss_no_code_change": staticmethod(lambda i: dismissed.append(i) or True)})
     import sys
     monkeypatch.setitem(sys.modules, "log_scan", scan)
     ns = {"datetime": __import__("datetime").datetime, "timedelta": __import__("datetime").timedelta, "logger": log,
           "github_ops": type("G", (), {"redact_identity": staticmethod(lambda t: t.replace("10.0.0.5", "<ip>"))}),
-          "update_processed": lambda fn: fn(store), "update_task_state": lambda **k: None}
+          "load_config": lambda: cfg, "update_processed": lambda fn: fn(store), "update_task_state": lambda **k: None}
     ns["_public_reason"] = lambda t: ns["github_ops"].redact_identity(t)
     exec(ast.get_source_segment(src, node), ns)
     issue = type("I", (), {"create_comment": lambda s, t: comments.append(t)})()
@@ -75,6 +77,13 @@ def test_no_change_hands_the_issue_to_ops_and_redacts_the_reason(monkeypatch):
     assert store["o/r:1"]["status"] == "failed"
     assert store["o/r:1"]["last_recurrence_at"] > store["o/r:1"]["timestamp"]  # the bounded retry applies
     assert "10.0.0.5" not in rec["reason"] and "10.0.0.5" not in comments[0] and labelled == [issue]
+    assert dismissed == [issue] and "dismissed" in comments[0]  # a handed issue is closed as dismissed
+    cfg["dismiss_no_code_change"] = False  # the knob leaves it open in the ops lane
+    ns["_stop_no_code_change"](issue, "o/r:1", "slow device", None)
+    assert dismissed == [issue]
+    cfg["dismiss_no_code_change"] = True  # a probable (not diagnosed) cause is never dismissed
+    ns["_stop_no_code_change"](issue, "o/r:1", "slow device", None, dismiss=False)
+    assert dismissed == [issue]
 
 
 def test_sentinel_prompt_ignores_the_strict_evidence_rule():

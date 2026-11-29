@@ -1547,8 +1547,9 @@ def _public_reason(text):
     return github_ops.redact_identity(text)[:600]
 
 
-def _stop_no_code_change(issue, issue_id, why, repo_git):
-    """The coder found no code cause: hand the issue to ops (label, record) and stop retrying."""
+def _stop_no_code_change(issue, issue_id, why, repo_git, dismiss=True):
+    """The coder found no code cause: hand the issue to ops (label, record) and stop retrying.
+    dismiss=False keeps it open for a person (a probable, not diagnosed, cause)."""
     try:
         if repo_git is not None:
             repo_git.git.reset("--hard", "HEAD")
@@ -1561,11 +1562,17 @@ def _stop_no_code_change(issue, issue_id, why, repo_git):
     # label or marker, record it failed instead (bounded retry, then a person), so the status matches the labels.
     # The handoff runs before the comment so the comment never outruns the state.
     handed = log_scan.mark_no_code_change(issue)
+    # A diagnosis with no code cause closes the issue as dismissed, so the same report coming in
+    # again is suppressed rather than filed and attempted again (knob dismiss_no_code_change).
+    dismissed = bool(handed and dismiss and load_config().get("dismiss_no_code_change", True)
+                     and log_scan.dismiss_no_code_change(issue))
     try:
         # Model-written prose never goes into the public comment (a secret can take any shape);
         # the redacted reason stays in AB's own record. The analysis is already on the issue.
         issue.create_comment("🤖 **AppBuilder Triage**\n\nThe coder found no code change that fixes this, so it "
                              "is an operational matter for a person to look at."
+                             + (" Closing it as dismissed; a repeat of the same report is ignored "
+                                "unless a person removes the `ab-dismissed` label and reopens it." if dismissed else "")
                              + ("" if handed else "\n\n(The ops-alert handoff failed; AppBuilder will retry it a "
                                                   "bounded number of times, then ask a person.)"))
     except Exception as ce:  # noqa: BLE001 - the comment is best effort
@@ -6899,7 +6906,7 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                                         issue, issue_id,
                                         "A reviewer rejected the final code fix (after earlier rejected attempts) for this health-check finding, so the "
                                         "cause is probably the host or network, not the code. Reviewer: "
-                                        + str(critique or "")[:400], repo_git)
+                                        + str(critique or "")[:400], repo_git, dismiss=False)
                                 error_context = f"Reviewer rejected the fix: {critique}"
                                 # Record the files this rejected attempt modified so
                                 # the re-targeted retry excludes them (never re-lead
