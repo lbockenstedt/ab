@@ -119,6 +119,7 @@ class Harness:
         self.verify = list(verify or [])
         self.rec = []
         self.pr = _PR()
+        self.parse_kw = []   # kwargs each parse_and_apply call received
         self.error_contexts = []   # the feedback handed to each apply_ai_fix call
         self.log = _Logger()
         self.qa = qa
@@ -133,7 +134,8 @@ class Harness:
         """Return a parser fake that fills caller-owned retry feedback."""
         harness = self
 
-        def parse_and_apply(fix_code, path, *, feedback_out=None):
+        def parse_and_apply(fix_code, path, *, feedback_out=None, **kw):
+            harness.parse_kw.append(kw)
             i = len(harness.error_contexts) - 1
             res = harness.parse_results[min(i, len(harness.parse_results) - 1)]
             if isinstance(res, tuple):
@@ -442,3 +444,11 @@ def test_a_code_objection_never_touches_the_description():
     assert ok is True
     assert h.desc_fix_calls == []
     assert len(h.error_contexts) == 1
+
+
+def test_pr_fix_passes_function_edit_guards():
+    """The PR path hands parse_and_apply the knob and the shown-in-full files, as the issue path does."""
+    h = Harness(parse_results=[True], reviews=[APPROVE])
+    h.run()
+    assert h.parse_kw and "function_edits" in h.parse_kw[0]
+    assert isinstance(h.parse_kw[0]["whole_files"], set)
