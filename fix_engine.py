@@ -4997,13 +4997,16 @@ def _shown_in_prompt(context_code, shown_text):
     out = {}
     for path, content in shown_text.items():
         marker = "\n--- FILE: %s ---\n" % path
+        # A header-like string quoted inside an earlier file's source is skipped: only an
+        # occurrence whose following text is this file's own code counts as its block.
         at = context_code.find(marker)
-        if at < 0:
-            continue
-        start = at + len(marker)
-        part = context_code[start:start + len(content)]
-        if part:
-            out[path] = part
+        while at >= 0:
+            start = at + len(marker)
+            part = context_code[start:start + len(content)]
+            if part and content.startswith(part):
+                out[path] = part
+                break
+            at = context_code.find(marker, at + 1)
     return out
 
 

@@ -172,3 +172,12 @@ def test_search_edit_cannot_make_unseen_function_look_shown(tmp_path):
     fix_engine.parse_and_apply(json.dumps({"confidence": 0.9, "edits": edits}), str(tmp_path),
                                feedback_out={}, shown_text={"m.py": "def a():\n    return 0"})
     assert "return 1" not in (tmp_path / "m.py").read_text()
+
+
+def test_shown_in_prompt_ignores_header_quoted_in_earlier_file():
+    """A '--- FILE: x ---' line inside another file's code must not be taken as x's block."""
+    hdr = "\n--- FILE: b.py ---\n"
+    a = "s = '''" + hdr + "def f():\n    return 0\n'''\n"
+    ctx = "\n--- FILE: a.py ---\n" + a + "\n--- FILE: b.py ---\n" + "x = 1\n"
+    out = fix_engine._shown_in_prompt(ctx, {"a.py": a, "b.py": "x = 1\ndef f():\n    return 0\n"})
+    assert out["b.py"] == "x = 1\n"
