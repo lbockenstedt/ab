@@ -2404,6 +2404,12 @@
                                         Self-monitor AppBuilder logs (file issues for AppBuilder's own errors)
                                     </label>
                                 </div>
+                                <div class="flex items-center gap-3 mt-2">
+                                    <input type="checkbox" name="dismiss_no_code_change" id="dismiss_no_code_change" {{ 'checked' if settings.dismiss_no_code_change else '' }} class="w-4 h-4 text-primary-text focus:ring-brand">
+                                    <label for="dismiss_no_code_change" class="text-xs font-medium text-slate-700" title="On by default: when AppBuilder concludes an issue has no code cause it labels it ab-dismissed and closes it, so a repeat of the same report is ignored. Turn off to leave such issues open for a person.">
+                                        Close no-code-cause issues as dismissed (ignore repeat reports)
+                                    </label>
+                                </div>
                                 <label class="text-sm font-medium text-slate-600 block mt-2">Log File Path</label>
                                 <input type="text" name="LOG_FILE_PATH" value="{{ settings.LOG_FILE_PATH }}" class="w-full p-2 rounded-lg outline-none focus:ring-2 focus:ring-brand" placeholder="/var/log/ab/ab.log">
                             </div>
