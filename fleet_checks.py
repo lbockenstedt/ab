@@ -978,6 +978,39 @@ def rules_text():
         return ""
 
 
+def rules_digest(max_chars=0):
+    """A short form of the fleet rules for small local coders: section headings
+    plus one line per numbered rule.
+
+    Each rule keeps its bold title and the first sentence after it (cut to 110
+    chars). The full text still goes to reviewers; the digest only shrinks the
+    coder's prompt. max_chars > 0 truncates the result."""
+    text = rules_text()
+    if not text:
+        return ""
+    lines = []
+    for line in text.splitlines():
+        if line.startswith("## "):
+            lines.append(line)
+        else:
+            m = re.match(r"^(\d+)\.\s+\*\*(.+?)\*\*\s*(.*)$", line)
+            if m:
+                n, title, rest = m.group(1), m.group(2), m.group(3)
+                if rest:
+                    dot = rest.find(". ")
+                    if dot >= 0:
+                        rest = rest[:dot + 2]
+                    if len(rest) > 110:
+                        rest = rest[:110]
+                    lines.append("%s. %s: %s" % (n, title, rest))
+                else:
+                    lines.append("%s. %s" % (n, title))
+    result = "Fleet rules (digest; the full text is checked by CI and the reviewers):\n" + "\n".join(lines)
+    if max_chars > 0 and len(result) > max_chars:
+        result = result[:max_chars]
+    return result
+
+
 def blocking(findings):
     """Findings that must be fixed before AB pushes (errors and warnings)."""
     return [f for f in findings or [] if f.get("level") in ("error", "warning")]

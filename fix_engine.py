@@ -4966,10 +4966,21 @@ def _cap_fix_prompt_text(config, issue_body, error_context):
 
 
 def _fix_body_for_coder(fix_body, issue_text):
-    """Return fix_body with its leading issue_text cut to the fix_prompt_issue_chars knob, the
-    rest (rules, skills, regression and prior-failure context) kept whole. The reviewers keep
-    the uncut fix_body, so they judge against the full issue."""
-    capped = _cap_fix_prompt_text(load_config(), issue_text, None)[0]
+    """Return fix_body with its leading issue_text cut to the fix_prompt_issue_chars knob,
+    the rest (rules, skills, regression and prior-failure context) kept whole.
+    The reviewers keep the uncut fix_body, so they judge against the full issue.
+    When fix_prompt_rules_digest is truthy, the full fleet rules text is replaced
+    by a short digest to save tokens for small local coders."""
+    cfg = load_config()
+    if cfg.get("fix_prompt_rules_digest", True):
+        try:
+            import fleet_checks as _fc
+            full = _fc.rules_text()
+            if full and full in fix_body:
+                fix_body = fix_body.replace(full, _fc.rules_digest(int(cfg.get("fix_prompt_rules_chars", 0) or 0)))
+        except Exception:
+            pass
+    capped = _cap_fix_prompt_text(cfg, issue_text, None)[0]
     if capped == issue_text or not fix_body.startswith(issue_text):
         return fix_body
     return capped + fix_body[len(issue_text):]

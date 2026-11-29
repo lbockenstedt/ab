@@ -1,0 +1,39 @@
+import main  # noqa: F401
+import fix_engine
+import fleet_checks
+
+
+def test_rules_digest_non_empty_and_shorter():
+    full = fleet_checks.rules_text()
+    digest = fleet_checks.rules_digest()
+    assert digest, "rules_digest() should be non-empty"
+    assert len(digest) < len(full) * 0.25, (
+        "digest should be < 25%% of full rules_text length: %d vs %d" % (len(digest), len(full))
+    )
+    assert "Fleet rules (digest; the full text is checked by CI and the reviewers):" in digest
+    assert any(line.startswith("1. ") for line in digest.splitlines()), (
+        "digest should contain at least one line starting with '1. '"
+    )
+
+
+def test_rules_digest_max_chars():
+    digest = fleet_checks.rules_digest(500)
+    assert len(digest) <= 500, "rules_digest(500) should be <= 500 chars"
+
+
+def test_fix_body_for_coder_with_digest_true(monkeypatch):
+    full = fleet_checks.rules_text()
+    fix_body = "ISSUE\n\n" + full + "\n\nTAIL"
+    monkeypatch.setattr(fix_engine, "load_config", lambda: {"fix_prompt_rules_digest": True})
+    result = fix_engine._fix_body_for_coder(fix_body, "ISSUE")
+    assert "TAIL" in result
+    assert "ISSUE" in result
+    assert full not in result
+
+
+def test_fix_body_for_coder_with_digest_false(monkeypatch):
+    full = fleet_checks.rules_text()
+    fix_body = "ISSUE\n\n" + full + "\n\nTAIL"
+    monkeypatch.setattr(fix_engine, "load_config", lambda: {"fix_prompt_rules_digest": False})
+    result = fix_engine._fix_body_for_coder(fix_body, "ISSUE")
+    assert result == fix_body
