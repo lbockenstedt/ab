@@ -982,8 +982,8 @@ def rules_digest(max_chars=0):
     """A short form of the fleet rules for small local coders: section headings
     plus one line per numbered rule.
 
-    Each rule keeps its bold title and the first sentence after it (cut to 110
-    chars). The full text still goes to reviewers; the digest only shrinks the
+    Each rule keeps its title (if bold) and its first sentence, including wrapped lines and
+    bullets, cut to about 140 characters. The full text still goes to reviewers; the digest only shrinks the
     coder's prompt. max_chars > 0 truncates the result."""
     text = rules_text()
     if not text:
