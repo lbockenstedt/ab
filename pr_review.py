@@ -3004,7 +3004,9 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
                 # Apply the edits to the checkout.
                 parse_feedback = {}
                 success_applied, fixes, confidence = parse_and_apply(
-                    fix_code, path, feedback_out=parse_feedback)
+                    fix_code, path, feedback_out=parse_feedback,
+                    function_edits=bool(config.get("fix_function_edits", True)),
+                    whole_files=used_model_out.get("whole_files", set()))
                 if not success_applied:
                     # Classify WHY, exactly as the issue loop does. Telling a
                     # model to "fix its JSON" when the JSON was valid but the
