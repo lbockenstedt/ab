@@ -2480,9 +2480,11 @@ _FIX_GENERATION_JSON_SCHEMA = {
                 "properties": {
                     "file": {"type": "string", "description": "repo-relative path"},
                     "search": {"type": "string", "description": "exact substring to find"},
+                    "function": {"type": "string",
+                                 "description": "instead of search: a Python function name or Class.name; replace is then its whole new def"},
                     "replace": {"type": "string", "description": "its replacement"},
                 },
-                "required": ["file", "search", "replace"],
+                "required": ["file", "replace"],
             },
         },
     },
@@ -5030,9 +5032,10 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
                         content = windowed
                         logger.info(f"apply_ai_fix: {f_path} windowed around issue identifiers ({len(content)} chars)")
                 # Add the file and stop once the total context limit is reached.
-                if len(context_code) + len(content) < max_ctx_chars and content == _orig_content:
+                _block = f"\n--- FILE: {f_path} ---\n{content}\n"
+                if content == _orig_content and len(context_code) + len(_block) < max_ctx_chars:
                     whole_files.add(f_path)
-                context_code += f"\n--- FILE: {f_path} ---\n{content}\n"
+                context_code += _block
                 if len(context_code) >= max_ctx_chars:
                     context_code = context_code[:max_ctx_chars] + "\n…[context truncated to stay under provider limit]\n"
                     logger.info(f"apply_ai_fix context capped at {max_ctx_chars} chars across {len(relevant_files)} files")

@@ -123,3 +123,9 @@ def test_file_not_shown_in_full_is_a_miss(tmp_path):
     assert not ok and out == SRC and "shown in full" in fb["last_failures"][0]
     ok, out, _ = _apply(tmp_path, edit, whole_files={"m.py"})
     assert ok and "return 1" in out
+
+
+def test_generation_schema_allows_function_edits():
+    """The structured-output schema must not require 'search', or providers cannot emit the function form."""
+    item = fix_engine._FIX_GENERATION_JSON_SCHEMA["properties"]["edits"]["items"]
+    assert "function" in item["properties"] and "search" not in item["required"]
