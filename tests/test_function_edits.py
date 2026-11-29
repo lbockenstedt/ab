@@ -1,0 +1,110 @@
+"""Function-replacement edits: {"file","function","replace"} located by ast, no verbatim anchor."""
+import json
+
+import main  # noqa: F401 - import first: fix_engine has a circular import without it
+import fix_engine
+
+SRC = '''import os
+
+
+def top(a):
+    return a
+
+
+class Svc:
+    @staticmethod
+    def run(x):
+        return x
+
+    def stop(self):
+        return 0
+
+
+def outer():
+    def inner():
+        return 1
+    return inner
+
+
+def run(y):
+    return y
+'''
+
+
+def _apply(tmp_path, edit, src=SRC, name="m.py", **kw):
+    """Write src, apply one edit through parse_and_apply; return (ok, new text, feedback)."""
+    (tmp_path / name).write_text(src)
+    fb = {}
+    ok, _, _ = fix_engine.parse_and_apply(
+        json.dumps({"confidence": 0.9, "edits": [edit]}), str(tmp_path), feedback_out=fb, **kw)
+    return ok, (tmp_path / name).read_text(), fb
+
+
+def _fe(function, replace, file="m.py"):
+    """Build a function edit."""
+    return {"file": file, "function": function, "replace": replace}
+
+
+def test_module_function_replaced(tmp_path):
+    """A module-level function is replaced whole."""
+    ok, out, _ = _apply(tmp_path, _fe("top", "def top(a):\n    return a + 1"))
+    assert ok and "return a + 1" in out and "return a\n" not in out.split("class")[0]
+
+
+def test_method_via_class_name_and_indent_reapplied(tmp_path):
+    """Class.name picks the method; an unindented replacement is re-indented, decorators span replaced."""
+    ok, out, _ = _apply(tmp_path, _fe("Svc.run", "    @staticmethod\n    def run(x):\n        return x * 2"))
+    assert ok
+    assert "    @staticmethod\n    def run(x):\n        return x * 2\n\n    def stop" in out
+    assert out.count("@staticmethod") == 1
+    ok, out, _ = _apply(tmp_path, _fe("Svc.stop", "def stop(self):\n    return 5"))
+    assert ok and "    def stop(self):\n        return 5\n" in out
+
+
+def test_nested_function_found(tmp_path):
+    """A nested function is found by its bare name."""
+    ok, out, _ = _apply(tmp_path, _fe("inner", "def inner():\n    return 2"))
+    assert ok and "        return 2\n    return inner" in out
+
+
+def test_ambiguous_bare_name_is_a_miss(tmp_path):
+    """'run' is a module function and a method: ambiguous, so a miss naming the function."""
+    ok, out, fb = _apply(tmp_path, _fe("run", "def run(y):\n    return 0"))
+    assert not ok and out == SRC
+    assert "'run'" in fb["last_failures"][0] and fb["last_reason"] == "edit_anchor_miss"
+
+
+def test_unknown_name_is_a_miss(tmp_path):
+    """A function that does not exist is a miss."""
+    ok, out, fb = _apply(tmp_path, _fe("nope", "def nope():\n    pass"))
+    assert not ok and out == SRC and "not found" in fb["last_failures"][0]
+
+
+def test_rename_is_a_miss(tmp_path):
+    """A replacement that renames the function is rejected."""
+    ok, out, _ = _apply(tmp_path, _fe("top", "def other(a):\n    return a"))
+    assert not ok and out == SRC
+
+
+def test_syntax_error_is_a_miss(tmp_path):
+    """A replacement that does not parse is rejected."""
+    ok, out, _ = _apply(tmp_path, _fe("top", "def top(a:\n    return a"))
+    assert not ok and out == SRC
+
+
+def test_knob_off_is_a_miss(tmp_path):
+    """With function_edits off the edit is refused with a clear message."""
+    ok, out, fb = _apply(tmp_path, _fe("top", "def top(a):\n    return 1"), function_edits=False)
+    assert not ok and out == SRC and "disabled" in fb["last_failures"][0]
+
+
+def test_non_py_file_is_not_a_function_edit(tmp_path):
+    """A non-.py file with a 'function' key is a malformed edit, never applied."""
+    ok, out, _ = _apply(tmp_path, _fe("top", "def top(a):\n    return 1", file="m.txt"), name="m.txt")
+    assert not ok and out == SRC
+
+
+def test_span_helper_edges():
+    """Unparseable source and a missing name give None."""
+    assert fix_engine._function_edit_span("def (:", "x") is None
+    assert fix_engine._function_edit_span(SRC, "Svc.nothing") is None
