@@ -994,11 +994,12 @@ def rules_digest(max_chars=0):
         if line.startswith("## "):
             lines.append(line)
             continue
-        m = re.match(r"^(\d+)\.\s+\*\*(.+?)\*\*\s*(.*)$", line)
-        if not m:
+        m = re.match(r"^(\d+)\.\s+(?:\*\*(.+?)\*\*\s*|())(.*)$", line)
+        if not m or not (m.group(2) or m.group(4)):
             continue
+        # An unbolded rule has no title: its own text is the rule.
+        title, rest = (m.group(2), m.group(4)) if m.group(2) else ("Rule", m.group(4))
         # A rule's wording can wrap onto the following lines, or sit in its first bullet.
-        rest = m.group(3)
         for nxt in src[i + 1:]:
             if not nxt.strip() or re.match(r"^\d+\.\s", nxt) or nxt.startswith("#"):
                 break
@@ -1009,8 +1010,8 @@ def rules_digest(max_chars=0):
         if dot:
             rest = rest[:dot.start() + 1]
         rest = rest.replace("**", "")[:110]
-        lines.append("%s. %s: %s" % (m.group(1), m.group(2), rest) if rest
-                     else "%s. %s" % (m.group(1), m.group(2)))
+        lines.append("%s. %s: %s" % (m.group(1), title, rest) if rest
+                     else "%s. %s" % (m.group(1), title))
     result = "Fleet rules (digest; the full text is checked by CI and the reviewers):\n" + "\n".join(lines)
     if max_chars > 0 and len(result) > max_chars:
         result = result[:max_chars]

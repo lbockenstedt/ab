@@ -46,3 +46,9 @@ def test_digest_keeps_wrapped_and_bullet_wording():
     assert "vault" in vault.split(":", 1)[1].lower()
     tenant = [ln for ln in d.splitlines() if "Everything is tenant-scoped" in ln][0]
     assert tenant.split(":", 1)[1].strip()
+
+
+def test_digest_includes_unbolded_rules():
+    """The AB section's rules have no bold title; they still reach the coder."""
+    d = fleet_checks.rules_digest()
+    assert "0.90 confidence bar" in d and "config knob" in d
