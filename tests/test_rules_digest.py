@@ -7,8 +7,8 @@ def test_rules_digest_non_empty_and_shorter():
     full = fleet_checks.rules_text()
     digest = fleet_checks.rules_digest()
     assert digest, "rules_digest() should be non-empty"
-    assert len(digest) < len(full) * 0.25, (
-        "digest should be < 25%% of full rules_text length: %d vs %d" % (len(digest), len(full))
+    assert len(digest) < len(full) * 0.35, (
+        "digest should be < 35%% of full rules_text length: %d vs %d" % (len(digest), len(full))
     )
     assert "Fleet rules (digest; the full text is checked by CI and the reviewers):" in digest
     assert any(line.startswith("1. ") for line in digest.splitlines()), (
@@ -37,3 +37,12 @@ def test_fix_body_for_coder_with_digest_false(monkeypatch):
     monkeypatch.setattr(fix_engine, "load_config", lambda: {"fix_prompt_rules_digest": False})
     result = fix_engine._fix_body_for_coder(fix_body, "ISSUE")
     assert result == fix_body
+
+
+def test_digest_keeps_wrapped_and_bullet_wording():
+    """Rules whose substance sits on later lines still carry it, and no line is empty after the title."""
+    d = fleet_checks.rules_digest()
+    vault = [ln for ln in d.splitlines() if "Credentials go in the vault" in ln][0]
+    assert "vault" in vault.split(":", 1)[1].lower()
+    tenant = [ln for ln in d.splitlines() if "Everything is tenant-scoped" in ln][0]
+    assert tenant.split(":", 1)[1].strip()

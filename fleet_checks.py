@@ -989,22 +989,28 @@ def rules_digest(max_chars=0):
     if not text:
         return ""
     lines = []
-    for line in text.splitlines():
+    src = text.splitlines()
+    for i, line in enumerate(src):
         if line.startswith("## "):
             lines.append(line)
-        else:
-            m = re.match(r"^(\d+)\.\s+\*\*(.+?)\*\*\s*(.*)$", line)
-            if m:
-                n, title, rest = m.group(1), m.group(2), m.group(3)
-                if rest:
-                    dot = rest.find(". ")
-                    if dot >= 0:
-                        rest = rest[:dot + 2]
-                    if len(rest) > 110:
-                        rest = rest[:110]
-                    lines.append("%s. %s: %s" % (n, title, rest))
-                else:
-                    lines.append("%s. %s" % (n, title))
+            continue
+        m = re.match(r"^(\d+)\.\s+\*\*(.+?)\*\*\s*(.*)$", line)
+        if not m:
+            continue
+        # A rule's wording can wrap onto the following lines, or sit in its first bullet.
+        rest = m.group(3)
+        for nxt in src[i + 1:]:
+            if not nxt.strip() or re.match(r"^\d+\.\s", nxt) or nxt.startswith("#"):
+                break
+            if re.search(r"[.:]\s*$", rest) and not rest.endswith(":"):
+                break
+            rest = (rest + " " + nxt.strip().lstrip("-* ")).strip()
+        dot = re.search(r"[.:](\s|$)", rest)
+        if dot:
+            rest = rest[:dot.start() + 1]
+        rest = rest.replace("**", "")[:110]
+        lines.append("%s. %s: %s" % (m.group(1), m.group(2), rest) if rest
+                     else "%s. %s" % (m.group(1), m.group(2)))
     result = "Fleet rules (digest; the full text is checked by CI and the reviewers):\n" + "\n".join(lines)
     if max_chars > 0 and len(result) > max_chars:
         result = result[:max_chars]
