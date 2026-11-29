@@ -1887,6 +1887,61 @@ def mark_no_code_change(issue):
     return True
 
 
+DISMISSED_LABEL = "ab-dismissed"
+
+
+def dismiss_no_code_change(issue):
+    """Close an issue the coder judged to have no code cause and label it ab-dismissed, so the
+    same report coming in again is matched to it and suppressed (create_automated_issue) instead
+    of being filed and attempted again. Best effort: the ops-alert handoff already keeps the
+    fixer off it, so a failed write only leaves the issue open in that lane. The result is read
+    back from GitHub, because an API error does not prove a write did not land."""
+    num = getattr(issue, "number", "?")
+    if getattr(issue, "state", "open") == "closed":
+        return False  # a person closed it: that is their call, not a dismissal AB should label
+    try:
+        repo = getattr(issue, "repository", None)
+        if repo is not None:
+            from github_ops import _ensure_label
+            _ensure_label(repo, DISMISSED_LABEL)
+    except Exception as e:  # noqa: BLE001 - judged by the re-read below
+        logger.warning(f"Could not ensure the {DISMISSED_LABEL} label for #{num}: {e}")
+    def labelled():
+        """Re-read the issue and say whether ab-dismissed is on it (an API error proves nothing)."""
+        issue.update()
+        return DISMISSED_LABEL in [lbl.name for lbl in (issue.labels or [])]
+
+    done = False  # True: confirmed closed; False: not closed (no close was sent yet); None: close sent, state unread
+    try:
+        try:
+            issue.add_to_labels(DISMISSED_LABEL)
+        except Exception as e:  # noqa: BLE001 - the label may still have landed; the re-read decides
+            logger.warning(f"Label write for #{num} reported an error: {e}")
+        if not labelled():
+            return False  # never close without the label: a closed, unlabelled issue is reopened by a repeat
+        done = None
+        try:
+            if getattr(issue, "state", "open") != "closed":
+                issue.edit(state="closed", state_reason="not_planned")
+        except Exception as e:  # noqa: BLE001 - the re-read below decides
+            logger.warning(f"Close write for #{num} reported an error: {e}")
+        issue.update()
+        done = issue.state == "closed"
+    except Exception as e:  # noqa: BLE001 - the ops-alert lane still holds
+        logger.warning(f"Could not confirm the dismissal of #{num}: {e}")
+    if done is False:
+        # Confirmed still open: take the label back so the label and state stay a consistent
+        # pair. Retried once. An unreadable state keeps the label: the close may have landed,
+        # and a closed, unlabelled issue would be reopened by a repeat.
+        for _ in range(2):
+            try:
+                issue.remove_from_labels(DISMISSED_LABEL)
+                break
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"Could not undo the {DISMISSED_LABEL} label on #{num}: {e}")
+    return done is True
+
+
 def _unmark_ops_alert(issue):
     """Send an issue back to the fixer: drop ops-alert, add automated-fix. An
     ops-alert label on an issue AB did not file that way is a person's call
