@@ -447,8 +447,8 @@ def test_a_code_objection_never_touches_the_description():
 
 
 def test_pr_fix_passes_function_edit_guards():
-    """The PR path hands parse_and_apply the knob and the shown-in-full files, as the issue path does."""
+    """The PR path hands parse_and_apply the knob and the shown code, as the issue path does."""
     h = Harness(parse_results=[True], reviews=[APPROVE])
     h.run()
     assert h.parse_kw and "function_edits" in h.parse_kw[0]
-    assert isinstance(h.parse_kw[0]["whole_files"], set)
+    assert isinstance(h.parse_kw[0]["shown_text"], dict)
