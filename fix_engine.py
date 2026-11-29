@@ -5893,14 +5893,15 @@ def parse_and_apply(content, repo_path, *, feedback_out=None, repo_full_name=Non
                 current = file_contents[full_path]
                 if is_func:
                     # Replace the whole function by its ast line span; no verbatim anchor needed.
-                    _span = _function_edit_span(current, ed["function"])
+                    _orig = orig_contents[full_path]
+                    _span = _function_edit_span(_orig, ed["function"])
                     # The old def must be shown at least as many times as it occurs in the ORIGINAL
                     # file (not the file after earlier edits), so an identical copy elsewhere can
                     # never stand in for the one replaced. Fails safe: two identical defs need both
                     # shown, or the model uses search/replace.
-                    _old = current[_span[0]:_span[1]].strip("\n") if _span else ""
+                    _old = _orig[_span[0]:_span[1]].strip("\n") if _span else ""
                     _seen = shown_text is None or bool(
-                        _old and orig_contents[full_path].count(_old) <= shown_text.get(
+                        _old and _orig.count(_old) <= shown_text.get(
                             os.path.relpath(full_path, repo_root), "").count(_old))
                     _new = (_apply_function_edit(current, ed["function"], replace)
                             if function_edits and _seen else None)

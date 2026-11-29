@@ -161,3 +161,14 @@ def test_earlier_edit_cannot_hide_an_identical_unseen_copy(tmp_path):
     ok, _, _ = fix_engine.parse_and_apply(json.dumps({"confidence": 0.9, "edits": edits}), str(tmp_path),
                                           feedback_out={}, shown_text={"m.py": one})
     assert "return 1" not in (tmp_path / "m.py").read_text()
+
+
+def test_search_edit_cannot_make_unseen_function_look_shown(tmp_path):
+    """A search/replace that rewrites an unseen def must not let a function edit replace it."""
+    src = "def a():\n    return 0\n\n\ndef b():\n    return 0\n"
+    (tmp_path / "m.py").write_text(src)
+    edits = [{"file": "m.py", "search": "def b():\n    return 0", "replace": "def b():\n    return 9"},
+             _fe("b", "def b():\n    return 1")]
+    fix_engine.parse_and_apply(json.dumps({"confidence": 0.9, "edits": edits}), str(tmp_path),
+                               feedback_out={}, shown_text={"m.py": "def a():\n    return 0"})
+    assert "return 1" not in (tmp_path / "m.py").read_text()
