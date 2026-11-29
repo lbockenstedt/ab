@@ -137,7 +137,8 @@ def test_generation_schema_allows_function_edits():
 def test_shown_in_prompt_keeps_the_part_before_the_cap():
     """A file cut by the total-context cap keeps its leading part; a file the cap removed is dropped."""
     ctx = "\n--- FILE: a.py ---\nAAAA\nBBBB\n--- FILE: b.py ---\nCC"
-    out = fix_engine._shown_in_prompt(ctx, {"a.py": "AAAA\nBBBB", "b.py": "CCCCCC", "c.py": "D"})
+    out = fix_engine._shown_in_prompt(ctx, {"a.py": (ctx.index("AAAA"), "AAAA\nBBBB"),
+                                            "b.py": (ctx.index("CC"), "CCCCCC"), "c.py": (len(ctx), "D")})
     assert out == {"a.py": "AAAA\nBBBB", "b.py": "CC"}
 
 
@@ -174,10 +175,11 @@ def test_search_edit_cannot_make_unseen_function_look_shown(tmp_path):
     assert "return 1" not in (tmp_path / "m.py").read_text()
 
 
-def test_shown_in_prompt_ignores_header_quoted_in_earlier_file():
-    """A '--- FILE: x ---' line inside another file's code must not be taken as x's block."""
-    hdr = "\n--- FILE: b.py ---\n"
-    a = "s = '''" + hdr + "def f():\n    return 0\n'''\n"
-    ctx = "\n--- FILE: a.py ---\n" + a + "\n--- FILE: b.py ---\n" + "x = 1\n"
-    out = fix_engine._shown_in_prompt(ctx, {"a.py": a, "b.py": "x = 1\ndef f():\n    return 0\n"})
-    assert out["b.py"] == "x = 1\n"
+def test_shown_in_prompt_uses_recorded_offsets_not_quoted_headers():
+    """A file block quoted inside a.py, with b's code after it, must not count for b when the
+    real b block was cut by the cap."""
+    body = "x = 1\ndef f():\n    return 0\n"
+    a = "s = 1\n# --- FILE: b.py ---\n" + body
+    ctx = "\n--- FILE: a.py ---\n" + a
+    out = fix_engine._shown_in_prompt(ctx, {"a.py": (ctx.index(a), a), "b.py": (len(ctx) + 40, body)})
+    assert "b.py" not in out and out["a.py"] == a

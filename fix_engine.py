@@ -4989,24 +4989,19 @@ def _fix_body_for_coder(fix_body, issue_text):
     return head + tail
 
 
-def _shown_in_prompt(context_code, shown_text):
-    """Return, per file, the part of its code that survived the total-context cap in context_code.
+def _shown_in_prompt(context_code, shown_at, limit=None):
+    """Return, per file, the part of its code that survived the total-context cap.
 
-    shown_text maps path -> the code added for that file. Files the cap removed are dropped and a
-    file the cap cut keeps only its leading part, so a function edit is judged on what the model saw."""
+    shown_at maps path -> (offset of the code in context_code, the code), recorded while the
+    context was assembled, so a header-like string quoted inside another file cannot be mistaken
+    for a file block. Code starting at or past the cap is dropped; a file the cap cut keeps only
+    its leading part, so a function edit is judged on what the model saw."""
+    end = len(context_code) if limit is None else min(limit, len(context_code))
     out = {}
-    for path, content in shown_text.items():
-        marker = "\n--- FILE: %s ---\n" % path
-        # A header-like string quoted inside an earlier file's source is skipped: only an
-        # occurrence whose following text is this file's own code counts as its block.
-        at = context_code.find(marker)
-        while at >= 0:
-            start = at + len(marker)
-            part = context_code[start:start + len(content)]
-            if part and content.startswith(part):
-                out[path] = part
-                break
-            at = context_code.find(marker, at + 1)
+    for path, (start, content) in shown_at.items():
+        part = context_code[start:min(start + len(content), end)]
+        if part:
+            out[path] = part
     return out
 
 
@@ -5043,7 +5038,7 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
     relevant_files = relevant_files[:max_files]
     identifiers = _issue_identifiers(issue_body)
     context_code = ""
-    shown_text = {}  # path -> the code the model was shown; a function edit needs its old def inside it
+    shown_text = {}  # path -> (offset in context_code, code the model was shown); a function edit needs its old def inside it
     # Read each file into the prompt context.
     for f_path in relevant_files:
         full_p = os.path.join(repo_path, f_path)
@@ -5067,8 +5062,9 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
                         content = windowed
                         logger.info(f"apply_ai_fix: {f_path} windowed around issue identifiers ({len(content)} chars)")
                 # Add the file and stop once the total context limit is reached.
-                _block = f"\n--- FILE: {f_path} ---\n{content}\n"
-                shown_text[f_path] = content
+                _hdr = f"\n--- FILE: {f_path} ---\n"
+                _block = f"{_hdr}{content}\n"
+                shown_text[f_path] = (len(context_code) + len(_hdr), content)
                 context_code += _block
                 if len(context_code) >= max_ctx_chars:
                     context_code = context_code[:max_ctx_chars] + "\n…[context truncated to stay under provider limit]\n"
@@ -5162,7 +5158,7 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
         if isinstance(used_model_out, dict):
             used_model_out["prompt_chars"] = len(prompt)  # for the failure log
             # Drop anything the total-context cap cut off the end of the prompt.
-            used_model_out["shown_text"] = _shown_in_prompt(context_code, shown_text)
+            used_model_out["shown_text"] = _shown_in_prompt(context_code, shown_text, max_ctx_chars)
         # Hold the model that WRITES the fix to the same bar as the panel that
         # judges it. Applied here because every fix path -- PR remediation,
         # issue fixing, retries that escalate complexity -- funnels through this
