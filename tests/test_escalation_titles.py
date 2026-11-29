@@ -436,3 +436,102 @@ def test_reclassify_moves_by_design_findings_from_the_fixer_to_ops():
     assert ns["is_operational_fault"]("Health check: slow page POST /setup/update")
     assert "ops-alert" in slow.added and not any(l.name == "automated-fix" for l in slow.labels)
     assert real.added == [] and [l.name for l in real.labels] == ["automated-fix"]
+
+
+class _FakeIssue:
+    """A GitHub issue whose writes can fail before or after they land (add_fail/close_fail/rm_fail)."""
+    number = 1
+    repository = None
+
+    def __init__(self, add_fail=None, close_fail=False, rm_fail=False):
+        self.state, self.names = "open", []
+        self.add_fail, self.close_fail, self.rm_fail = add_fail, close_fail, rm_fail
+        self.reason = None
+
+    @property
+    def labels(self):
+        return [type("L", (), {"name": n})() for n in self.names]
+
+    def add_to_labels(self, n):
+        if self.add_fail != "before":
+            self.names.append(n)
+        if self.add_fail:
+            raise RuntimeError("500")
+
+    def remove_from_labels(self, n):
+        if self.rm_fail:
+            raise RuntimeError("500")
+        self.names.remove(n)
+
+    def edit(self, state, state_reason):
+        if self.close_fail:
+            raise RuntimeError("422")
+        self.state, self.reason = state, state_reason
+
+    def update(self):
+        pass
+
+
+def _dismiss(issue):
+    ns = _fns("dismiss_no_code_change")
+    ns.update({"DISMISSED_LABEL": "ab-dismissed", "logger": __import__("logging").getLogger("t")})
+    return ns["dismiss_no_code_change"](issue)
+
+
+def test_dismiss_no_code_change_labels_and_closes():
+    issue = _FakeIssue()
+    assert _dismiss(issue) is True
+    assert issue.names == ["ab-dismissed"] and (issue.state, issue.reason) == ("closed", "not_planned")
+
+
+def test_dismiss_outcome_is_read_back_from_github_state():
+    # the label lands but the call raises, and the close lands: still dismissed
+    issue = _FakeIssue(add_fail="after")
+    assert _dismiss(issue) is True and issue.state == "closed"
+    # the label write never lands: not dismissed and the issue is NOT closed unlabelled
+    issue = _FakeIssue(add_fail="before")
+    assert _dismiss(issue) is False and issue.names == [] and issue.state == "open"
+    # the close fails: the label is rolled back, so no dismissed-but-open issue remains
+    issue = _FakeIssue(close_fail=True)
+    assert _dismiss(issue) is False and issue.names == [] and issue.state == "open"
+    # the close and the rollback both fail: reported as not dismissed, never as success
+    issue = _FakeIssue(close_fail=True, rm_fail=True)
+    assert _dismiss(issue) is False
+    # the close raises but landed: still dismissed
+    issue = _FakeIssue()
+    issue.edit = lambda state, state_reason: (setattr(issue, "state", "closed"), (_ for _ in ()).throw(RuntimeError("t")))
+    assert _dismiss(issue) is True
+
+
+def test_dismiss_rolls_back_when_the_read_back_fails():
+    issue = _FakeIssue()
+    calls = {"n": 0}
+
+    def flaky():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("read failed")
+    issue.update = flaky
+    assert _dismiss(issue) is False and issue.names == [] and issue.state == "open"
+
+
+def test_dismiss_keeps_the_label_when_the_close_may_have_landed():
+    issue = _FakeIssue()
+    real_edit, calls = issue.edit, {"n": 0}
+
+    def edit(state, state_reason):
+        real_edit(state, state_reason)
+
+    def update():
+        calls["n"] += 1
+        if calls["n"] == 2:  # the read after the close fails
+            raise RuntimeError("read failed")
+    issue.edit, issue.update = edit, update
+    assert _dismiss(issue) is False
+    assert issue.names == ["ab-dismissed"] and issue.state == "closed"
+
+
+def test_dismiss_leaves_an_issue_a_person_already_closed():
+    issue = _FakeIssue()
+    issue.state = "closed"
+    assert _dismiss(issue) is False and issue.names == []
