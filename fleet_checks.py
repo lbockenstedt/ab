@@ -978,6 +978,46 @@ def rules_text():
         return ""
 
 
+def rules_digest(max_chars=0):
+    """A short form of the fleet rules for small local coders: section headings
+    plus one line per numbered rule.
+
+    Each rule keeps its title (if bold) and its first sentence, including wrapped lines and
+    bullets, cut to about 140 characters. The full text still goes to reviewers; the digest only shrinks the
+    coder's prompt. max_chars > 0 truncates the result."""
+    text = rules_text()
+    if not text:
+        return ""
+    lines = []
+    src = text.splitlines()
+    for i, line in enumerate(src):
+        if line.startswith("## "):
+            lines.append(line)
+            continue
+        m = re.match(r"^(\d+)\.\s+(?:\*\*(.+?)\*\*\s*|())(.*)$", line)
+        if not m or not (m.group(2) or m.group(4)):
+            continue
+        # An unbolded rule has no title: its own text is the rule.
+        title, rest = (m.group(2), m.group(4)) if m.group(2) else ("Rule", m.group(4))
+        # A rule's wording can wrap onto later lines or sit in bullets after a colon: join them
+        # until a blank line or the next rule, then keep the first ~140 characters.
+        for nxt in src[i + 1:]:
+            if not nxt.strip() or re.match(r"^\d+\.\s", nxt) or nxt.startswith("#"):
+                break
+            rest = (rest + " " + nxt.strip().lstrip("-* ")).strip()
+        rest = rest.replace("**", "")
+        dot = re.search(r"\.(\s|$)", rest[40:])
+        if dot:
+            rest = rest[:40 + dot.start() + 1]
+        rest = rest[:140]
+        lines.append("%s. %s: %s" % (m.group(1), title, rest) if rest
+                     else "%s. %s" % (m.group(1), title))
+    result = "Fleet rules (digest; the full text is checked by CI and the reviewers):\n" + "\n".join(lines)
+    if max_chars > 0 and len(result) > max_chars:
+        result = result[:max_chars]
+    return result
+
+
 def blocking(findings):
     """Findings that must be fixed before AB pushes (errors and warnings)."""
     return [f for f in findings or [] if f.get("level") in ("error", "warning")]
