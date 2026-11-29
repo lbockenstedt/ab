@@ -2480,9 +2480,11 @@ _FIX_GENERATION_JSON_SCHEMA = {
                 "properties": {
                     "file": {"type": "string", "description": "repo-relative path"},
                     "search": {"type": "string", "description": "exact substring to find"},
+                    "function": {"type": "string",
+                                 "description": "instead of search: a Python function name or Class.name; replace is then its whole new def"},
                     "replace": {"type": "string", "description": "its replacement"},
                 },
-                "required": ["file", "search", "replace"],
+                "required": ["file", "replace"],
             },
         },
     },
@@ -5006,6 +5008,7 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
     relevant_files = relevant_files[:max_files]
     identifiers = _issue_identifiers(issue_body)
     context_code = ""
+    whole_files = set()  # files shown in full: only these may take a whole-function edit
     # Read each file into the prompt context.
     for f_path in relevant_files:
         full_p = os.path.join(repo_path, f_path)
@@ -5013,6 +5016,7 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
             try:
                 with open(full_p, 'r') as f:
                     content = f.read()
+                _orig_content = content
                 if len(content) > max_file_chars:
                     # Large file: window around the buggy region (identifiers from
                     # the issue) so the model actually SEES the bug. A blind head
@@ -5028,7 +5032,10 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
                         content = windowed
                         logger.info(f"apply_ai_fix: {f_path} windowed around issue identifiers ({len(content)} chars)")
                 # Add the file and stop once the total context limit is reached.
-                context_code += f"\n--- FILE: {f_path} ---\n{content}\n"
+                _block = f"\n--- FILE: {f_path} ---\n{content}\n"
+                if content == _orig_content and len(context_code) + len(_block) < max_ctx_chars:
+                    whole_files.add(f_path)
+                context_code += _block
                 if len(context_code) >= max_ctx_chars:
                     context_code = context_code[:max_ctx_chars] + "\n…[context truncated to stay under provider limit]\n"
                     logger.info(f"apply_ai_fix context capped at {max_ctx_chars} chars across {len(relevant_files)} files")
@@ -5057,6 +5064,10 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
         "- \"search\" MUST be an EXACT substring of the current file content shown "
         "above — copy it character-for-character INCLUDING indentation, and include "
         "enough surrounding lines that it appears exactly once.\n"
+        + ("- When a change rewrites most of one Python function, PREFER "
+           "{\"file\": <path.py>, \"function\": <name or Class.name>, \"replace\": <the complete "
+           "new def, same name, with its decorators>} with NO \"search\": it needs no exact "
+           "copy of the old code.\n" if config.get("fix_function_edits", True) else "") +
         "- The code above is shown as SEPARATE, NON-CONTIGUOUS regions, each preceded "
         "by a '... (showing lines N-M) ...' marker. Those marker lines are NOT part of "
         "the file, and two regions shown next to each other are NOT adjacent in the "
@@ -5070,6 +5081,9 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
         "invent edits: return {\"no_change\": \"<why no code change fixes it>\", \"edits\": []}.\n"
         "Example: {\"confidence\": 0.97, \"edits\": [{\"file\": \"WebUI/main.js\", "
         "\"search\": \"    await badName();\", \"replace\": \"    await goodName();\"}]}"
+        + ("\nFunction form: {\"confidence\": 0.9, \"edits\": [{\"file\": \"app/x.py\", "
+           "\"function\": \"Svc.run\", \"replace\": \"    def run(self):\\n        return 1\"}]}"
+           if config.get("fix_function_edits", True) else "")
     )
     # Cap the retry error too: file context was bounded above, but it was not, and prompts
     # reached 120-130k chars on the pool coder. The issue text is capped where it is assembled.
@@ -5113,6 +5127,7 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
             requirements, min_context_tokens=max(requirements.min_context_tokens, len(prompt) // 4))
         if isinstance(used_model_out, dict):
             used_model_out["prompt_chars"] = len(prompt)  # for the failure log
+            used_model_out["whole_files"] = whole_files
         # Hold the model that WRITES the fix to the same bar as the panel that
         # judges it. Applied here because every fix path -- PR remediation,
         # issue fixing, retries that escalate complexity -- funnels through this
@@ -5516,10 +5531,75 @@ def _is_synced_target(repo_root, filepath, repo_full_name):
     return any(_fleet_synced_path(repo_full_name, c) for c in cands)
 
 
-def parse_and_apply(content, repo_path, *, feedback_out=None, repo_full_name=None):
+def _function_edit_span(source, qualname):
+    """Locate one function in Python source by name; return (start, end, indent) or None.
+
+    qualname is "name" (module level or any nesting) or "Class.name". The offsets cover whole
+    lines, from the first decorator (or the def line) to end_lineno inclusive; indent is the def's
+    leading whitespace. None when nothing matches, when several functions match (ambiguous: the
+    caller should ask for "Class.name") or when the source does not parse."""
+    import ast as _ast
+    try:
+        tree = _ast.parse(source)
+    except (SyntaxError, ValueError):
+        return None
+    found = []
+
+    def walk(node, prefix):
+        """Collect every function whose dotted qualname equals the wanted name."""
+        for child in _ast.iter_child_nodes(node):
+            if isinstance(child, (_ast.FunctionDef, _ast.AsyncFunctionDef, _ast.ClassDef)):
+                dotted = prefix + child.name
+                if not isinstance(child, _ast.ClassDef) and qualname in (child.name, dotted):
+                    found.append(child)
+                walk(child, dotted + ".")
+            else:
+                walk(child, prefix)
+
+    walk(tree, "")
+    if len(found) != 1:
+        return None
+    node = found[0]
+    first = min([node.lineno] + [d.lineno for d in node.decorator_list])
+    lines = source.splitlines(keepends=True)
+    start = sum(len(x) for x in lines[:first - 1])
+    end = sum(len(x) for x in lines[:node.end_lineno])
+    def_line = lines[node.lineno - 1]
+    return start, end, def_line[:len(def_line) - len(def_line.lstrip())]
+
+
+def _apply_function_edit(source, qualname, replacement):
+    """Replace one function in source with replacement; return the new source or None.
+
+    The replacement is dedented and re-indented to the old def's indent. It must parse and its
+    first top-level statement must be a function named like the last segment of qualname, so the
+    model cannot silently rename or drop the function."""
+    import ast as _ast, textwrap as _textwrap
+    span = _function_edit_span(source, qualname)
+    if not span or not isinstance(replacement, str):
+        return None
+    start, end, indent = span
+    body = _textwrap.dedent(replacement.strip("\n"))
+    try:
+        stmts = _ast.parse(body).body
+    except (SyntaxError, ValueError):
+        return None
+    if len(stmts) != 1 or not isinstance(stmts[0], (_ast.FunctionDef, _ast.AsyncFunctionDef)) \
+            or stmts[0].name != qualname.split(".")[-1]:
+        return None
+    new = "".join((indent + ln if ln.strip() else ln) for ln in body.splitlines(keepends=True))
+    if not new.endswith("\n"):
+        new += "\n"
+    return source[:start] + new + source[end:]
+
+
+def parse_and_apply(content, repo_path, *, feedback_out=None, repo_full_name=None, function_edits=True, whole_files=None):
     """Parse a model's fix JSON (targeted edits or whole files) and apply it under repo_path.
     Return (ok, fixes, confidence); write diagnostics to optional caller-owned feedback_out.
     repo_full_name, when given, skips edits to files lm syncs into that repo (_fleet_synced_path).
+    function_edits=False rejects {"file","function","replace"} edits (see _apply_function_edit).
+    whole_files, when a set, limits those edits to files the model saw in full, so a function
+    edit cannot delete lines that were outside the shown windows.
     """
     import re as _re, ast as _ast
     feedback = {} if feedback_out is None else feedback_out
@@ -5729,6 +5809,12 @@ def parse_and_apply(content, repo_path, *, feedback_out=None, repo_full_name=Non
                 filepath = ed.get("file") or ed.get("filepath") or ed.get("path")
                 search = ed.get("search")
                 replace = ed.get("replace")
+                # A function edit names a function instead of quoting text to find.
+                is_func = (isinstance(ed.get("function"), str) and isinstance(replace, str)
+                           and isinstance(filepath, str) and filepath.endswith(".py")
+                           and "search" not in ed)
+                if is_func:
+                    search = ""  # unused; keeps the shape check below satisfied
                 if not isinstance(filepath, str) or not isinstance(search, str) or replace is None:
                     # A model that writes a new file whole under "fixes" often also
                     # lists it here with no search/replace. The stub has nothing to
@@ -5772,6 +5858,21 @@ def parse_and_apply(content, repo_path, *, feedback_out=None, repo_full_name=Non
                 # Count exact matches of the search text in the current (possibly already edited)
                 # content.
                 current = file_contents[full_path]
+                if is_func:
+                    # Replace the whole function by its ast line span; no verbatim anchor needed.
+                    _seen = whole_files is None or os.path.relpath(full_path, repo_root) in whole_files
+                    _new = (_apply_function_edit(current, ed["function"], replace)
+                            if function_edits and _seen else None)
+                    if _new is None:
+                        _miss.append(
+                            f"{filepath}: function edits are disabled" if not function_edits else
+                            f"{filepath}: function edits need a file shown in full; use search/replace"
+                            if not _seen else
+                            f"{filepath}: function '{ed['function']}' not found or ambiguous "
+                            "(or replacement does not parse)")
+                    else:
+                        file_contents[full_path] = _new
+                    continue
                 count = current.count(search)
                 if count == 0:
                     # Whitespace-tolerant match: apply it to that span.
@@ -6396,6 +6497,7 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
             _fail_state = {}  # previous reply hash, for the failure log
             # Files lm syncs in are skipped outside lm (fix_skip_fleet_owned, default on).
             _fleet_guard_repo = repo_name if config.get("fix_skip_fleet_owned", True) else None
+            _func_edits = bool(config.get("fix_function_edits", True))
             success = False
             error_context = None
             # Files the previous attempt actually modified — the decoys a review
@@ -6544,7 +6646,8 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                         logger.info(f"Resuming from queued review for {issue_id} using saved fix.")
                         success_applied, fixes, confidence = parse_and_apply(
                             json.dumps(pending_fix), path, feedback_out=parse_feedback,
-                            repo_full_name=_fleet_guard_repo)
+                            repo_full_name=_fleet_guard_repo, function_edits=_func_edits,
+                            whole_files=set())
                         # Clear the pending status now that we're processing it
                         def resume_review(current):
                             """A deleted record must not be restored by a stale resume."""
@@ -6566,7 +6669,9 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                                                 cloud_ok=bool(attempt == max_attempts and max_attempts > 1
                                                               and config.get("fix_frontier_last_attempt", True)))
                         success_applied, fixes, confidence = parse_and_apply(
-                            fix_code, path, feedback_out=parse_feedback, repo_full_name=_fleet_guard_repo)
+                            fix_code, path, feedback_out=parse_feedback, repo_full_name=_fleet_guard_repo,
+                            function_edits=_func_edits,
+                            whole_files=used_model_out.get("whole_files"))
                     # Remember which model built this fix.
                     built_key = used_model_out.get("key")
                     # Every attempt's reply hash, so the failure log can flag a repeated reply.
