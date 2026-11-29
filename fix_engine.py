@@ -4989,6 +4989,24 @@ def _fix_body_for_coder(fix_body, issue_text):
     return head + tail
 
 
+def _shown_in_prompt(context_code, shown_text):
+    """Return, per file, the part of its code that survived the total-context cap in context_code.
+
+    shown_text maps path -> the code added for that file. Files the cap removed are dropped and a
+    file the cap cut keeps only its leading part, so a function edit is judged on what the model saw."""
+    out = {}
+    for path, content in shown_text.items():
+        marker = "\n--- FILE: %s ---\n" % path
+        at = context_code.find(marker)
+        if at < 0:
+            continue
+        start = at + len(marker)
+        part = context_code[start:start + len(content)]
+        if part:
+            out[path] = part
+    return out
+
+
 def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_override=None, requirements=None, used_model_out=None, retarget=False, avoid_paths=None, local_first=False, cloud_ok=False):
     """local_first: try the LM-hosted local coder (llm_client.lm_complete, task
     "fix") before any cloud model -- used when the frontier reviewer's findings
@@ -5141,7 +5159,7 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
         if isinstance(used_model_out, dict):
             used_model_out["prompt_chars"] = len(prompt)  # for the failure log
             # Drop anything the total-context cap cut off the end of the prompt.
-            used_model_out["shown_text"] = {k: v for k, v in shown_text.items() if v in context_code}
+            used_model_out["shown_text"] = _shown_in_prompt(context_code, shown_text)
         # Hold the model that WRITES the fix to the same bar as the panel that
         # judges it. Applied here because every fix path -- PR remediation,
         # issue fixing, retries that escalate complexity -- funnels through this

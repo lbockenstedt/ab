@@ -132,3 +132,10 @@ def test_generation_schema_allows_function_edits():
     """The structured-output schema must not require 'search', or providers cannot emit the function form."""
     item = fix_engine._FIX_GENERATION_JSON_SCHEMA["properties"]["edits"]["items"]
     assert "function" in item["properties"] and "search" not in item["required"]
+
+
+def test_shown_in_prompt_keeps_the_part_before_the_cap():
+    """A file cut by the total-context cap keeps its leading part; a file the cap removed is dropped."""
+    ctx = "\n--- FILE: a.py ---\nAAAA\nBBBB\n--- FILE: b.py ---\nCC"
+    out = fix_engine._shown_in_prompt(ctx, {"a.py": "AAAA\nBBBB", "b.py": "CCCCCC", "c.py": "D"})
+    assert out == {"a.py": "AAAA\nBBBB", "b.py": "CC"}
