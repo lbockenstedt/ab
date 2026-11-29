@@ -5894,8 +5894,12 @@ def parse_and_apply(content, repo_path, *, feedback_out=None, repo_full_name=Non
                 if is_func:
                     # Replace the whole function by its ast line span; no verbatim anchor needed.
                     _span = _function_edit_span(current, ed["function"])
-                    _seen = shown_text is None or bool(_span and current[_span[0]:_span[1]].strip("\n") in
-                                                       shown_text.get(os.path.relpath(full_path, repo_root), ""))
+                    # The old def must be shown as many times as it occurs, so an identical copy
+                    # elsewhere in the file cannot stand in for the one being replaced.
+                    _old = current[_span[0]:_span[1]].strip("\n") if _span else ""
+                    _seen = shown_text is None or bool(
+                        _old and current.count(_old) <= shown_text.get(
+                            os.path.relpath(full_path, repo_root), "").count(_old))
                     _new = (_apply_function_edit(current, ed["function"], replace)
                             if function_edits and _seen else None)
                     if _new is None:

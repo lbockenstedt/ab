@@ -139,3 +139,14 @@ def test_shown_in_prompt_keeps_the_part_before_the_cap():
     ctx = "\n--- FILE: a.py ---\nAAAA\nBBBB\n--- FILE: b.py ---\nCC"
     out = fix_engine._shown_in_prompt(ctx, {"a.py": "AAAA\nBBBB", "b.py": "CCCCCC", "c.py": "D"})
     assert out == {"a.py": "AAAA\nBBBB", "b.py": "CC"}
+
+
+def test_identical_copy_shown_does_not_stand_in(tmp_path):
+    """Two identical defs but only one shown: an edit naming the unseen one is refused."""
+    src = "class A:\n    def run(self):\n        return 0\n\n\nclass B:\n    def run(self):\n        return 0\n"
+    one = "    def run(self):\n        return 0"
+    edit = _fe("B.run", "def run(self):\n    return 1")
+    ok, out, _ = _apply(tmp_path, edit, src=src, shown_text={"m.py": one})
+    assert not ok and out == src
+    ok, out, _ = _apply(tmp_path, edit, src=src, shown_text={"m.py": one + "\n" + one})
+    assert ok and "return 1" in out
