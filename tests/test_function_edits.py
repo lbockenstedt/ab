@@ -116,12 +116,15 @@ def test_extra_statement_after_function_is_a_miss(tmp_path):
     assert not ok and out == SRC
 
 
-def test_file_not_shown_in_full_is_a_miss(tmp_path):
-    """A function edit to a file the model saw only in windows is refused; a whole file is fine."""
+def test_function_not_shown_in_full_is_a_miss(tmp_path):
+    """A function edit is refused unless the old def appears whole in the code the model was shown."""
     edit = _fe("top", "def top(a):\n    return 1")
-    ok, out, fb = _apply(tmp_path, edit, whole_files=set())
-    assert not ok and out == SRC and "shown in full" in fb["last_failures"][0]
-    ok, out, _ = _apply(tmp_path, edit, whole_files={"m.py"})
+    ok, out, fb = _apply(tmp_path, edit, shown_text={})
+    assert not ok and out == SRC and "not shown in full" in fb["last_failures"][0]
+    half = {"m.py": "... (showing lines 1-5) ...\ndef top(a):\n"}
+    ok, out, _ = _apply(tmp_path, edit, shown_text=half)
+    assert not ok and out == SRC
+    ok, out, _ = _apply(tmp_path, edit, shown_text={"m.py": "x\n" + SRC.split("\n\n\n")[1] + "\n...\n"})
     assert ok and "return 1" in out
 
 

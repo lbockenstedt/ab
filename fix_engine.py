@@ -5022,7 +5022,7 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
     relevant_files = relevant_files[:max_files]
     identifiers = _issue_identifiers(issue_body)
     context_code = ""
-    whole_files = set()  # files shown in full: only these may take a whole-function edit
+    shown_text = {}  # path -> the code the model was shown; a function edit needs its old def inside it
     # Read each file into the prompt context.
     for f_path in relevant_files:
         full_p = os.path.join(repo_path, f_path)
@@ -5047,8 +5047,7 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
                         logger.info(f"apply_ai_fix: {f_path} windowed around issue identifiers ({len(content)} chars)")
                 # Add the file and stop once the total context limit is reached.
                 _block = f"\n--- FILE: {f_path} ---\n{content}\n"
-                if content == _orig_content and len(context_code) + len(_block) < max_ctx_chars:
-                    whole_files.add(f_path)
+                shown_text[f_path] = content
                 context_code += _block
                 if len(context_code) >= max_ctx_chars:
                     context_code = context_code[:max_ctx_chars] + "\n…[context truncated to stay under provider limit]\n"
@@ -5141,7 +5140,8 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
             requirements, min_context_tokens=max(requirements.min_context_tokens, len(prompt) // 4))
         if isinstance(used_model_out, dict):
             used_model_out["prompt_chars"] = len(prompt)  # for the failure log
-            used_model_out["whole_files"] = whole_files
+            # Drop anything the total-context cap cut off the end of the prompt.
+            used_model_out["shown_text"] = {k: v for k, v in shown_text.items() if v in context_code}
         # Hold the model that WRITES the fix to the same bar as the panel that
         # judges it. Applied here because every fix path -- PR remediation,
         # issue fixing, retries that escalate complexity -- funnels through this
@@ -5607,13 +5607,14 @@ def _apply_function_edit(source, qualname, replacement):
     return source[:start] + new + source[end:]
 
 
-def parse_and_apply(content, repo_path, *, feedback_out=None, repo_full_name=None, function_edits=True, whole_files=None):
+def parse_and_apply(content, repo_path, *, feedback_out=None, repo_full_name=None, function_edits=True, shown_text=None):
     """Parse a model's fix JSON (targeted edits or whole files) and apply it under repo_path.
     Return (ok, fixes, confidence); write diagnostics to optional caller-owned feedback_out.
     repo_full_name, when given, skips edits to files lm syncs into that repo (_fleet_synced_path).
     function_edits=False rejects {"file","function","replace"} edits (see _apply_function_edit).
-    whole_files, when a set, limits those edits to files the model saw in full, so a function
-    edit cannot delete lines that were outside the shown windows.
+    shown_text, when a dict of path -> the code the model was shown, limits those edits to
+    functions whose complete old definition was in that text, so an edit cannot delete lines
+    the model never saw. None means unrestricted.
     """
     import re as _re, ast as _ast
     feedback = {} if feedback_out is None else feedback_out
@@ -5874,13 +5875,15 @@ def parse_and_apply(content, repo_path, *, feedback_out=None, repo_full_name=Non
                 current = file_contents[full_path]
                 if is_func:
                     # Replace the whole function by its ast line span; no verbatim anchor needed.
-                    _seen = whole_files is None or os.path.relpath(full_path, repo_root) in whole_files
+                    _span = _function_edit_span(current, ed["function"])
+                    _seen = shown_text is None or bool(_span and current[_span[0]:_span[1]].strip("\n") in
+                                                       shown_text.get(os.path.relpath(full_path, repo_root), ""))
                     _new = (_apply_function_edit(current, ed["function"], replace)
                             if function_edits and _seen else None)
                     if _new is None:
                         _miss.append(
                             f"{filepath}: function edits are disabled" if not function_edits else
-                            f"{filepath}: function edits need a file shown in full; use search/replace"
+                            f"{filepath}: function '{ed['function']}' was not shown in full; use search/replace"
                             if not _seen else
                             f"{filepath}: function '{ed['function']}' not found or ambiguous "
                             "(or replacement does not parse)")
@@ -6661,7 +6664,7 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                         success_applied, fixes, confidence = parse_and_apply(
                             json.dumps(pending_fix), path, feedback_out=parse_feedback,
                             repo_full_name=_fleet_guard_repo, function_edits=_func_edits,
-                            whole_files=set())
+                            shown_text={})
                         # Clear the pending status now that we're processing it
                         def resume_review(current):
                             """A deleted record must not be restored by a stale resume."""
@@ -6685,7 +6688,7 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                         success_applied, fixes, confidence = parse_and_apply(
                             fix_code, path, feedback_out=parse_feedback, repo_full_name=_fleet_guard_repo,
                             function_edits=_func_edits,
-                            whole_files=used_model_out.get("whole_files"))
+                            shown_text=used_model_out.get("shown_text"))
                     # Remember which model built this fix.
                     built_key = used_model_out.get("key")
                     # Every attempt's reply hash, so the failure log can flag a repeated reply.
