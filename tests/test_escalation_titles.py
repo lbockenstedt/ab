@@ -74,7 +74,7 @@ def test_post_deploy_watch_lists_recent_commits_on_the_deployed_branch():
     assert _recent_fn()(Repo(), {"post_deploy_window_h": 0}) == []
 
 
-_CONSTS = ("_OPERATIONAL_FAULT", "OPS_ALERT_LABEL", "_PERFORMANCE_FINDING", "_ESCALATION_HEADER",
+_CONSTS = ("_OPERATIONAL_FAULT", "OPS_ALERT_LABEL", "_PERFORMANCE_FINDING", "_SLOW_RESPONSE", "_ESCALATION_HEADER",
            "_OPS_SECTION", "_OPS_MARK", "_SLOWNESS", "_BY_DESIGN_SLOW", "_NO_CHANGE_MARK")
 
 
@@ -122,7 +122,9 @@ def test_operational_faults_are_recognised():
                   "Health check: slow command LLM_PREPARE on mipbe-ssplm-llm01-llm",
                   "Health check: slow command LLM_ACTIVATE on mipbe-ssplm-llm01-llm",
                   "Health check: slow command SPOKE_UPDATE on agent-dxp",
-                  "Health check: slow page POST /setup/update"):
+                  "Health check: slow page POST /setup/update",
+                  "Health check: slow command NW_GET_ARP on agent-dxp",
+                  "Health check: NW_GET_MAC_TABLE keeps timing out on agent-dxp"):
         assert ops(title), title
 
 
@@ -130,8 +132,6 @@ def test_code_faults_still_go_to_the_fixer():
     ops = _fns("is_operational_fault")["is_operational_fault"]
     for title in ("Health check: excessive Key Vault reads",
                   "Health check: NETBOX_GET_DEVICES is called very often on netbox",
-                  "Health check: NW_GET_MAC_TABLE keeps timing out on agent-dxp",
-                  "Health check: slow command NW_GET_ARP on agent-dxp",
                   "Health check: slow page GET /api/nw/topology",
                   "UNCAUGHT EXCEPTION: 'feed_counts' is undefined",
                   "KeyError: 'device_id' in nw_discovery_sync"):
@@ -158,17 +158,17 @@ def test_operational_faults_found_beyond_the_masked_title():
     assert not op("KeyError: 'device_id'", "", "might be a timeout upstream", "escalate")
 
 
-def test_performance_findings_go_to_the_fixer_despite_timeouts_in_the_log():
-    """nw#211, netbox#258: the hub's slow-command finding quotes the timeouts it
-    measured, and its analysis asks for a code change; it was filed ops-alert."""
+def test_slow_response_findings_are_ops_but_call_rate_and_slow_pages_go_to_the_fixer():
+    """A slow or timing-out command is a slow remote agent (owner rule): ops-alert, not a bug.
+    A command called too often, or a slow hub page, is still the hub's to fix."""
     op = _fns("is_operational_fault", "escalation_is_operational")["escalation_is_operational"]
     title = "Health check: slow command NW_GET_DEVICE_INFO on RSVBE-LM-AGENT"
     log = "2026-11-09 - NwSpoke - ERROR - nw command NW_GET_DEVICE_INFO: SSH connect: timed out"
-    assert not op(title, log, title + "\nThe spoke handler is slow", "health-check")
-    assert not op("Health check: NETBOX_GET_IPS keeps timing out on lm-agent-netbox", "",
-                  "keeps timing out", "health-check")
-    # Another fault in the first ERROR line still makes it operational.
-    assert op(title, "x - ERROR - HTTP error 401 Unauthorized", "", "health-check")
+    assert op(title, log, title + "\nThe spoke handler is slow", "health-check")
+    assert op("Health check: NETBOX_GET_IPS keeps timing out on lm-agent-netbox", "",
+              "keeps timing out", "health-check")
+    assert not op("Health check: NW_GET_DEVICE_INFO is called very often on x", "", "", "health-check")
+    assert not op("Health check: slow page GET /api/search", "", "", "health-check")
 
 
 def test_code_faults_stay_with_the_fixer_on_all_inputs():
@@ -245,7 +245,7 @@ def test_performance_repeat_on_an_ops_alert_issue_moves_it_to_the_fixer():
     by_hand = _Issue("log-detected", "ops-alert", body="labelled by a person")
     for target in (issue, by_hand):
         ok, _ = _filer(target)["file_escalated_issue"](
-            "hub", "26 of 72 calls >= 5.0s", "Health check: slow command NW_GET_ARP on agent-network\n",
+            "hub", "26 of 72 calls >= 5.0s", "Health check: NW_GET_ARP is called very often on agent-network\n",
             verdict="health-check", config={"GITHUB_TOKEN": "t"})
         assert ok
     assert [lbl.name for lbl in issue.labels] == ["log-detected", "automated-fix"]
@@ -255,7 +255,7 @@ def test_performance_repeat_on_an_ops_alert_issue_moves_it_to_the_fixer():
 def test_performance_repeat_keeps_a_no_code_change_handoff_in_ops_alert():
     issue = _Issue("log-detected", "ops-alert", body="### Operational fault\n<!-- ab-no-code-change -->")
     ok, _ = _filer(issue)["file_escalated_issue"](
-        "hub", "26 of 72 calls >= 5.0s", "Health check: slow command NW_GET_ARP on agent-network\n",
+        "hub", "26 of 72 calls >= 5.0s", "Health check: NW_GET_ARP is called very often on agent-network\n",
         verdict="health-check", config={"GITHUB_TOKEN": "t"})
     assert ok
     assert [lbl.name for lbl in issue.labels] == ["log-detected", "ops-alert"]
@@ -358,14 +358,14 @@ def test_no_code_change_handoff_writes_nothing_else_when_the_marker_write_fails(
 def test_reclassify_moves_only_ab_filed_performance_findings():
     """Old ops-alert performance findings that never recur (lm#1929) still reach the fixer."""
     ab_body = "### Operational fault\nThis looks like an environment problem"
-    slow = _Issue("ops-alert", title="Hub log alert (dhcp): Health check: slow command X on y",
+    slow = _Issue("ops-alert", title="Hub log alert (dhcp): Health check: X is called very often on y",
                   body=ab_body, number=1)
     cert = _Issue("ops-alert", title="Hub log alert (le): renew failed for *.example", body=ab_body, number=2)
     by_hand = _Issue("ops-alert", title="Health check: slow page GET /api/x", body="filed by a person", number=3)
-    refused = _Issue("ops-alert", title="Health check: slow command Y on z",
+    refused = _Issue("ops-alert", title="Health check: Y is called very often on z",
                      body=ab_body + "\nx - ERROR - HTTP error 401 Unauthorized", number=4)
 
-    no_change = _Issue("ops-alert", title="Health check: slow command Z on w",
+    no_change = _Issue("ops-alert", title="Health check: Z is called very often on w",
                        body=ab_body + "\n<!-- ab-no-code-change -->", number=5)
 
     class Repo:
@@ -423,18 +423,20 @@ def test_reclassify_moves_by_design_findings_from_the_fixer_to_ops():
             return self.issues if "log-detected" in labels else []
 
     slow = Issue("Hub log alert (hub): Health check: slow command LLM_PREPARE on x")
-    real = Issue("Hub log alert (nw): Health check: slow command NW_GET_DEVICE_INFO on y")
+    real = Issue("Hub log alert (nw): Health check: NW_GET_DEVICE_INFO is called very often on y")
     timeout = Issue("Hub log alert (hub): Request Timeout: [NETBOX_GET_DEVICES] after #s")
     sent_back = Issue("Hub log alert (hub): Health check: slow command LLM_ACTIVATE on x")
     sent_back.body = ns["_OPS_MARK"]
     oc = Issue("[spoke-alert] cs-spoke-simulation (#) out of contact #s")
-    ns["reclassify_ops_alerts"](Repo([slow, real, timeout, sent_back, oc]))
+    slow_cmd = Issue("Hub log alert (nw): Health check: slow command NW_GET_DEVICE_INFO on y")
+    ns["reclassify_ops_alerts"](Repo([slow, slow_cmd, real, timeout, sent_back, oc]))
     assert sent_back.added == [] and "ops-alert" in oc.added
     assert timeout.added == [] and [l.name for l in timeout.labels] == ["automated-fix"]
     page = "Hub log alert (hub): Health check: slow page GET /api/other/update"
     assert not ns["is_operational_fault"](page) and ns["is_performance_finding"](page)
     assert ns["is_operational_fault"]("Health check: slow page POST /setup/update")
     assert "ops-alert" in slow.added and not any(l.name == "automated-fix" for l in slow.labels)
+    assert "ops-alert" in slow_cmd.added  # a slow remote agent, not a hub bug
     assert real.added == [] and [l.name for l in real.labels] == ["automated-fix"]
 
 
