@@ -32,11 +32,11 @@ def test_closest_line_hint_never_echoes_a_secret():
     assert fix_engine._closest_line_hint("password: hunter2\n", "password: hunter3", "a.yml") == ""
 
 
-def test_timeout_findings_are_performance_findings():
-    """The four live timeout titles are performance findings, so perf_reject_to_ops covers them."""
+def test_code_fixable_findings_are_performance_findings():
+    """Call-rate and slow-page titles are performance findings, so perf_reject_to_ops covers them."""
     import log_scan
-    for t in ("🤖 Log Alert: Hub log alert (hypervisor): Health check: PXMX_LIST_VMS keeps timing out on x",
-              "🤖 Log Alert: Hub log alert (hub): Health check: slow command AGENT_OS_UPDATE_CHECK on x"):
+    for t in ("🤖 Log Alert: Hub log alert (hypervisor): Health check: PXMX_LIST_VMS is called very often on x",
+              "🤖 Log Alert: Hub log alert (hub): Health check: slow page GET /api/search"):
         assert log_scan.is_performance_finding(t.split("Log Alert: ")[-1].split("): ", 1)[-1])
 
 

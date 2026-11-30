@@ -1737,12 +1737,15 @@ _OPERATIONAL_FAULT = re.compile(
     re.I)
 OPS_ALERT_LABEL = "ops-alert"
 
-# Health-check performance findings: the hub measured a spoke handler or page
-# that is slow, keeps timing out or is called too often. Their analysis points
-# at the code (parallelise, cache, reuse rows), so they go to the fixer even
-# though the text says "timing out" (nw#211, netbox#258 sat in ops-alert).
+# Health-check performance findings the code can fix: a hub page that is slow, or a
+# command called too often (the hub is the over-caller; parallelise, cache, reuse rows).
 _PERFORMANCE_FINDING = re.compile(
-    r"Health check: (?:slow (?:command|page) |\S+ keeps timing out|\S+ is called very often)", re.I)
+    r"Health check: (?:slow page |\S+ is called very often)", re.I)
+
+# A command that is slow or keeps timing out is a slow remote agent or device, not a
+# hub defect (owner rule, Nov 2026): it is filed once as ops-alert, and a recurrence
+# shows up there instead of as a fixer bug. A call-rate breach is not covered.
+_SLOW_RESPONSE = re.compile(r"Health check: (?:slow command |\S+ keeps timing out)", re.I)
 
 
 # Commands and pages that are slow by design (a model install or load, a self-update,
@@ -1763,7 +1766,8 @@ def is_operational_fault(title):
     """True when an escalation's title names an environment fault (see
     _OPERATIONAL_FAULT) and is not a performance finding."""
     return (not is_performance_finding(title)
-            and bool(_OPERATIONAL_FAULT.search(title or "") or _BY_DESIGN_SLOW.search(title or "")))
+            and bool(_OPERATIONAL_FAULT.search(title or "") or _BY_DESIGN_SLOW.search(title or "")
+                     or _SLOW_RESPONSE.search(title or "")))
 
 
 def escalation_is_operational(summary, log_slice, analysis, verdict):
@@ -1984,7 +1988,7 @@ def reclassify_ops_alerts(repo_obj):
         body = issue.body or ""
         if _OPS_MARK in body or _OPS_SECTION in body or _NO_CHANGE_MARK in body:
             continue  # already moved once: a person who sent it back keeps it in the fixer
-        if (_BY_DESIGN_SLOW.search(issue.title or "")
+        if (_BY_DESIGN_SLOW.search(issue.title or "") or _SLOW_RESPONSE.search(issue.title or "")
                 or re.search(r"\[spoke-alert\].* out of contact", issue.title or "")):
             _mark_ops_alert(issue)
     return moved
