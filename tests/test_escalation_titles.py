@@ -75,7 +75,7 @@ def test_post_deploy_watch_lists_recent_commits_on_the_deployed_branch():
 
 
 _CONSTS = ("_OPERATIONAL_FAULT", "OPS_ALERT_LABEL", "_PERFORMANCE_FINDING", "_SLOW_RESPONSE", "_ESCALATION_HEADER",
-           "_OPS_SECTION", "_OPS_MARK", "_SLOWNESS", "_BY_DESIGN_SLOW", "_NO_CHANGE_MARK")
+           "_OPS_SECTION", "_OPS_MARK", "_SLOWNESS", "_BY_DESIGN_SLOW", "_NO_CHANGE_MARK", "_OPS_DISMISSED_MARK", "_OPS_HANDED_MARK")
 
 
 def _fns(*names):
@@ -226,6 +226,8 @@ def _filer(issue):
                "MODULE_TYPE_REPO": {"hub": "o/lm"}, "resolve_module_repo": lambda *a: None,
                "recent_deploy_changes": lambda *a: [],
                "create_automated_issue": lambda *a, **k: issue})
+    ns["dismissed"] = []
+    ns["dismiss_ops_alert"] = lambda i: ns["dismissed"].append(i) or True
     return ns
 
 
@@ -240,6 +242,87 @@ def test_operational_match_on_an_existing_issue_moves_it_to_ops_alert():
     assert [lbl.name for lbl in issue.labels] == ["log-detected", "ops-alert"]
     # AB's own relabel is marked, so a later performance repeat may undo it.
     assert _filer(issue)["_unmark_ops_alert"](issue) is True
+    # The unmark leaves a marker, so a person re-adding ops-alert later is not auto-dismissed.
+    assert "<!-- ab-ops-handed-off -->" in issue.body
+    # AB's own move back to ops lifts that shield, so a real recurrence can still be dismissed,
+    # but a person's reopen marker survives the move.
+    issue.body += "\n<!-- ab-ops-dismissed -->"
+    _filer(issue)["_mark_ops_alert"](issue)
+    assert "<!-- ab-ops-handed-off -->" not in issue.body and "<!-- ab-ops-dismissed -->" in issue.body
+
+
+def test_operational_findings_are_dismissed_unless_the_switch_is_off():
+    """An environment fault (netbox#292) is closed and suppressed, not left open for the fixer lane."""
+    log = "2026-11-12 - CPPMClient - ERROR - HTTP error 403 for GET https://h/api"
+    for cfg, count in (({}, 1), ({"ops_alerts_auto_dismiss": False}, 0)):
+        issue = _Issue("automated-fix", "log-detected")
+        f = _filer(issue)
+        ok, _ = f["file_escalated_issue"]("hub", log, "**CPPM rejects us**", config={"GITHUB_TOKEN": "t", **cfg})
+        assert ok and len(f["dismissed"]) == count
+
+
+def test_dismiss_ops_alert_closes_only_issues_ab_marked_as_ops():
+    class Fake(_Issue):
+        state = "open"
+        comments = []
+
+        def update(self):
+            pass
+
+        def edit(self, body=None, state=None, state_reason=None):
+            if state:
+                self.state = state
+            if body is not None:
+                self.body = body
+
+        def create_comment(self, text):
+            self.comments.append(text)
+
+    ns = _fns("dismiss_ops_alert", "dismiss_no_code_change")
+    ns.update({"OPS_ALERT_LABEL": "ops-alert", "DISMISSED_LABEL": "ab-dismissed",
+               "_OPS_SECTION": "### Operational fault", "_OPS_MARK": "<!-- ab-ops-alert -->",
+               "_NO_CHANGE_MARK": "<!-- ab-no-code-change -->", "_OPS_DISMISSED_MARK": "<!-- ab-ops-dismissed -->", "_OPS_HANDED_MARK": "<!-- ab-ops-handed-off -->", "_SLOW_RESPONSE": __import__("re").compile("slow command|keeps timing out"), "_BY_DESIGN_SLOW": __import__("re").compile("slow page POST /setup/update"), "logger": __import__("logging").getLogger("t")})
+    mine = Fake("ops-alert", "log-detected", body="### Operational fault\nenv")
+    assert ns["dismiss_ops_alert"](mine) is True
+    assert mine.state == "closed" and "ab-dismissed" in [lbl.name for lbl in mine.labels]
+    class Broken(Fake):
+        def edit(self, body=None, state=None, state_reason=None):
+            raise RuntimeError("github 502")
+
+    unsafe = Broken("ops-alert", body="### Operational fault")
+    assert ns["dismiss_ops_alert"](unsafe) is False and unsafe.state == "open"
+    class NoClose(Fake):
+        def add_to_labels(self, name):
+            raise RuntimeError("github 502")
+
+    retry = NoClose("ops-alert", body="### Operational fault")
+    assert ns["dismiss_ops_alert"](retry) is False
+    assert retry.body == "### Operational fault"  # marker withdrawn, so the next scan retries
+    slow = Fake("ops-alert", title="Health check: slow command X", body="### Operational fault")
+    assert ns["dismiss_ops_alert"](slow) is False and slow.state == "open"
+    class NoRefresh(Fake):
+        def update(self):
+            raise RuntimeError("github 502")
+
+    stale = NoRefresh("ops-alert", body="### Operational fault")
+    assert ns["dismiss_ops_alert"](stale) is False and stale.state == "open" and stale.body == "### Operational fault"
+    old = Fake("ops-alert", "ab-dismissed", body="### Operational fault")
+    assert ns["dismiss_ops_alert"](old) is False and old.state == "open"
+    class Landed(Fake):
+        def add_to_labels(self, name):
+            super().add_to_labels(name)
+            raise RuntimeError("502 after the label landed")
+
+    landed = Landed("ops-alert", body="### Operational fault")
+    ns["dismiss_ops_alert"](landed)
+    assert "<!-- ab-ops-dismissed -->" in landed.body  # dismissal landed: the reopen shield stays
+    design = Fake("ops-alert", title="Health check: slow page POST /setup/update", body="### Operational fault")
+    assert ns["dismiss_ops_alert"](design) is False and design.state == "open"
+    for body in ("labelled by a person", "<!-- ab-ops-alert -->", "<!-- ab-no-code-change -->",
+                 "### Operational fault\n<!-- ab-ops-dismissed -->", "### Operational fault\n<!-- ab-ops-handed-off -->",
+                 "### Operational fault\n<!-- ab-no-code-change -->"):
+        kept = Fake("ops-alert", body=body)
+        assert ns["dismiss_ops_alert"](kept) is False and kept.state == "open", body
 
 
 def test_performance_repeat_on_an_ops_alert_issue_moves_it_to_the_fixer():

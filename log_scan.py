@@ -1838,8 +1838,13 @@ def _mark_ops_alert(issue):
             issue.add_to_labels(OPS_ALERT_LABEL)
         if "automated-fix" in names:
             issue.remove_from_labels("automated-fix")
-        if _OPS_SECTION not in (issue.body or "") and _OPS_MARK not in (issue.body or ""):
-            issue.edit(body=(issue.body or "") + "\n\n" + _OPS_MARK)
+        body = issue.body or ""
+        if _OPS_HANDED_MARK in body:
+            # AB moves it back to ops itself, so the earlier hand-off marker no longer shields it.
+            # (_OPS_DISMISSED_MARK, a person's reopen, is kept.)
+            issue.edit(body=body.replace(_OPS_HANDED_MARK, "").rstrip())
+        elif _OPS_SECTION not in body and _OPS_MARK not in body:
+            issue.edit(body=body + "\n\n" + _OPS_MARK)
     except Exception as e:  # noqa: BLE001 - labelling must not break filing
         logger.warning(f"Could not mark #{getattr(issue, 'number', '?')} {OPS_ALERT_LABEL}: {e}")
 
@@ -1950,6 +1955,60 @@ def dismiss_no_code_change(issue):
     return done is True
 
 
+_OPS_HANDED_MARK = "<!-- ab-ops-handed-off -->"  # AB moved it to the fixer; a later ops-alert label is a person's
+_OPS_DISMISSED_MARK = "<!-- ab-ops-dismissed -->"  # AB closed this ops-alert once; a reopen keeps it open
+
+
+def dismiss_ops_alert(issue):
+    """Close an ops-alert issue AB filed (an environment fault, not a code bug) with the
+    ab-dismissed label, so a repeat is matched to it and suppressed instead of refiling
+    (config ``ops_alerts_auto_dismiss``). An ops-alert label a person added stays: only
+    issues carrying AB's own ops marks are closed. True when it is closed."""
+    try:
+        issue.update()  # a failed refresh raises: never write a stale body over a person's edit
+        body = issue.body or ""
+        if OPS_ALERT_LABEL not in [lbl.name for lbl in (issue.labels or [])]:
+            return False
+        # Only AB's own ops section counts as provenance: the ops marks are also added to
+        # a person's issue and to no-code-change handoffs, which stay open. A reopened
+        # issue keeps _OPS_DISMISSED_MARK, so a person's reopen is not undone.
+        # An issue still carrying ab-dismissed was dismissed before and reopened by a person
+        # (older dismissals have no marker); leave it open.
+        if DISMISSED_LABEL in [lbl.name for lbl in (issue.labels or [])]:
+            return False
+        if (_OPS_SECTION not in body or _OPS_DISMISSED_MARK in body or _OPS_HANDED_MARK in body
+                or _NO_CHANGE_MARK in body):
+            return False
+        # Slow-response findings stay open: closing them with ab-dismissed would stop the
+        # slow_findings_to_ops switch from moving them back to the fixer when it is turned off.
+        # Slow-by-design pages are not environment faults either.
+        if _SLOW_RESPONSE.search(issue.title or "") or _BY_DESIGN_SLOW.search(issue.title or ""):
+            return False
+        # Marker first: if it cannot be written nothing is closed, so a reopen is always protected.
+        issue.edit(body=body + "\n\n" + _OPS_DISMISSED_MARK)
+        if not dismiss_no_code_change(issue):
+            # Take the marker back so the next scan retries, but only when a re-read confirms
+            # the dismissal did not land. If it landed (closed or ab-dismissed) or cannot be
+            # read, the marker stays: a person's later reopen must not be undone.
+            try:
+                issue.update()
+                landed = (getattr(issue, "state", "open") == "closed"
+                          or DISMISSED_LABEL in [lbl.name for lbl in (issue.labels or [])])
+                if not landed:
+                    issue.edit(body=body)
+            except Exception:  # noqa: BLE001 - unreadable: keep the marker (fails safe)
+                pass
+            return False
+        issue.create_comment(
+            "🤖 **AppBuilder** closed this as an environment fault, not a code bug (a device, "
+            "service or credential outside the code). A repeat of the same report is suppressed. "
+            "Reopen it and remove the `ab-dismissed` label to have AppBuilder track it again.")
+        return True
+    except Exception as e:  # noqa: BLE001 - the ops-alert lane still holds
+        logger.warning(f"Could not dismiss ops-alert #{getattr(issue, 'number', '?')}: {e}")
+        return False
+
+
 def _unmark_ops_alert(issue):
     """Send an issue back to the fixer: drop ops-alert, add automated-fix. An
     ops-alert label on an issue AB did not file that way is a person's call
@@ -1961,6 +2020,10 @@ def _unmark_ops_alert(issue):
             return False  # the coder judged it has no code cause; a repeat does not change that
         if OPS_ALERT_LABEL in names and _OPS_SECTION not in body and _OPS_MARK not in body:
             return False
+        if _OPS_HANDED_MARK not in body:
+            # AB has handled this one: an ops-alert label added later is a person's, so the
+            # auto-dismiss sweep must not close it (the section above would say otherwise).
+            issue.edit(body=body + "\n\n" + _OPS_HANDED_MARK)
         if "automated-fix" not in names:
             issue.add_to_labels("automated-fix")
         if OPS_ALERT_LABEL in names:
@@ -1971,17 +2034,22 @@ def _unmark_ops_alert(issue):
         return False
 
 
-def reclassify_ops_alerts(repo_obj, slow_to_ops=True):
+def reclassify_ops_alerts(repo_obj, slow_to_ops=True, dismiss_ops=False):
     """Move open ops-alert issues that are performance findings to the fixer.
     They were filed as ops-alert before performance findings went to the
-    fixer, and some never recur. Returns the moved issue numbers."""
+    fixer, and some never recur. With ``dismiss_ops`` the ones that stay in
+    ops-alert are closed (dismiss_ops_alert). Returns the moved issue numbers."""
     moved = []
     for issue in repo_obj.get_issues(labels=[OPS_ALERT_LABEL], state="open"):
         # Keep findings whose log names another fault (escalation_is_operational).
-        if (is_performance_finding(issue.title, slow_to_ops)
-                and not escalation_is_operational(issue.title, issue.body, "", "", slow_to_ops)
-                and _unmark_ops_alert(issue)):
-            moved.append(issue.number)
+        movable = (is_performance_finding(issue.title, slow_to_ops)
+                   and not escalation_is_operational(issue.title, issue.body, "", "", slow_to_ops))
+        if movable:
+            # A failed relabel leaves it for the next sweep; it is never dismissed instead.
+            if _unmark_ops_alert(issue):
+                moved.append(issue.number)
+        elif dismiss_ops and OPS_ALERT_LABEL in [lbl.name for lbl in (issue.labels or [])]:
+            dismiss_ops_alert(issue)
     if moved:
         logger.info(f"{repo_obj.full_name}: performance findings moved from {OPS_ALERT_LABEL} "
                     f"to the fixer: {moved}")
@@ -2092,6 +2160,8 @@ def file_escalated_issue(module, log_slice, analysis, verdict="escalate", config
                 _mark_ops_alert(issue)
             elif is_performance_finding(summary, slow_to_ops):
                 _unmark_ops_alert(issue)
+        if operational and config.get("ops_alerts_auto_dismiss", True):
+            dismiss_ops_alert(issue)
         return True, f"{repo_name}#{getattr(issue, 'number', '?')}"
     # Any failure is reported back to the caller.
     except Exception as e:  # noqa: BLE001
