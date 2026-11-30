@@ -167,6 +167,8 @@ def test_slow_response_findings_are_ops_but_call_rate_and_slow_pages_go_to_the_f
     assert op(title, log, title + "\nThe spoke handler is slow", "health-check")
     assert op("Health check: NETBOX_GET_IPS keeps timing out on lm-agent-netbox", "",
               "keeps timing out", "health-check")
+    # slow_findings_to_ops=False puts them back with the fixer.
+    assert not op(title, log, "", "health-check", False)
     assert not op("Health check: NW_GET_DEVICE_INFO is called very often on x", "", "", "health-check")
     assert not op("Health check: slow page GET /api/search", "", "", "health-check")
 
@@ -250,6 +252,18 @@ def test_performance_repeat_on_an_ops_alert_issue_moves_it_to_the_fixer():
         assert ok
     assert [lbl.name for lbl in issue.labels] == ["log-detected", "automated-fix"]
     assert [lbl.name for lbl in by_hand.labels] == ["log-detected", "ops-alert"]
+
+
+def test_slow_findings_switch_off_sends_a_slow_command_repeat_to_the_fixer():
+    """slow_findings_to_ops=False: a repeat of a slow-command finding sitting in ops-alert goes back."""
+    title = "Health check: slow command NW_GET_ARP on agent-network\n"
+    for cfg, lane in (({}, "ops-alert"), ({"slow_findings_to_ops": False}, "automated-fix")):
+        issue = _Issue("log-detected", "ops-alert", body="### Operational fault\nenvironment")
+        ok, _ = _filer(issue)["file_escalated_issue"](
+            "hub", "26 of 72 calls >= 5.0s", title, verdict="health-check",
+            config={"GITHUB_TOKEN": "t", **cfg})
+        assert ok
+        assert [lbl.name for lbl in issue.labels] == ["log-detected", lane]
 
 
 def test_performance_repeat_keeps_a_no_code_change_handoff_in_ops_alert():
