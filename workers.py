@@ -1515,7 +1515,7 @@ def scan_repo_issues(gh_current, config, processed):
                     continue
                 # Performance findings filed as ops-alert belong to the fixer.
                 try:
-                    main.reclassify_ops_alerts(repo_obj)
+                    main.reclassify_ops_alerts(repo_obj, config.get("slow_findings_to_ops", True))
                 except Exception as e:  # noqa: BLE001 - relabelling must not stop the scan
                     logger.warning(f"ops-alert reclassification skipped for {repo_name}: {e}")
                 # Ghost alerts (AB's own refused edits, an LLM outage that is over) are closed.
