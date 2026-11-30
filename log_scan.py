@@ -1757,20 +1757,24 @@ _BY_DESIGN_SLOW = re.compile(
 _SLOWNESS = re.compile(r"time[sd]?[ -]?out|timing out|curl: \(28\)", re.I)
 
 
-def is_performance_finding(title):
-    """True when an escalation's title is a health-check performance finding."""
-    return bool(_PERFORMANCE_FINDING.search(title or "")) and not _BY_DESIGN_SLOW.search(title or "")
+def is_performance_finding(title, slow_to_ops=True):
+    """True when an escalation's title is a health-check performance finding. With
+    ``slow_to_ops`` off (config ``slow_findings_to_ops``), a slow or timing-out
+    command is one too, as it was before the slow-response rule."""
+    hit = _PERFORMANCE_FINDING.search(title or "") or (not slow_to_ops and _SLOW_RESPONSE.search(title or ""))
+    return bool(hit) and not _BY_DESIGN_SLOW.search(title or "")
 
 
-def is_operational_fault(title):
+def is_operational_fault(title, slow_to_ops=True):
     """True when an escalation's title names an environment fault (see
-    _OPERATIONAL_FAULT) and is not a performance finding."""
-    return (not is_performance_finding(title)
+    _OPERATIONAL_FAULT) and is not a performance finding. ``slow_to_ops`` (config
+    ``slow_findings_to_ops``) also counts a slow or timing-out command as one."""
+    return (not is_performance_finding(title, slow_to_ops)
             and bool(_OPERATIONAL_FAULT.search(title or "") or _BY_DESIGN_SLOW.search(title or "")
-                     or _SLOW_RESPONSE.search(title or "")))
+                     or (slow_to_ops and _SLOW_RESPONSE.search(title or ""))))
 
 
-def escalation_is_operational(summary, log_slice, analysis, verdict):
+def escalation_is_operational(summary, log_slice, analysis, verdict, slow_to_ops=True):
     """True when the title, the first raw ERROR/CRITICAL log line, or (for
     health-check findings only) the analysis names an environment fault. The
     title alone misses most: its numbers are masked ("HTTP error #") and it is
@@ -1780,13 +1784,13 @@ def escalation_is_operational(summary, log_slice, analysis, verdict):
     a fault other than slowness (a refused credential, an unreachable host)."""
     first_error = next((ln for ln in (log_slice or "").splitlines()
                         if re.search(r"\b(?:ERROR|CRITICAL)\b", ln)), "")
-    if is_performance_finding(summary):
+    if is_performance_finding(summary, slow_to_ops):
         # Its log quotes the timeouts it measured; only another fault counts.
         return bool(_OPERATIONAL_FAULT.search(_SLOWNESS.sub("", first_error)))
     texts = [summary, first_error]
     if verdict == "health-check":
         texts.append(analysis)
-    return any(is_operational_fault(t) for t in texts)
+    return any(is_operational_fault(t, slow_to_ops) for t in texts)
 
 
 # Evidence of an LLM availability alert (outage, no provider, no model); it is stale once an endpoint is online.
@@ -1967,15 +1971,15 @@ def _unmark_ops_alert(issue):
         return False
 
 
-def reclassify_ops_alerts(repo_obj):
+def reclassify_ops_alerts(repo_obj, slow_to_ops=True):
     """Move open ops-alert issues that are performance findings to the fixer.
     They were filed as ops-alert before performance findings went to the
     fixer, and some never recur. Returns the moved issue numbers."""
     moved = []
     for issue in repo_obj.get_issues(labels=[OPS_ALERT_LABEL], state="open"):
         # Keep findings whose log names another fault (escalation_is_operational).
-        if (is_performance_finding(issue.title)
-                and not escalation_is_operational(issue.title, issue.body, "", "")
+        if (is_performance_finding(issue.title, slow_to_ops)
+                and not escalation_is_operational(issue.title, issue.body, "", "", slow_to_ops)
                 and _unmark_ops_alert(issue)):
             moved.append(issue.number)
     if moved:
@@ -1986,9 +1990,11 @@ def reclassify_ops_alerts(repo_obj):
     # Only AB's own log-detected issues: a person's issue stays in the fixer.
     for issue in repo_obj.get_issues(labels=["automated-fix", "log-detected"], state="open"):
         body = issue.body or ""
+        # Also covers an issue the slow_findings_to_ops switch sent to the fixer: it stays there until it recurs.
         if _OPS_MARK in body or _OPS_SECTION in body or _NO_CHANGE_MARK in body:
             continue  # already moved once: a person who sent it back keeps it in the fixer
-        if (_BY_DESIGN_SLOW.search(issue.title or "") or _SLOW_RESPONSE.search(issue.title or "")
+        if (_BY_DESIGN_SLOW.search(issue.title or "")
+                or (slow_to_ops and _SLOW_RESPONSE.search(issue.title or ""))
                 or re.search(r"\[spoke-alert\].* out of contact", issue.title or "")):
             _mark_ops_alert(issue)
     return moved
@@ -2055,7 +2061,8 @@ def file_escalated_issue(module, log_slice, analysis, verdict="escalate", config
             f"### Analysis\n{analysis or '(none)'}\n\n"
             f"### Offending log lines\n```\n{(log_slice or '')[:6000]}\n```\n"
         )
-        operational = escalation_is_operational(summary, log_slice, analysis, verdict)
+        slow_to_ops = bool((config or {}).get("slow_findings_to_ops", True))
+        operational = escalation_is_operational(summary, log_slice, analysis, verdict, slow_to_ops)
         if operational:
             body += ("\n" + _OPS_SECTION + "\nThis looks like an environment problem (a device or "
                      "service not answering, a rejected credential, a certificate), not a code bug, "
@@ -2083,7 +2090,7 @@ def file_escalated_issue(module, log_slice, analysis, verdict="escalate", config
         if getattr(issue, "_bf_was_duplicate", False):
             if operational:
                 _mark_ops_alert(issue)
-            elif is_performance_finding(summary):
+            elif is_performance_finding(summary, slow_to_ops):
                 _unmark_ops_alert(issue)
         return True, f"{repo_name}#{getattr(issue, 'number', '?')}"
     # Any failure is reported back to the caller.
