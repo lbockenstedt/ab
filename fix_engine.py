@@ -6901,7 +6901,8 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                                 import log_scan
                                 if (config.get("perf_reject_to_ops", True) and review_rejections >= 2
                                         and attempt == max_attempts
-                                        and log_scan.is_performance_finding(getattr(issue, "title", ""))):
+                                        and log_scan.is_performance_finding(getattr(issue, "title", ""),
+                                                                config.get("slow_findings_to_ops", True))):
                                     return _stop_no_code_change(
                                         issue, issue_id,
                                         "A reviewer rejected the final code fix (after earlier rejected attempts) for this health-check finding, so the "
