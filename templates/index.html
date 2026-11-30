@@ -2449,6 +2449,10 @@
                                     <label for="slow_findings_to_ops" class="text-xs font-medium text-slate-700" title="A health-check 'slow command' or 'keeps timing out' finding is a slow remote agent or device, not a hub bug: it is filed ops-alert and the fixer skips it. Call-rate and slow-page findings still go to the fixer.">File slow-command findings as ops, not bugs</label>
                                 </div>
                                 <div class="flex items-center gap-3">
+                                    <input type="checkbox" name="ops_alerts_auto_dismiss" id="ops_alerts_auto_dismiss" title="Close environment-fault alerts (ops-alert) automatically" {{ 'checked' if settings.get('ops_alerts_auto_dismiss', True) else '' }} class="w-4 h-4 text-primary-text focus:ring-brand">
+                                    <label for="ops_alerts_auto_dismiss" class="text-xs font-medium text-slate-700" title="An ops-alert issue AppBuilder filed (unreachable host, rejected credential, certificate; slow-command findings stay open) is closed with the ab-dismissed label, and a repeat is suppressed. Reopen it and remove the label to track it again.">Auto-close environment-fault alerts</label>
+                                </div>
+                                <div class="flex items-center gap-3">
                                     <input type="checkbox" name="held_requeue_enabled" id="held_requeue_enabled" {{ 'checked' if settings.get('held_requeue_enabled', True) else '' }} class="w-4 h-4 text-primary-text focus:ring-brand">
                                     <label for="held_requeue_enabled" class="text-xs font-medium text-slate-700" title="Issues held with 'no configured model meets this fix' (written during an LLM outage) go back to the bounded retry lane, 3 per scan, while an LLM endpoint is online.">Requeue issues held for want of a model</label>
                                 </div>
