@@ -86,3 +86,9 @@ def test_automerge_threshold_constant_is_still_090():
     """Belt-and-braces: the gate itself, not just the prompt."""
     src = open("pr_review.py", encoding="utf-8").read()
     assert re.search(r'0\.90|0\.9\b', src), "auto-merge threshold constant missing"
+
+
+def test_unlikely_fail_safe_corner_cases_are_follow_ups_not_blockers(prompt_text):
+    """Both panels use reviewer_prompt: it carries the rule 1.9 blocking criteria."""
+    assert "WHAT BLOCKS (fleet rule 1.9)" in prompt_text
+    assert "under 'Follow-ups'" in prompt_text and "do not Reject for them" in prompt_text.replace("and do not ", "do not ") 
