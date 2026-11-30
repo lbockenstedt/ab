@@ -3941,6 +3941,18 @@ def reviewer_prompt(issue_body, fix_details):
         _rules_block = (_fc.rules_text() + "\n\n") if _fc.rules_text() else ""
     except Exception:  # noqa: BLE001
         _rules_block = ""
+    # What may block a merge (fleet rule 1.9). Reviewers kept rejecting on corner cases that need a
+    # double failure or a hand-edited label, which cost rounds and never changed live behaviour.
+    blocking_rule = (
+        "WHAT BLOCKS (fleet rule 1.9): Reject only for a security hole or cross-tenant leak, a "
+        "regression, a bug on a path real input reaches, a crash, data loss, or a fleet-rule breach "
+        "in the new lines. A corner case is NOT a blocker when it is unlikely to be hit (it needs a "
+        "transient API failure, a double failure, or a hand-edited label or state), fails safe (the "
+        "worst outcome is a missed or repeated action a person can undo), and breaks nothing that "
+        "works today. List each such case in the critique under 'Follow-ups', one line each, and still "
+        "Approve at your real confidence. Do not lower confidence below 0.90 for them, and do not "
+        "Reject for them."
+    )
     # Reviewer prompt: the issue, the change, the checklist, and confidence/verdict rules.
     return (
         f"Issue Description: {issue_body}\n\n"
@@ -3959,6 +3971,7 @@ def reviewer_prompt(issue_body, fix_details):
         "are hub<->spoke wire changes backward-compatible and reversible?\n"
         "A rule breach is a defect: lower confidence below 0.90 unless the issue "
         "text explicitly asks for it.\n\n"
+        + blocking_rule + "\n\n"
         + _rules_block +
         "NOTE: Small, targeted changes that correct obvious typos or naming mismatches are considered high-signal; "
         "if they correctly address the issue without regressions, they SHOULD be approved.\n\n"
