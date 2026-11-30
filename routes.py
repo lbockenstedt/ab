@@ -2837,6 +2837,7 @@ async def settings_page(request: Request):
     config.setdefault("held_requeue_enabled", True)
     config.setdefault("perf_reject_to_ops", True)
     config.setdefault("slow_findings_to_ops", True)
+    config.setdefault("ops_alerts_auto_dismiss", True)
     config.setdefault("fix_frontier_last_attempt", True)
     config.setdefault("escalation_specific_titles", True)
     # Project skills (skills_loader.py) — repo-committed recipes (add-simulation,
@@ -3806,6 +3807,7 @@ async def save_settings(request: Request):
     config_data["held_requeue_enabled"] = data.get("held_requeue_enabled") == "on"
     config_data["perf_reject_to_ops"] = data.get("perf_reject_to_ops") == "on"
     config_data["slow_findings_to_ops"] = data.get("slow_findings_to_ops") == "on"
+    config_data["ops_alerts_auto_dismiss"] = data.get("ops_alerts_auto_dismiss") == "on"
     config_data["fix_frontier_last_attempt"] = data.get("fix_frontier_last_attempt") == "on"
     # Title hub-escalated log issues after the actual problem (log_scan, default on).
     config_data["escalation_specific_titles"] = data.get("escalation_specific_titles") == "on"
