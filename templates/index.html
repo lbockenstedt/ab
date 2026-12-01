@@ -4300,11 +4300,40 @@
             }
         }
 
+        // Update splash (parity with LM's "restarting" flow): a full-screen notice while AppBuilder
+        // restarts to apply an update or a manual restart, then a reload once /api/health answers again.
+        let _splashTimer = null;
+        function showUpdateSplash(message) {
+            const el = document.getElementById('update-splash');
+            if (!el || _splashTimer) return;
+            document.getElementById('update-splash-msg').textContent = message || 'AppBuilder is restarting to apply an update.';
+            el.classList.remove('hidden');
+            let sawDown = false, elapsed = 0;
+            const started = Date.now();
+            const interval = 1500, maxWait = 180000;  // give up and reload after 3 min
+            const fastReload = 45000;  // restart worker waits ~15s; a restart faster than one poll is never seen as down
+            const label = document.getElementById('update-splash-time');
+            const tick = async () => {
+                elapsed = Date.now() - started;  // wall clock, so slow polls don't stretch the cap
+                if (elapsed > maxWait) { window.location.reload(); return; }
+                let ready = false;
+                try { ready = (await fetch('/api/health', { cache: 'no-store', signal: AbortSignal.timeout(3000) })).ok; } catch (e) { ready = false; }
+                if (!ready) sawDown = true;
+                label.textContent = Math.round(elapsed / 1000) + 's';
+                // Reload only after the old process stopped answering and the new one is back.
+                if (ready && (sawDown || elapsed >= fastReload)) { window.location.reload(); return; }
+                _splashTimer = setTimeout(tick, interval);
+            };
+            setTimeout(() => window.location.reload(), maxWait);  // independent deadline, not tied to the poll loop
+            _splashTimer = setTimeout(tick, 1000);
+        }
+
         async function handleFormSubmit(event, endpoint) {
             event.preventDefault();
             try {
                 const resp = await fetch(endpoint, { method: 'POST' });
                 const result = await resp.json();
+                if (resp.ok && result.restarting) { showUpdateSplash(result.message); return; }
                 // Green unless it's actually an error — many endpoints return non-'success'
                 // OK statuses like 'triggered'/'ok'. Red is for real failures only.
                 const isErr = !resp.ok || result.status === 'error' || result.status === 'failed';
@@ -5329,7 +5358,9 @@
         }
         async function diagAction(endpoint, _msg) {
             try {
-                await fetch(endpoint, { method: 'POST' });
+                const r = await fetch(endpoint, { method: 'POST' });
+                const d = await r.json().catch(() => ({}));
+                if (r.ok && d.restarting) { showUpdateSplash(d.message); return; }
             } catch (e) { /* ignore — refresh will reflect state */ }
             setTimeout(refreshDiagnostics, 1500);
         }
@@ -7600,5 +7631,14 @@
     else start();
 })();
 </script>
+    <!-- Update splash: shown while AppBuilder restarts to apply an update (showUpdateSplash). -->
+    <div id="update-splash" class="hidden fixed inset-0 z-[9999] flex items-center justify-center bg-navy/95 text-white" role="alert" aria-live="polite">
+        <div class="text-center max-w-md px-6">
+            <i class="fas fa-circle-notch fa-spin text-5xl mb-6" style="color:#01a982"></i>
+            <h2 class="text-2xl font-bold mb-2">AppBuilder is updating</h2>
+            <p id="update-splash-msg" class="text-sm text-white/80 mb-4"></p>
+            <p class="text-xs text-white/60">Please wait. This page reloads when AppBuilder is back (<span id="update-splash-time">0s</span>).</p>
+        </div>
+    </div>
 </body>
 </html>
