@@ -4753,8 +4753,8 @@ def verify_already_resolved(repo_path, issue_body, config, task_id=None,
 def _strip_repo_prefix(repo_root, filepath):
     """Longest trailing part of `filepath` that is an existing file under `repo_root`, else None.
 
-    Only leading directories are dropped, so "lm/core/src/x.py" finds "core/src/x.py" but
-    nothing is guessed from the file name alone."""
+    Leading directories are dropped, so "lm/core/src/x.py" finds "core/src/x.py". A wrong
+    directory resolves only when the file name is unique in the repo."""
     parts = [s for s in str(filepath).replace("\\", "/").split("/") if s not in ("", ".")]
     if ".." in parts:
         return None
@@ -4762,6 +4762,21 @@ def _strip_repo_prefix(repo_root, filepath):
         cand = "/".join(parts[i:])
         if os.path.isfile(os.path.join(repo_root, cand)):
             return cand
+    # Last resort: a model's wrong directory ("lm/js/x.js" for "WebUI/js/x.js") resolves only
+    # when exactly one file in the repo has that name, so nothing ambiguous is guessed.
+    if len(parts) > 1:
+        # Tracked files only, so .venv, build output and other untracked trees never match.
+        import subprocess
+        try:
+            tracked = subprocess.run(["git", "-C", repo_root, "ls-files", "-z"], capture_output=True,
+                                     timeout=20, check=True).stdout.decode("utf-8", "replace").split("\0")
+        except Exception:  # noqa: BLE001
+            return None
+        hits = [f for f in tracked if f.rsplit("/", 1)[-1] == parts[-1]]
+        if len(hits) > 1:
+            return None
+        if hits:
+            return hits[0]
     return None
 
 

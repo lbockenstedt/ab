@@ -190,3 +190,22 @@ def test_invented_file_is_reported_as_a_miss_not_no_edits(tmp_path):
     ok, _, fb = _apply(tmp_path, {"file": "ab/ops_alerts.py", "search": "a", "replace": "b"})
     assert not ok and fb["last_reason"] == "edit_anchor_miss"
     assert "ab/ops_alerts.py" in fb["last_failures"][0] and "does not exist" in fb["last_failures"][0]
+
+
+def test_wrong_directory_resolves_only_a_unique_basename(tmp_path):
+    """A wrong directory maps to the one file with that name; duplicates and misses stay unresolved."""
+    (tmp_path / "WebUI" / "js").mkdir(parents=True)
+    (tmp_path / "WebUI" / "js" / "table-filter.js").write_text("x")
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    (tmp_path / "a" / "dup.py").write_text("x")
+    (tmp_path / "b" / "dup.py").write_text("x")
+    (tmp_path / ".venv").mkdir()
+    (tmp_path / ".venv" / "junk.py").write_text("x")
+    import subprocess
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "add", "WebUI", "a", "b"], cwd=tmp_path, check=True)
+    assert fix_engine._strip_repo_prefix(str(tmp_path), "lm/x/junk.py") is None
+    assert fix_engine._strip_repo_prefix(str(tmp_path), "lm/js/table-filter.js") == "WebUI/js/table-filter.js"
+    assert fix_engine._strip_repo_prefix(str(tmp_path), "lm/x/dup.py") is None
+    assert fix_engine._strip_repo_prefix(str(tmp_path), "lm/js/missing.js") is None
