@@ -183,3 +183,10 @@ def test_shown_in_prompt_uses_recorded_offsets_not_quoted_headers():
     ctx = "\n--- FILE: a.py ---\n" + a
     out = fix_engine._shown_in_prompt(ctx, {"a.py": (ctx.index(a), a), "b.py": (len(ctx) + 40, body)})
     assert "b.py" not in out and out["a.py"] == a
+
+
+def test_invented_file_is_reported_as_a_miss_not_no_edits(tmp_path):
+    """An edit to a file the repo lacks tells the retry which file was invented (ab#712)."""
+    ok, _, fb = _apply(tmp_path, {"file": "ab/ops_alerts.py", "search": "a", "replace": "b"})
+    assert not ok and fb["last_reason"] == "edit_anchor_miss"
+    assert "ab/ops_alerts.py" in fb["last_failures"][0] and "does not exist" in fb["last_failures"][0]
