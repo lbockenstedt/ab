@@ -213,7 +213,10 @@ def test_manual_update_runs_blocking_checker_off_the_event_loop():
     node.decorator_list = []
     ns = {"asyncio": asyncio, "check_for_updates": check, "logger": logging.getLogger("route-test")}
     exec(compile(ast.Module(body=[node], type_ignores=[]), str(source), "exec"), ns)
-    assert asyncio.run(ns["update_now"]()) == {"status": "success", "message": "No updates available."}
+    assert asyncio.run(ns["update_now"]()) == {"status": "success", "message": "No updates available.", "restarting": False}
+    # An applied update schedules a restart, which the WebUI covers with its splash.
+    ns["check_for_updates"] = lambda: (True, "Update found. Restarting...")
+    assert asyncio.run(ns["update_now"]())["restarting"] is True
     assert len(called) == 1 and called[0] != loop_thread
 
 
