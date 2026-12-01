@@ -4324,6 +4324,7 @@
                 if (ready && (sawDown || elapsed >= fastReload)) { window.location.reload(); return; }
                 _splashTimer = setTimeout(tick, interval);
             };
+            setTimeout(() => window.location.reload(), maxWait);  // independent deadline, not tied to the poll loop
             _splashTimer = setTimeout(tick, 1000);
         }
 
