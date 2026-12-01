@@ -5895,6 +5895,9 @@ def parse_and_apply(content, repo_path, *, feedback_out=None, repo_full_name=Non
                     _alt_full = _safe_repo_target(repo_root, _alt) if _alt else None
                     if not _alt_full:
                         logger.error(f"Skipping edit: target file does not exist: {filepath!r}")
+                        # Tell the retry which file was invented, rather than reporting "no edits".
+                        feedback["last_failures"].append(
+                            f"{filepath}: file does not exist in this repo (edit only files shown in the prompt)")
                         continue
                     logger.info("Edit path %r not found; using %r", filepath, _alt)
                     filepath, full_path = _alt, _alt_full
@@ -6765,8 +6768,8 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                         if _reason == "edit_anchor_miss":
                             _detail = "; ".join(_misses)[:800]
                             failure_msg = (
-                                "The JSON was valid, but the edits' \"search\" text was not found "
-                                "in the file. Copy the EXACT current file text (byte-for-byte, "
+                                "The JSON was valid, but an edit named a file that does not exist or its "
+                                "\"search\" text was not found in the file. Copy the EXACT current file text (byte-for-byte, "
                                 "correct indentation) into each \"search\", or use a larger unique "
                                 "anchor. Anchors that did not match: " + _detail)
                             _kind = "edit_anchor_miss"
@@ -6814,7 +6817,8 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                         elif _reason == "no_json":
                             failure_msg = (
                                 "Your previous response contained no JSON object (prose only). "
-                                "Return ONLY a JSON object with an \"edits\" array "
+                                "Do not narrate or ask to read more files: everything you need is in "
+                                "the prompt. Return ONLY a JSON object with an \"edits\" array "
                                 "(file/search/replace) and a \"confidence\" number.")
                             _kind = "no_json"
                         else:
