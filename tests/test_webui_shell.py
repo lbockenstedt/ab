@@ -95,6 +95,8 @@ def test_update_splash_covers_update_and_restart(monkeypatch, tmp_path):
     html = (Path(__file__).resolve().parents[1] / "templates" / "index.html").read_text()
     assert 'id="update-splash"' in html and "showUpdateSplash(result.message)" in html
     assert "showUpdateSplash(d.message)" in html and "/api/health" in html.split("function showUpdateSplash")[1][:1500]
+    body = html.split("function showUpdateSplash")[1][:2500]
+    assert "AbortSignal.timeout" in body and "fastReload" in body  # stalled poll and sub-interval restart
     routes_src = (Path(__file__).resolve().parents[1] / "routes.py").read_text()
     assert '"restarting": True' in routes_src and '"restarting": bool(updated)' in routes_src
 

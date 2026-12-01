@@ -4310,16 +4310,17 @@
             el.classList.remove('hidden');
             let sawDown = false, elapsed = 0;
             const interval = 1500, maxWait = 180000;  // give up and reload after 3 min
+            const fastReload = 45000;  // restart worker waits ~15s; a restart faster than one poll is never seen as down
             const label = document.getElementById('update-splash-time');
             const tick = async () => {
                 elapsed += interval;
                 if (elapsed > maxWait) { window.location.reload(); return; }
                 let ready = false;
-                try { ready = (await fetch('/api/health', { cache: 'no-store' })).ok; } catch (e) { ready = false; }
+                try { ready = (await fetch('/api/health', { cache: 'no-store', signal: AbortSignal.timeout(3000) })).ok; } catch (e) { ready = false; }
                 if (!ready) sawDown = true;
                 label.textContent = Math.round(elapsed / 1000) + 's';
                 // Reload only after the old process stopped answering and the new one is back.
-                if (ready && sawDown) { window.location.reload(); return; }
+                if (ready && (sawDown || elapsed >= fastReload)) { window.location.reload(); return; }
                 _splashTimer = setTimeout(tick, interval);
             };
             _splashTimer = setTimeout(tick, 1000);
