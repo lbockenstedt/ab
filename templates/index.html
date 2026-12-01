@@ -4309,11 +4309,12 @@
             document.getElementById('update-splash-msg').textContent = message || 'AppBuilder is restarting to apply an update.';
             el.classList.remove('hidden');
             let sawDown = false, elapsed = 0;
+            const started = Date.now();
             const interval = 1500, maxWait = 180000;  // give up and reload after 3 min
             const fastReload = 45000;  // restart worker waits ~15s; a restart faster than one poll is never seen as down
             const label = document.getElementById('update-splash-time');
             const tick = async () => {
-                elapsed += interval;
+                elapsed = Date.now() - started;  // wall clock, so slow polls don't stretch the cap
                 if (elapsed > maxWait) { window.location.reload(); return; }
                 let ready = false;
                 try { ready = (await fetch('/api/health', { cache: 'no-store', signal: AbortSignal.timeout(3000) })).ok; } catch (e) { ready = false; }
