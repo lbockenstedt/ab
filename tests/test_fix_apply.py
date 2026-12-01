@@ -340,7 +340,8 @@ def test_an_edit_stub_for_a_file_written_by_fixes_is_not_an_error():
 
 def test_edit_path_with_repo_name_prefix_is_resolved(tmp_path):
     """Local models write "lm/core/src/x.py" for "core/src/x.py"; only leading
-    directories are dropped, and a path that matches nothing is still skipped."""
+    directories are dropped (or a wrong directory with a unique file name), and a path
+    that matches nothing is still skipped."""
     ns = _load_funcs()
     apply, errors = ns["parse_and_apply"], ns["_captured_errors"]
     (tmp_path / "core/src").mkdir(parents=True)
@@ -352,7 +353,7 @@ def test_edit_path_with_repo_name_prefix_is_resolved(tmp_path):
     assert (tmp_path / "core/src/x.py").read_text() == "a = 2\n"
     errors.clear()
     ok, _, _ = apply(json.dumps({"confidence": 0.9, "edits": [
-        dict(edit, file="lm/other/x.py")]}), str(tmp_path))
+        dict(edit, file="lm/other/y.py")]}), str(tmp_path))
     assert not ok and [e for e in errors if "does not exist" in e]
     assert ns["_strip_repo_prefix"](str(tmp_path), "../core/src/x.py") is None
 
