@@ -4962,7 +4962,8 @@ async def update_now():
     """Check for an AppBuilder update now."""
     updated, msg = await asyncio.to_thread(check_for_updates)
     logger.info(f"Manual update check: {msg}")
-    return {"status": "success", "message": msg}
+    # restarting: an update was applied and the restart is scheduled; the WebUI shows its splash.
+    return {"status": "success", "message": msg, "restarting": bool(updated)}
 
 
 @router.post("/api/clear-credit-cooldown/{n}")
@@ -5277,7 +5278,7 @@ async def restart_service():
     logger.info("Manual restart requested — flagging restart_worker.")
     state["restart_pending"] = True
     _log_restart_event("manual_restart", "manual restart requested", ok=True)
-    return {"status": "success", "message": "Restart scheduled (grace window applies)."}
+    return {"status": "success", "message": "Restart scheduled (grace window applies).", "restarting": True}
 
 
 @router.post("/trigger_hub_update")

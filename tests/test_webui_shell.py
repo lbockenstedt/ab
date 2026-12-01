@@ -2,6 +2,7 @@
 (Scan Now, updates, restart, blackout, stop) sit in the topbar instead of a
 footer action bar, and the Logs pages show one compact line per log entry."""
 import sys
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -87,6 +88,17 @@ def test_run_controls_are_in_the_topbar_not_a_footer(client, monkeypatch, path):
     # Fleet rule 7.6: the version and Update stay visible, outside the menu.
     outside_menu = header[:header.index('id="hdr-actions"')]
     assert 'id="hdr-version"' in outside_menu and 'action="/update_now"' in outside_menu
+
+
+def test_update_splash_covers_update_and_restart(monkeypatch, tmp_path):
+    """An applied update or a manual restart shows the full-screen splash, then reloads on /api/health."""
+    html = (Path(__file__).resolve().parents[1] / "templates" / "index.html").read_text()
+    assert 'id="update-splash"' in html and "showUpdateSplash(result.message)" in html
+    assert "showUpdateSplash(d.message)" in html and "/api/health" in html.split("function showUpdateSplash")[1][:1500]
+    body = html.split("function showUpdateSplash")[1][:2500]
+    assert "AbortSignal.timeout" in body and "fastReload" in body and "Date.now() - started" in body  # stalled poll and sub-interval restart
+    routes_src = (Path(__file__).resolve().parents[1] / "routes.py").read_text()
+    assert '"restarting": True' in routes_src and '"restarting": bool(updated)' in routes_src
 
 
 def test_hub_log_tracebacks_stay_with_their_entry(monkeypatch, tmp_path):
