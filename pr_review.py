@@ -740,20 +740,17 @@ def _promotion_route(pr):
 def _promotion_note(route):
     """The opening of panel 1's brief for a promotion PR, in place of the
     human-authored note. ab#586's reviewer, told a promotion was a
-    HUMAN-authored PR, read it as a hand-made PR into qa (fleet rule 2.1) and
-    its VERSION advance as a breach of rule 2.2."""
+    HUMAN-authored PR, read it as a hand-made PR into qa (fleet rule 2.1)."""
     source, target = route
-    # Step 1: what the PR is, and why the VERSION change is expected.
+    # Step 1: what the PR is, and that it carries units from source.
     note = (
         "NOTE: This is a PROMOTION pull request from `%s` into `%s`. Its head "
         "branch is the one the fleet's promote.yml workflow builds, and "
         "promote.yml is the only way changes reach `%s` (fleet rule 2.1). It "
         "carries one or more units of work already on `%s`; where the "
         "description quotes several units' intents, judge each unit's changes "
-        "against its own intent, and the diff as the sum of the units. A "
-        "VERSION change that advances `%s`'s own value by one step is "
-        "promote.yml's pin-and-advance (fleet rule 2.2), expected rather than "
-        "a defect. " % (source, target, target, source, target))
+        "against its own intent, and the diff as the sum of the units. "
+        % (source, target, target, source))
     # Step 2: the dev -> main override skips qa, which rule 2.1 alone does not say.
     if route == ("dev", "main"):
         note += ("This is the dev -> main override, which skips qa; "

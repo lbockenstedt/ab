@@ -17,7 +17,7 @@ See [`docs/ab.md`](docs/ab.md) for the complete architecture reference and [`doc
 | `.claude/` | Fleet-owned skills, synced from lm; edit them in lm. |
 | `install.sh`, `setup.sh`, `update.sh`, `uninstall.sh`, `lm-os-update`, `Dockerfile` | Install, update and packaging. |
 | `config.json.example`, `.env.example` | Templates for the runtime config (the real files are never committed). |
-| `VERSION` | Bot-owned version; promotion bumps it. Never edit by hand. |
+| `VERSION` | Legacy product-version artifact being retired in favor of Git commits. |
 
 ## Core Capabilities & Architecture
 

@@ -2,12 +2,11 @@
 fleet_guardrails.py — Extended Fleet Invariant & Architectural Guardrails.
 
 Deterministic pre-checks enforcing Lab Manager fleet invariants:
-  1. VERSION file protection: branch-owned, incremented only by promotion automation.
-  2. Vanilla JS / No-NPM purity: dependency-free vanilla JS, no npm manifests or JSX/TSX.
-  3. Global DOM container protection: prevent deletion or mutation of core DOM anchors.
-  4. Subprocess shell execution safety: prohibit shell=True with variables/formatting.
-  5. External CDN / egress blocker: prevent references to remote CDNs/fonts in air-gapped environments.
-  6. Twin-parity enforcement: ensure agent/src/ and src/ remain identical in twin repos like pxmx.
+  1. Vanilla JS / No-NPM purity: dependency-free vanilla JS, no npm manifests or JSX/TSX.
+  2. Global DOM container protection: prevent deletion or mutation of core DOM anchors.
+  3. Subprocess shell execution safety: prohibit shell=True with variables/formatting.
+  4. External CDN / egress blocker: prevent references to remote CDNs/fonts in air-gapped environments.
+  5. Twin-parity enforcement: ensure agent/src/ and src/ remain identical in twin repos like pxmx.
 """
 # Standard-library imports only; the checks are deterministic.
 import ast
@@ -15,11 +14,6 @@ import os
 import re
 from typing import Any, List, Optional, Tuple
 
-# Message returned when a PR hand-edits VERSION.
-VERSION_VIOLATION = (
-    "Fleet invariant violation: `VERSION` is branch-owned and incremented by promotion automation. "
-    "Hand-editing `VERSION` is prohibited."
-)
 # Message for npm manifests or JSX/TSX in the WebUI.
 VANILLA_JS_VIOLATION = (
     "Fleet invariant violation: Lab Manager WebUI is dependency-free vanilla JS. "
@@ -204,15 +198,14 @@ def check_fleet_invariants(
     """Deterministic validation of Lab Manager fleet invariants and guardrails.
 
     Checks:
-      a) VERSION protection: Any path where os.path.basename(p) == "VERSION" or p.endswith("/VERSION").
-      b) Vanilla JS / No-NPM Purity: Any path named package.json, package-lock.json, in node_modules/,
+      a) Vanilla JS / No-NPM Purity: Any path named package.json, package-lock.json, in node_modules/,
          or ending in .jsx/.tsx in WebUI/.
-      c) Global DOM Protection: In JS/UI files, inspect patch for removal or overwrite of critical
+      b) Global DOM Protection: In JS/UI files, inspect patch for removal or overwrite of critical
          global DOM elements (#_lmToastRegion, #app, window._lmToastRegion).
-      d) Unsafe Subprocess Shell Execution: In Python files, scan added patch lines for shell=True in
+      c) Unsafe Subprocess Shell Execution: In Python files, scan added patch lines for shell=True in
          subprocess calls with dynamic formatting or variables.
-      e) External CDN / Egress Blocker: Scan patch lines for external CDN or hosted URLs.
-      f) Twin-Parity Check: For PRs on repositories like pxmx, if files in agent/src/ are modified,
+      d) External CDN / Egress Blocker: Scan patch lines for external CDN or hosted URLs.
+      e) Twin-Parity Check: For PRs on repositories like pxmx, if files in agent/src/ are modified,
          check if the corresponding twin file in src/ is present in the PR files and identical.
 
     Returns:
@@ -224,24 +217,7 @@ def check_fleet_invariants(
     if not paths and files:
         paths = [getattr(f, "filename", "") for f in files if getattr(f, "filename", "")]
 
-    # Promotion PRs (by branch, title or bot user) may change VERSION.
-    head_ref = getattr(pr, "head_ref", None) or getattr(getattr(pr, "head", None), "ref", "") or ""
-    pr_title = str(getattr(pr, "title", "") or "").lower()
-    pr_user = str(getattr(getattr(pr, "user", None), "login", "") or "").lower()
-    is_promotion = (
-        head_ref.startswith("promote/")
-        or pr_title.startswith("promote:")
-        or "promote-bot" in pr_user
-    )
-
-    # a) VERSION protection
-    if not is_promotion:
-        for p in paths:
-            bname = os.path.basename(p)
-            if bname == "VERSION" or p.endswith("/VERSION") or p == "VERSION":
-                return False, VERSION_VIOLATION
-
-    # b) Vanilla JS / No-NPM Purity
+    # a) Vanilla JS / No-NPM Purity
     for p in paths:
         bname = os.path.basename(p)
         p_lower = p.lower()

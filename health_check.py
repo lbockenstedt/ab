@@ -102,8 +102,8 @@ _HINT = {
                       "decline probation/auto-release working, a stale reservation or a static IP "
                       "in the pool; if it is a network-side cause (proxy-ARP, loop) say so in the issue."),
     "stale_version": ("Spokes stay out of date long after an update. Check the hub's spoke_versions "
-                      "cache (only a real .NN / MAJOR.MINOR reply may be stored), that the hub asks "
-                      "GET_VERSION after a spoke reconnects, and the spoke's SPOKE_UPDATE log for a "
+                      "cache and GET_VERSION reconnect query on a legacy hub, or spoke_commits "
+                      "and GET_COMMIT on a commit-based hub, and the spoke's SPOKE_UPDATE log for a "
                       "failed pull or restart. Fix the code path; do not just re-push updates."),
     "repeat_error": "One error repeats many times: fix the cause, or log it once per interval.",
     "vault": "Cache secret reads with a TTL instead of fetching on every cycle.",
@@ -334,10 +334,10 @@ def evaluate(report: Optional[Dict[str, Any]], log_lines: List[str],
     stale = [s for s in fleet.get("stale_versions") or [] if isinstance(s, dict)]
     if stale:
         out.append(_finding(
-            "stale_version", "versions", "spokes stuck on an old version", "medium", "hub",
+            "stale_version", "versions", "spokes stuck out of date", "medium", "hub",
             [f"{s.get('spoke')}: running {s.get('version')}, latest {s.get('latest')}, "
              f"out of date for {int(s.get('stale_s') or 0) // 60} min" for s in stale[:10]],
-            "Spokes are not reaching the latest version after updates."))
+            "Spokes are not reaching the latest code after updates."))
 
     errs: Counter = Counter()
     sample: Dict[str, str] = {}
