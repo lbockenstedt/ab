@@ -1,7 +1,7 @@
 """Unit tests for Extended Fleet Guardrails & Specialized Agent Suite.
 
 Tests cover:
-  1. Fleet invariants (VERSION, vanilla JS/no-npm, global DOM protection,
+  1. Fleet invariants (vanilla JS/no-npm, global DOM protection,
      unsafe shell=True subprocess, CDN egress blocker, pxmx twin parity, clean PR).
   2. PR concierge guidance generation with operator-friendly explanations and
      IDE copy-paste prompts.
@@ -57,43 +57,17 @@ class MockRepo:
 # --------------------------------------------------------------------------
 # 1. Fleet Invariants Tests
 # --------------------------------------------------------------------------
-def test_fleet_invariants_blocks_version_modification():
-    pr = MockPR(title="Bump version", body="manual bump")
-    files = [MockFile("VERSION", "+ 1.43\n- 1.42")]
-    passed, reason = check_fleet_invariants(pr, files, ["VERSION"])
-    assert passed is False
-    assert "VERSION" in reason
-    assert "promotion automation" in reason
+@pytest.mark.parametrize("path", ["VERSION", "spoke/VERSION"])
+def test_fleet_invariants_allow_version_changes(path):
+    """VERSION files are no longer owned by promotion automation."""
+    assert check_fleet_invariants(MockPR(), [MockFile(path, "-old")], [path]) == (True, None)
 
 
-def test_fleet_invariants_blocks_nested_version():
-    pr = MockPR(title="Bump version", body="manual bump")
-    files = [MockFile("spoke/VERSION", "+ 2.01")]
-    passed, reason = check_fleet_invariants(pr, files, ["spoke/VERSION"])
-    assert passed is False
-    assert "VERSION" in reason
-
-
-def test_fleet_invariants_allows_promotion_pr_version_modification():
-    files = [MockFile("VERSION", "+ 1.43\n- 1.42")]
-
-    # 1. By head_ref (e.g. promote/dev-to-qa)
-    pr1 = MockPR(title="Regular title", head_ref="promote/dev-to-qa")
-    passed, reason = check_fleet_invariants(pr1, files, ["VERSION"])
-    assert passed is True
-    assert reason is None
-
-    # 2. By title (e.g. promote: dev -> qa)
-    pr2 = MockPR(title="promote: dev -> qa")
-    passed, reason = check_fleet_invariants(pr2, files, ["VERSION"])
-    assert passed is True
-    assert reason is None
-
-    # 3. By user (e.g. promote-bot[bot])
-    pr3 = MockPR(title="Automated bump", user_login="promote-bot[bot]")
-    passed, reason = check_fleet_invariants(pr3, files, ["VERSION"])
-    assert passed is True
-    assert reason is None
+def test_version_change_does_not_bypass_other_guardrails():
+    files = [MockFile("VERSION", "-old"), MockFile("WebUI/package.json", "+ {}")]
+    passed, reason = check_fleet_invariants(MockPR(), files)
+    assert not passed
+    assert "vanilla JS" in reason
 
 
 def test_fleet_invariants_blocks_npm_and_lockfiles():
@@ -205,8 +179,8 @@ def test_pr_concierge_generates_guidance_and_prompt():
     guidance = pr_concierge.generate_user_guidance(
         repo_name="lbockenstedt/nw",
         pr_number=55,
-        violation="Fleet invariant violation: `VERSION` is branch-owned and incremented by promotion automation. Hand-editing `VERSION` is prohibited.",
-        changed_files=["VERSION", "src/nw_spoke.py"],
+        violation="Fleet invariant violation: no npm manifests or package.json",
+        changed_files=["WebUI/package.json", "src/nw_spoke.py"],
     )
 
     assert "## 🚨 What Was Flagged" in guidance
@@ -215,7 +189,8 @@ def test_pr_concierge_generates_guidance_and_prompt():
     assert "Please fix my Pull Request according to the Lab Manager architectural rules:" in guidance
     assert "lbockenstedt/nw" in guidance
     assert "#55" in guidance
-    assert "VERSION" in guidance
+    assert "package.json" in guidance
+    assert "Never edit `VERSION`" not in guidance
 
 
 def test_pr_concierge_exhausted_attempts_warning():
@@ -343,8 +318,8 @@ def test_perf_auditor_resets_scope_on_hunk_headers():
 # --------------------------------------------------------------------------
 def test_auto_remediate_guardrail_violation_posts_concierge_guidance():
     repo = MockRepo("lbockenstedt/nw")
-    files = [MockFile("VERSION", "+ 2.00")]
-    pr = MockPR(title="Edit VERSION", number=77, files=files)
+    files = [MockFile("WebUI/package.json", "+ {}")]
+    pr = MockPR(title="Add npm", number=77, files=files)
 
     success, msg = auto_remediate_pr(None, repo, pr, {})
     assert success is False
