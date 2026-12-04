@@ -3,6 +3,7 @@ ollama
 gitpython
 python-dotenv
 fastapi
+opentelemetry-api<1.46  # FastAPI telemetry still calls the pre-1.46 logger API.
 python-multipart
 uvicorn[standard]
 jinja2
