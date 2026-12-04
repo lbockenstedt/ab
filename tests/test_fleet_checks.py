@@ -89,7 +89,7 @@ def test_vault_rule_only_applies_to_hub_repos_and_not_tests():
 
 
 # --- other rules -----------------------------------------------------------
-def test_storage_dependencies_npm_hardcode_version():
+def test_storage_dependencies_npm_hardcode():
     files = [_file("core/src/a.py", "import sqlite3", "import csv", "HOST = 'hub.orange-tme.com'"),
              _file("requirements.txt", "# comment", "leftpad==1.0"),
              _file("WebUI/package.json", "{}", status="added"),
@@ -100,9 +100,7 @@ def test_storage_dependencies_npm_hardcode_version():
     assert "New dependency in `requirements.txt`" in titles
     assert "npm file `WebUI/package.json`" in titles
     assert "Hard-coded lab value in `core/src/a.py`" in titles
-    assert "VERSION edited by hand" in titles
-    # Promotion branches own VERSION.
-    assert fc.check_version_file(files, "promote/dev-to-qa") == []
+    assert not any("VERSION" in title for title in titles)
 
 
 def _storage(*lines):
@@ -308,9 +306,8 @@ def test_cli_diffs_since_base_and_fails_only_on_errors(tmp_path, capsys):
     assert "skipped" in capsys.readouterr().out
 
 
-def test_cli_allows_version_brought_forward_from_main(tmp_path):
-    """A dev push that fast-forwards over promoted commits carries main's
-    VERSION bump; only a VERSION that matches neither qa nor main is an error."""
+def test_cli_allows_version_changes_and_deletions(tmp_path):
+    """VERSION artifacts and their removal are no longer promotion-owned."""
     import subprocess
     run = lambda *a: subprocess.run(["git", "-C", str(tmp_path), *a], check=True,
                                     capture_output=True, text=True).stdout.strip()
@@ -327,7 +324,11 @@ def test_cli_allows_version_brought_forward_from_main(tmp_path):
     assert fc.main(["--base", base, "--path", str(tmp_path), "--repo", "o/x", "--head-ref", ""]) == 0
     (tmp_path / "VERSION").write_text("9.9.9\n")
     run("commit", "-qam", "hand edit")
-    assert fc.main(["--base", base, "--path", str(tmp_path), "--repo", "o/x", "--head-ref", ""]) == 1
+    assert fc.main(["--base", base, "--path", str(tmp_path), "--repo", "o/x", "--head-ref", ""]) == 0
+    (tmp_path / "VERSION").unlink()
+    run("add", "-A")
+    run("commit", "-qm", "remove version")
+    assert fc.main(["--base", base, "--path", str(tmp_path), "--repo", "o/x", "--head-ref", ""]) == 0
 
 
 # --- scope budget -------------------------------------------------------------

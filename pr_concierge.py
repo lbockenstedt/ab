@@ -34,20 +34,8 @@ def generate_user_guidance(
     # Lower-case the violation once so the keyword checks below are case-insensitive.
     v_lower = violation_str.lower()
 
-    # The PR hand-edited VERSION, which only promotion automation may change.
-    if "version" in v_lower:
-        flagged_desc = (
-            "The Pull Request modified the `VERSION` file. Hand-editing `VERSION` is prohibited."
-        )
-        why_rule_exists = (
-            "In the Lab Manager hub-and-spoke ecosystem, `VERSION` is strictly branch-owned "
-            "and monotonically incremented by promotion automation (`promote.sh`). Manual edits cause "
-            "branch divergence between `dev`, `qa`, and `main`, corrupting release telemetry and version tracking."
-        )
-        specific_action = "Revert all modifications to `VERSION` (`git checkout origin/dev -- VERSION`)."
-
     # The PR brought npm/JSX tooling into a WebUI that must stay build-free vanilla JS.
-    elif "vanilla js" in v_lower or "package.json" in v_lower or "node_modules" in v_lower or "jsx" in v_lower:
+    if "vanilla js" in v_lower or "package.json" in v_lower or "node_modules" in v_lower or "jsx" in v_lower:
         flagged_desc = (
             "The Pull Request introduced npm manifests (`package.json`, `package-lock.json`), "
             "`node_modules/`, or JSX/TSX build artifacts into the WebUI."
@@ -162,12 +150,11 @@ Violation / Findings:
 {violation_str or report_str or flagged_desc}
 
 Core Lab Manager Invariants:
-1. Never edit `VERSION` — it is branch-owned and incremented by promotion automation.
-2. WebUI must be pure vanilla JS — no npm, node_modules, package.json, or JSX/TSX build steps.
-3. Global DOM containers (#_lmToastRegion, #app, window._lmToastRegion) must NEVER be removed or mutated.
-4. Subprocess execution must always use tokenized argument lists (`subprocess.run(['cmd', 'arg'])`), never `shell=True`.
-5. Zero external CDNs or remote egress URLs (isolated datacenter environment).
-6. In `pxmx`, maintain exact twin parity between `agent/src/` and `src/`.
+1. WebUI must be pure vanilla JS — no npm, node_modules, package.json, or JSX/TSX build steps.
+2. Global DOM containers (#_lmToastRegion, #app, window._lmToastRegion) must NEVER be removed or mutated.
+3. Subprocess execution must always use tokenized argument lists (`subprocess.run(['cmd', 'arg'])`), never `shell=True`.
+4. Zero external CDNs or remote egress URLs (isolated datacenter environment).
+5. In `pxmx`, maintain exact twin parity between `agent/src/` and `src/`.
 
 Required Action:
 {specific_action}

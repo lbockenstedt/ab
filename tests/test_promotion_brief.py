@@ -3,13 +3,12 @@
 WHY THIS EXISTS
 ab#586, ab's dev -> qa promotion, was denied at 0.86. Panel 1's brief called
 it a HUMAN-authored PR, so its reviewer read a PR into qa as hand-made (fleet
-rule 2.1) and the VERSION advance as a breach of rule 2.2. Both briefs also
-cut the description at 4,000 characters and the intent at 2,000, so of the
-units the PR carried, the reviewers saw about one unit's intent. lm's
-promote-reusable.yml now quotes every carried unit's intent (up to about
-16,000 characters), and the briefs carry a promotion's description whole.
-Only the exact branches promote.yml builds, in the PR's own repo and into
-their route's target, get the promotion brief.
+rule 2.1). Both briefs also cut the description at 4,000 characters and the
+intent at 2,000, so of the units the PR carried, the reviewers saw about one
+unit's intent. lm's promote-reusable.yml now quotes every carried unit's
+intent (up to about 16,000 characters), and the briefs carry a promotion's
+description whole. Only the exact branches promote.yml builds, in the PR's own
+repo and into their route's target, get the promotion brief.
 """
 import types
 
@@ -45,12 +44,14 @@ def _briefs(pr):
 ])
 def test_a_promotion_is_framed_as_one(head, base, source):
     """Both briefs say where the promotion comes from and goes; panel 1's says
-    the VERSION advance is expected, and names the override only for it."""
+    the override only for dev -> main."""
     p1, p2 = _briefs(_pr(head, base))
     framing = "This is a PROMOTION pull request from `%s` into `%s`" % (source, base)
     assert framing in p1 and framing in p2
     assert "HUMAN-authored" not in p1 + p2
-    assert "(fleet rule 2.1)" in p1 and "(fleet rule 2.2)" in p1
+    assert "(fleet rule 2.1)" in p1 and "(fleet rule 2.2)" not in p1
+    assert "VERSION change" not in p1
+    assert "pin-and-advance" not in p1
     assert ("dev -> main override" in p1) == (head == "promote/dev-to-main")
     # The rest of each brief is unchanged.
     assert "INTENT vs DIFF FIDELITY" in p1

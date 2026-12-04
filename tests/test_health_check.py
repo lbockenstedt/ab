@@ -219,14 +219,17 @@ def test_read_command_called_too_often_is_flagged():
 
 
 def test_stale_spoke_versions_file_one_finding():
-    """Spokes the hub could not bring up to date reach AB as one finding."""
-    rep = {"host": {}, "fleet": {
-        "stale_versions": [{"spoke": "dns-1", "version": "9", "latest": "2.42", "stale_s": 4000}]}}
-    by_kind = {f["kind"]: f for f in hc.evaluate(rep, [])}
-    assert list(by_kind) == ["stale_version"]
-    assert by_kind["stale_version"]["module"] == "hub"
-    assert by_kind["stale_version"]["evidence"] == [
-        "dns-1: running 9, latest 2.42, out of date for 66 min"]
+    """Health findings remain actionable before and after the hub migration."""
+    for running, latest in [("9", "2.42"), ("a" * 40, "b" * 40)]:
+        rep = {"host": {}, "fleet": {
+            "stale_versions": [{"spoke": "dns-1", "version": running, "latest": latest, "stale_s": 4000}]}}
+        by_kind = {f["kind"]: f for f in hc.evaluate(rep, [])}
+        assert list(by_kind) == ["stale_version"]
+        assert by_kind["stale_version"]["module"] == "hub"
+        assert by_kind["stale_version"]["evidence"] == [
+            f"dns-1: running {running}, latest {latest}, out of date for 66 min"]
+        hint = by_kind["stale_version"]["hint"]
+        assert all(term in hint for term in ("spoke_versions", "GET_VERSION", "spoke_commits", "GET_COMMIT"))
 
 
 def test_no_stale_versions_no_finding():
