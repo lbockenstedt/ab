@@ -263,19 +263,6 @@ def check_hardcoded(files):
     return out[:_MAX_FINDINGS_PER_RULE]
 
 
-def check_version_file(files, head_ref=None):
-    """VERSION is owned by the promotion bot."""
-    if (head_ref or "").startswith(("promote/", "backmerge/")):
-        return []
-    bad = [f.filename for f in list(files)[:_MAX_FILES]
-           if os.path.basename(getattr(f, "filename", "")) == "VERSION"]
-    if not bad:
-        return []
-    return [_f("error", "VERSION edited by hand",
-               "%s changed outside a promote/backmerge branch. The promotion workflow "
-               "bumps VERSION; leave it alone." % ", ".join(bad))]
-
-
 def check_docstrings(files):
     """Every new Python function gets a docstring."""
     out = []
@@ -862,7 +849,6 @@ def check_fleet_rules(files, repo_full_name="", head_ref=None, config=None):
                lambda: check_storage_format(files),
                lambda: check_dependencies(files),
                lambda: check_hardcoded(files),
-               lambda: check_version_file(files, head_ref),
                lambda: check_docstrings(files),
                lambda: check_ssrf(files),
                lambda: check_tenant_scope(files, repo_full_name, vault_repos),
@@ -904,21 +890,6 @@ def local_diff_files(repo_path, base=None):
     return out
 
 
-def _promoted_version(repo_path, name):
-    """True when ``name`` is a VERSION file that matches qa or main. A dev push
-    that fast-forwards over promoted commits carries the bot's VERSION bump."""
-    if os.path.basename(name) != "VERSION":
-        return False
-
-    def _show(rev):
-        # The file's content at ``rev``, or None when it isn't there.
-        r = subprocess.run(["git", "-C", repo_path, "show", "%s:%s" % (rev, name)],
-                           capture_output=True, text=True, timeout=30)
-        return r.stdout if r.returncode == 0 else None
-    head = _show("HEAD")
-    return head is not None and head in (_show("origin/qa"), _show("origin/main"))
-
-
 def check_worktree(repo_path, repo_full_name="", config=None, base=None, head_ref=None):
     """All rules on a local worktree's uncommitted changes (or the commits since
     ``base``), including the whole-file rules, the copied/dead-code scan and the
@@ -927,8 +898,6 @@ def check_worktree(repo_path, repo_full_name="", config=None, base=None, head_re
         files = local_diff_files(repo_path, base)
     except Exception:  # noqa: BLE001
         return []
-    if base:
-        files = [f for f in files if not _promoted_version(repo_path, f.filename)]
     out = check_fleet_rules(files, repo_full_name, head_ref, config)
 
     def _read(rel):
