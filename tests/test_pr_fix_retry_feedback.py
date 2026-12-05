@@ -147,6 +147,8 @@ class Harness:
         self.verify = list(verify or [])
         self.rec = []
         self.hold = FakeHold()
+        self.push_error = None   # an exception the push raises (an ambiguous publication)
+        self.reviewed = []       # one entry per post-fix re-review
         self.claims = []   # ("claim"|"release", lock id)
         self.pr = _PR()
         self.parse_kw = []   # kwargs each parse_and_apply call received
@@ -179,6 +181,13 @@ class Harness:
             return True, {"a.py": "x"}, 0.9
 
         return parse_and_apply
+
+    def _push(self, remote, refspec, force=False):
+        """Push like the real helper. A configured push error is raised AFTER the remote
+        accepts the ref, which is the ambiguous case: the publication happened."""
+        remote.push(refspec)
+        if self.push_error:
+            raise self.push_error
 
     def review_fix(self, *a, **kw):
         i = len(self.error_contexts) - 1
@@ -221,7 +230,7 @@ class Harness:
         fix_engine._claim_issue = lambda i: self.claims.append(("claim", i)) or True
         fix_engine._release_issue = lambda i: self.claims.append(("release", i))
         fix_engine._authenticated_remote = lambda *a, **kw: contextlib.nullcontext()
-        fix_engine.push_or_raise = lambda remote, refspec, force=False: remote.push(refspec)
+        fix_engine.push_or_raise = self._push
         fix_engine.apply_ai_fix = self.apply_ai_fix
         fix_engine.parse_and_apply = self._make_parse_and_apply()
         fix_engine.review_fix = self.review_fix
@@ -267,7 +276,7 @@ class Harness:
             "find_missing_tooltips_in_files": lambda f: [],
             "check_undefined_names": lambda r, f, s: [],
             "_fleet_findings": lambda *a, **kw: [],
-            "_review_one": lambda *a, **kw: None,
+            "_review_one": lambda *a, **kw: self.reviewed.append(a),
             # fix_one_pr now short-circuits to the description-repair path when
             # the panel's objection is about the PR body. These cases all carry
             # an empty critique, so the REAL detector below returns False and
@@ -484,3 +493,50 @@ def test_pr_fix_passes_function_edit_guards():
     h.run()
     assert h.parse_kw and "function_edits" in h.parse_kw[0]
     assert isinstance(h.parse_kw[0]["shown_text"], dict)
+
+
+# --------------------------------------------------------------------------
+# The in-flight marker is cleared only after the push is confirmed
+# --------------------------------------------------------------------------
+
+def _order(h):
+    """Marker and push events in the order they happened (begin, push, finish)."""
+    return [r for r in h.rec if r[0] in ("begin", "finish", "push")]
+
+
+def test_marker_clears_only_after_the_push_lands():
+    """The marker must cover the commit and push: it is cleared after the push, not before."""
+    h = Harness(parse_results=[True], reviews=[APPROVE])
+    h.hold.calls = h.rec  # one ordered log for marker calls and pushes
+    ok, _msg = h.run()
+    assert ok is True
+    events = _order(h)
+    assert [e[0] for e in events] == ["begin", "push", "finish"]
+    assert events[-1] == ("finish", None)
+    assert h.reviewed, "the re-review runs after the clear"
+
+
+def test_ambiguous_push_keeps_the_marker_and_does_not_report_success():
+    """The remote accepts the push, then the call raises: publication happened, so the marker stays."""
+    h = Harness(parse_results=[True], reviews=[APPROVE])
+    h.hold.calls = h.rec
+    h.push_error = RuntimeError("connection reset after the remote accepted the push")
+    with pytest.raises(RuntimeError):
+        h.run()
+    assert [r for r in h.rec if r[0] == "push"] == [("push", "HEAD:feature/x")], \
+        "the fake remote accepted the ref before the error"
+    assert not [e for e in _order(h) if e[0] == "finish"], "the marker must survive an unknown push"
+    assert h.reviewed == []
+
+
+def test_failed_clear_after_a_confirmed_push_reports_applied_but_held():
+    """A confirmed push whose marker clear fails is reported as applied, held, and not re-reviewed."""
+    h = Harness(parse_results=[True], reviews=[APPROVE])
+    h.hold.calls = h.rec
+    h.hold.finish_error = OSError("disk full")
+    ok, msg = h.run()
+    assert ok is False
+    assert "applied" in msg and "held" in msg
+    assert "not pushed" not in msg
+    assert [r for r in h.rec if r[0] == "push"], "the push really happened"
+    assert h.reviewed == [], "no re-review while the PR is held"

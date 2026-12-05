@@ -2735,20 +2735,13 @@ def _fix_pr_description_locked(repo_full_name, number, config=None, used_model_o
         except Exception as e:  # noqa: BLE001
             import llm_client
             if not isinstance(e, llm_client.LmPoolUnavailable):
-                # Outcome unknown: leave the marker so the PR stays held.
-                marker = None
+                # Outcome unknown: re-raised, and the BaseException handler below keeps the marker.
                 raise
             # A local outcome: record it and stop. Never fall through to code generation.
             used_model_out["local_dispatch_status"] = _pool_status(e)
             return False, str(e)
-        # A known outcome (an edit, or nothing usable) clears the marker.
-        try:
-            marker.finish()
-        except Exception as e:  # noqa: BLE001
-            # The marker stays, so the PR stays held; nothing is written to the PR.
-            marker = None
-            return False, "Could not clear the local fix marker: %s" % e
-        marker = None
+        # The marker stays through validation. A refusal is a known outcome that the finally
+        # below clears; a confirmed edit clears it explicitly, after the edit lands.
 
         # Reject an empty, too-short or unchanged result.
         if not new_body or len(new_body.strip()) < 200:
@@ -2765,20 +2758,37 @@ def _fix_pr_description_locked(repo_full_name, number, config=None, used_model_o
         # Save the new description and count it against this head's budget.
         # Any local review marker is dropped: LLM text must never carry one (_local_review).
         new_body = _LOCAL_REVIEW_RE.sub("", new_body)
+        # An interrupt or error from the edit leaves the marker set: the outer handler marks it
+        # uncertain, because the edit may have landed and must not be replayed.
         pr.edit(body=new_body)
+        # The edit is confirmed: count it against this head's budget before clearing the marker.
         budget[head_sha] = done + 1
         try:
             update_pr_review(repo_full_name, number, desc_fixes=budget)
         except Exception as e:  # noqa: BLE001
             logger.warning("pr_review: could not persist the description-fix budget "
                            "for %s#%s (%s)", repo_full_name, number, e)
+        # Clear the marker only now, so a failed clear is never reported as "not applied".
+        try:
+            marker.finish()
+        except Exception as e:  # noqa: BLE001
+            # The description is already applied; the marker stays, so the PR stays held
+            # and no re-review starts.
+            marker.failed = True
+            return False, ("Description updated to match the diff, but the local fix marker could "
+                           "not be cleared, so the PR stays held and was not re-reviewed "
+                           "(applied, not rejected): %s" % e)
         logger.info("pr_review: %s #%s description rewritten to match the diff "
                     "(%d/%d for this head)", repo_full_name, number,
                     done + 1, _MAX_DESC_FIXES)
         return True, "Description updated to match the diff."
-    # A local outcome ends the marker with its status; an unknown outcome left it intact.
+    # Any interrupt or error after the marker began is an outcome of unknown status: keep the marker.
+    except BaseException:
+        marker.failed = True
+        raise
+    # A refusal or a local outcome ends the marker with its status (finish_from_out).
     finally:
-        if marker is not None:
+        if not marker.failed:
             try:
                 marker.finish_from_out()
             except Exception as e:  # noqa: BLE001
@@ -3367,14 +3377,8 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
             if not attempt_succeeded:
                 return False, last_failure
 
-            # A known outcome: clear the marker before the push and the re-review, so the
-            # re-review (and any auto-merge) is not blocked by our own in-flight marker.
-            try:
-                marker.finish()
-            except Exception as e:  # noqa: BLE001
-                return False, "Could not clear the local fix marker; fix not pushed: %s" % e
-
-            # Commit the fix and push it to the PR branch.
+            # Commit the fix and push it to the PR branch. The marker stays through this
+            # external mutation: an exception here has an unknown outcome, so it is kept.
             final_confidence = (confidence + review_conf) / 2
             files_list = ", ".join(fixes.keys())
             commit_msg = "AppBuilder: fix PR #%s review findings" % pr.number
@@ -3382,6 +3386,17 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
             repo_git.index.commit(commit_msg)
             with _authenticated_remote(repo_git.remotes.origin, repo.clone_url, token):
                 push_or_raise(repo_git.remotes.origin, "HEAD:%s" % branch)
+
+            # The push is confirmed: clear the marker before the re-review, so the re-review
+            # (and any auto-merge) is not blocked by our own in-flight marker. A failed clear
+            # is reported as applied-but-held, and no re-review starts.
+            try:
+                marker.finish()
+            except Exception as e:  # noqa: BLE001
+                marker.failed = True
+                return False, ("Fix pushed to %s, but the local fix marker could not be cleared, "
+                               "so the PR stays held and was not re-reviewed (applied, not "
+                               "rejected): %s" % (branch, e))
 
             # Tell the PR about the fix (best-effort).
             try:

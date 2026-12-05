@@ -6,6 +6,8 @@ module. Each save is recorded as a deep copy, so a test can check what was on
 disk at the moment of the save, not what the code holds afterwards.
 """
 import copy
+import sys
+import types
 
 import pytest
 from fastapi.testclient import TestClient
@@ -14,7 +16,9 @@ import main  # noqa: F401  (imported first to break the main <-> llm_client cycl
 import app_state
 import auth
 import fix_engine
+import llm_client
 import pr_local_hold as h
+import pr_review
 
 REPO, NUM = "o/r", 7
 KEY = "o/r#7"
@@ -359,3 +363,151 @@ def test_acknowledgement_api_requires_login(store, monkeypatch):
         "repo": REPO, "number": NUM, "marker_id": marker_id, "request_stopped": True})
     assert response.status_code == 401
     assert rec(st)["local_hold"]["id"] == marker_id
+
+
+# --------------------------------------------------------------------------
+# Description fix: the marker is held through the PR edit (real functions)
+# --------------------------------------------------------------------------
+
+GOOD_BODY = "## Intent & Problem Statement\n" + "The fix explains the change in full. " * 8
+
+
+class _DescPR:
+    """A PR stand-in whose edit can run a hook, so a test controls the edit's outcome."""
+
+    def __init__(self):
+        self.number, self.merged, self.state = 7, False, "open"
+        self.head = types.SimpleNamespace(sha="A")
+        self.body = "old body"
+        self.edits, self.edit_hook = [], None
+
+    def get_files(self):
+        """No changed files are needed for a description fix."""
+        return []
+
+    def edit(self, body):
+        """Record the edit, then run the hook, which may raise or fail a save."""
+        self.edits.append(body)
+        if self.edit_hook:
+            self.edit_hook(body)
+
+
+@pytest.fixture
+def desc(store, monkeypatch):
+    """Wire the real description fix to the patched store and a fake GitHub PR."""
+    st, saves = store
+    rec(st)["panel_critique"] = "the description contradicts the diff"
+    pr = _DescPR()
+    gh = types.SimpleNamespace(get_repo=lambda name: types.SimpleNamespace(get_pull=lambda n: pr))
+    github = types.ModuleType("github")
+    github.Github = lambda tok: gh
+    monkeypatch.setitem(sys.modules, "github", github)
+    monkeypatch.setattr(pr_review, "state", st)
+    monkeypatch.setattr(pr_review, "_panel_objects_to_description", lambda critique: True)
+    monkeypatch.setattr(pr_review, "_regenerate_pr_description", lambda *a, **kw: GOOD_BODY)
+    return types.SimpleNamespace(st=st, saves=saves, pr=pr, monkeypatch=monkeypatch)
+
+
+def _run_desc(out=None):
+    """Run the real _fix_pr_description_locked and return (ok, message)."""
+    return pr_review._fix_pr_description_locked(REPO, NUM, config={"GITHUB_TOKEN": "tok"},
+                                                used_model_out=out if out is not None else {})
+
+
+def test_description_marker_clears_only_after_the_edit_lands(desc):
+    """A confirmed edit is counted against the head's budget, and only then is the marker cleared."""
+    seen = []
+    desc.pr.edit_hook = lambda body: seen.append(rec(desc.st).get("local_in_flight") is not None)
+    ok, msg = _run_desc()
+    assert ok is True and "updated" in msg
+    assert seen == [True], "the marker was still held while the edit ran"
+    assert "local_in_flight" not in rec(desc.st)
+    assert "local_in_flight" not in desc.saves.calls[-1][KEY], "the clear reached disk"
+    assert rec(desc.st)["desc_fixes"] == {"A": 1}
+
+
+def test_edit_exception_keeps_marker_and_does_not_report_success(desc):
+    """A timeout after the edit may have landed: the marker survives, nothing is reported, no replay."""
+    def timeout(body):
+        raise TimeoutError("read timed out after the edit may have landed")
+    desc.pr.edit_hook = timeout
+    with pytest.raises(TimeoutError):
+        _run_desc()
+    assert rec(desc.st)["local_in_flight"]["id"]
+    assert "local_in_flight" in desc.saves.calls[-1][KEY], "the marker is durable"
+    assert "local_hold" not in rec(desc.st)
+    assert "desc_fixes" not in rec(desc.st), "an unconfirmed edit is not counted"
+
+
+def test_failed_clear_after_a_confirmed_edit_reports_applied_but_held(desc):
+    """A confirmed edit whose marker clear fails is reported as applied and held, never as not applied."""
+    def fail_saves(body):
+        desc.saves.fail = True
+    desc.pr.edit_hook = fail_saves
+    ok, msg = _run_desc()
+    assert ok is False
+    assert "applied" in msg and "held" in msg
+    assert "not applied" not in msg and "rejected" in msg
+    assert desc.pr.edits == [GOOD_BODY], "the edit really happened"
+    assert rec(desc.st)["local_in_flight"]["id"], "the marker stays, so the PR stays held"
+
+
+def test_no_usable_result_finalizes_the_marker_with_its_original_outcome(desc):
+    """An empty regeneration is a known outcome: the marker clears and nothing is edited."""
+    desc.monkeypatch.setattr(pr_review, "_regenerate_pr_description", lambda *a, **kw: "")
+    ok, msg = _run_desc()
+    assert ok is False and "empty" in msg
+    assert desc.pr.edits == []
+    assert "local_in_flight" not in rec(desc.st)
+    assert "local_hold" not in rec(desc.st)
+
+
+def test_known_deferral_finalizes_as_awaiting_local(desc):
+    """A known local deferral records its wait and clears the marker; it is not an unknown outcome."""
+    def defer(*a, **kw):
+        raise llm_client.LmPoolDeferred("no local capacity")
+    desc.monkeypatch.setattr(pr_review, "_regenerate_pr_description", defer)
+    out = {}
+    ok, msg = _run_desc(out)
+    assert ok is False and "no local capacity" in msg
+    assert out["local_dispatch_status"] == "awaiting_local"
+    assert "local_in_flight" not in rec(desc.st)
+    assert rec(desc.st)["auto_remediate_status"] == "awaiting_local"
+    assert desc.pr.edits == []
+
+
+def test_unknown_generation_exception_keeps_the_marker(desc):
+    """An exception before publication with an unknown outcome leaves the marker, and no edit is made."""
+    def boom(*a, **kw):
+        raise RuntimeError("socket hung up")
+    desc.monkeypatch.setattr(pr_review, "_regenerate_pr_description", boom)
+    with pytest.raises(RuntimeError):
+        _run_desc()
+    assert rec(desc.st)["local_in_flight"]["id"]
+    assert "local_in_flight" in desc.saves.calls[-1][KEY]
+    assert desc.pr.edits == []
+
+
+def test_interrupt_during_generation_keeps_the_marker(desc):
+    """A KeyboardInterrupt during generation is an unknown outcome: the marker is durable and nothing is edited."""
+    def interrupt(*a, **kw):
+        raise KeyboardInterrupt
+    desc.monkeypatch.setattr(pr_review, "_regenerate_pr_description", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        _run_desc()
+    assert rec(desc.st)["local_in_flight"]["id"]
+    assert "local_in_flight" in desc.saves.calls[-1][KEY]
+    assert desc.pr.edits == []
+
+
+def test_interrupt_during_pr_edit_keeps_the_marker_and_is_not_replayed(desc):
+    """An interrupt while the edit is in flight may have landed: the marker stays durable and no budget is counted."""
+    def interrupt(body):
+        raise KeyboardInterrupt
+    desc.pr.edit_hook = interrupt
+    with pytest.raises(KeyboardInterrupt):
+        _run_desc()
+    assert desc.pr.edits == [GOOD_BODY], "the edit was attempted once"
+    assert rec(desc.st)["local_in_flight"]["id"]
+    assert "local_in_flight" in desc.saves.calls[-1][KEY], "the marker is durable"
+    assert "desc_fixes" not in rec(desc.st)
