@@ -219,6 +219,65 @@ def test_merge_is_held_while_remediation_is_still_pending():
     assert e.seen, "_maybe_auto_merge never consulted pr_remediate.remediation_pending"
 
 
+def test_merge_defers_if_fix_has_the_claim(monkeypatch):
+    e = _Env()
+    claim = types.ModuleType("fix_engine")
+    claim._claim_issue = lambda key: False
+    claim._release_issue = lambda key: pytest.fail("unowned claim released")
+    monkeypatch.setitem(sys.modules, "fix_engine", claim)
+    e.run()
+    assert not e.merges
+
+
+def test_merge_rechecks_hold_after_claim(monkeypatch):
+    e = _Env()
+    claim = types.ModuleType("fix_engine")
+    released = []
+
+    def take(key):
+        e.rec["local_hold"] = {"id": "request"}
+        return True
+
+    claim._claim_issue = take
+    claim._release_issue = released.append
+    monkeypatch.setitem(sys.modules, "fix_engine", claim)
+    e.ns["_automerge_decision"] = lambda rec, *a: (not rec.get("local_hold"), "held")
+    e.run()
+    assert not e.merges and released == ["pr-fix:owner/repo#7"]
+
+
+def test_merge_releases_claim_when_merge_raises(monkeypatch):
+    e = _Env()
+    claim = types.ModuleType("fix_engine")
+    released = []
+    claim._claim_issue = lambda key: True
+    claim._release_issue = released.append
+    monkeypatch.setitem(sys.modules, "fix_engine", claim)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("merge failed")
+
+    e.ns["merge_pr"] = fail
+    e.run()
+    assert released == ["pr-fix:owner/repo#7"]
+
+
+def test_merge_rechecks_remediation_after_claim(monkeypatch):
+    e = _Env()
+    claim = types.ModuleType("fix_engine")
+    released = []
+
+    def take(key):
+        e._stub.remediation_pending = lambda *a: (True, "new review needs work")
+        return True
+
+    claim._claim_issue = take
+    claim._release_issue = released.append
+    monkeypatch.setitem(sys.modules, "fix_engine", claim)
+    e.run()
+    assert not e.merges and released == ["pr-fix:owner/repo#7"]
+
+
 def test_held_merge_records_a_human_readable_reason():
     e = _Env(pending=(True, "panel score 0.91 is below the 0.95 target"))
     e.run()

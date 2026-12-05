@@ -576,11 +576,12 @@ def main():
                 and rec["guardrail_rounds"][0]["gate"] == "syntax")
 
     # reviewers unavailable -> flagged (not the code's fault), no correction turns
-    _reset_guard(review=[{"status": "queue_for_retry", "reason": "all_reviewers_failed: x"}])
-    (ok_result, _), issue, repo, frg, rec = _run(25)
-    ok &= _check("reviewers unavailable -> flagged review_unavailable, no PR, no correction turn",
-                ok_result is False and repo.created_prs == [] and rec.get("flag_kind") == "review_unavailable"
-                and len(ns["_llm_holder"]["calls"]) == 1)
+    for status in ("queue_for_retry", "awaiting_local", "dispatch_outcome_unknown", "local_unavailable"):
+        _reset_guard(review=[{"status": status, "reason": status}])
+        (ok_result, _), issue, repo, frg, rec = _run(25)
+        ok &= _check(f"{status} -> flagged review_unavailable, no PR, no correction or review replay",
+                    ok_result is False and repo.created_prs == [] and rec.get("flag_kind") == "review_unavailable"
+                    and len(ns["_llm_holder"]["calls"]) == 1 and len(g["review_calls"]) == 1)
 
     # tool agent disabled by config -> back to the fix-pipeline hand-off
     _reset_guard()

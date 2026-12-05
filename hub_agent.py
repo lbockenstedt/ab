@@ -58,6 +58,10 @@ except ImportError:
 logger = logging.getLogger("HubAgent")
 
 
+class HubNotReadyError(RuntimeError):
+    """A hub request could not be dispatched because the connection was not ready."""
+
+
 class _HubLogRelayHandler(logging.Handler):
     """Captures INFO+ records into a bounded ring buffer for relay to the hub as
     SPOKE_LOG. Per logging-observability-contract.md: the AppBuilder's own logs
@@ -476,26 +480,30 @@ class HubAgentClient:
                 fut.set_exception(RuntimeError("agent shutting down"))
         self._pending.clear()
 
-    def request_sync(self, req_type: str, data: Optional[dict] = None, timeout: float = 20.0) -> Optional[dict]:
+    def request_sync(self, req_type: str, data: Optional[dict] = None, timeout: float = 20.0,
+                     report_failure: bool = False) -> Optional[dict]:
         """Thread-safe request. Returns the result dict, or None if the agent
         is not approved/connected (callers treat None as "skip, not 401")."""
         # Not running or not approved: skip.
         if not self.loop or not self._approved:
-            return None
+            return {"status": "ERROR", "code": "no_hub"} if report_failure else None
         # Run the async request on the agent's loop and wait for it.
         try:
             coro = self.request(req_type, data or {}, timeout)
             future = asyncio.run_coroutine_threadsafe(coro, self.loop)
             return future.result(timeout=timeout + 5)
+        except HubNotReadyError as e:
+            logger.warning("Hub request '%s' was not dispatched: %s", req_type, e)
+            return {"status": "ERROR", "code": "no_hub"} if report_failure else None
         except Exception as e:
             logger.warning("Hub request '%s' failed: %s", req_type, e)
-            return None
+            return {"status": "ERROR", "code": "dispatch_outcome_unknown"} if report_failure else None
 
     async def request(self, req_type: str, data: dict, timeout: float = 20.0) -> dict:
         """Send a signed HUB_REQUEST and await the correlated HUB_RESPONSE."""
         # Need both a signer and a live socket.
         if not self.signer or not self._ws:
-            raise RuntimeError("agent not ready (no secret or no connection)")
+            raise HubNotReadyError("agent not ready (no secret or no connection)")
 
         # Build the signed HUB_REQUEST with a fresh message id.
         msg_id = str(uuid.uuid4())

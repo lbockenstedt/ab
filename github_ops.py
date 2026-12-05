@@ -216,7 +216,7 @@ def _ensure_label(gh_repo, name):
             logger.info(f"Created missing label '{name}' on {gh_repo.full_name}")
             return True
         except Exception as e:
-            logger.warning(f"Could not create label '{name}' on {gh_repo.full_name}: {e}")
+            logger.warning(f"Could not create label '{name}' on {gh_repo.full_name} ({type(e).__name__})")
             return False
 
 

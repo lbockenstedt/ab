@@ -940,6 +940,7 @@
                 {% set p2_conf = pr.get('panel2_confidence') %}
                 {% set _hold = _chip[3] %}
                 {% set _done = pr.auto_merged or pr.merged %}
+                {% set _local_hold = pr.get('local_hold') or pr.get('local_in_flight') %}
                 <div class="act-row px-5 py-3 hover:bg-slate-50 last:rounded-b-lg" data-status="pr_review" data-pr-state="{{ _chip[0] }}" style="display:none">
                     <div class="flex items-center gap-3 min-w-0">
                         <a href="{{ pr.url }}" target="_blank" class="font-bold text-navy hover:underline whitespace-nowrap"><i class="fas fa-code-branch mr-1 text-slate-500"></i>{{ pr.repo.rsplit('/', 1)[-1] }} #{{ pr.number }}</a>
@@ -950,6 +951,7 @@
                         <span class="act-status text-xs px-1.5 py-0.5 rounded whitespace-nowrap bg-{{ _chip[2] }}-50 text-{{ _chip[2] }}-700" title="{% if pr.auto_merged %}Auto-merged by feature auto-drive, no human clicked Approve/Merge. {{ pr.auto_merge_reason or '' }}{% else %}{{ _chip[3] or _chip[1] }}{% endif %}">{{ _chip[1] }}{% if pr.auto_merged and pr.get('auto_merge_score') is not none %} · {{ (pr.auto_merge_score * 100)|round|int }}%{% endif %}</span>
                         <span class="text-xs text-slate-500 whitespace-nowrap w-8 text-right" title="Reviewed {{ pr.reviewed_at or '' }}">{{ age_of(pr.reviewed_at) }}</span>
                         <div class="act-actions flex-none flex items-center gap-1.5 justify-end w-40">
+                            {% if _local_hold %}{{ act_button('ack-local-hold', 'Clear local hold', 'Only after verifying the previous local request has stopped; this permits another fix.', id=_local_hold.id, repo=pr.repo, num=pr.number) }}{% endif %}
                             {% if _done %}
                             {# Nothing left for a person to click on a merged PR. #}
                             {{ act_button('view', 'View PR', 'Open the PR on GitHub', True, href=pr.url) }}
@@ -986,6 +988,7 @@
                     {% endif %}
                     {# /panel-chips #}
                     {% if _hold %}<div class="text-sm mt-1"><span class="font-semibold text-amber-700">Why:</span> <span class="text-slate-700">{{ _hold }}</span></div>{% endif %}
+                    {% if _local_hold %}<div class="text-sm mt-1 text-amber-700">Local request outcome is unresolved. Verify it has stopped before clearing the hold.</div>{% endif %}
                     <details class="act-details mt-1">
                         <summary class="text-xs text-slate-500 cursor-pointer select-none">Details</summary>
                         <div class="mt-2 pl-3 border-l-2 border-slate-200">
@@ -4739,6 +4742,25 @@
             }
         }
 
+        async function acknowledgeLocalHold(repo, number, markerId, btn) {
+            // This is an operator attestation, not a cancellation of the local request.
+            if (!confirm('Have you verified that the previous local request for ' + repo + ' #' + number + ' has stopped? Clearing the hold permits another fix.')) return;
+            btn.disabled = true;
+            try {
+                const resp = await fetch('/api/pr-review/acknowledge-local-hold', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ repo: repo, number: number, marker_id: markerId, request_stopped: true })
+                });
+                const d = await resp.json();
+                showToast(d.message || 'Could not clear local hold.', resp.ok && d.status === 'success' ? 'success' : 'error');
+                if (resp.ok && d.status === 'success') location.reload();
+            } catch (e) {
+                showToast('Could not clear local hold: ' + e, 'error');
+            } finally {
+                btn.disabled = false;
+            }
+        }
+
         function _setPrBadge(btn, label, cls, icon) {
             // Replace the action buttons (and the ⋯ menu) in this PR row with a terminal badge.
             const cell = btn.closest('.act-actions') || btn.closest('div');
@@ -4822,6 +4844,7 @@
             approve: function (b) { approvePr(b.dataset.repo, Number(b.dataset.num), b); },
             'approve-merge': function (b) { approveAndMergePr(b.dataset.repo, Number(b.dataset.num), b); },
             fix: function (b) { fixPr(b.dataset.repo, Number(b.dataset.num), b); },
+            'ack-local-hold': function (b) { acknowledgeLocalHold(b.dataset.repo, Number(b.dataset.num), b.dataset.id, b); },
             reprocess: function (b) { reprocessPr(b.dataset.repo, Number(b.dataset.num), b); },
             deny: function (b) { denyPr(b.dataset.repo, Number(b.dataset.num), b); },
             resolve: function (b) { resolveIssue(b.dataset.id); },
