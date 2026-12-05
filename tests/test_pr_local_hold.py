@@ -302,6 +302,52 @@ def test_acknowledgement_api_preserves_hold_on_save_failure(store, monkeypatch):
     assert rec(st)["local_hold"]["id"] == marker_id
 
 
+PROTECTED_FIELDS = ("auto_remediate_status", "panel_status", "panel2_status")
+PROTECTED_STATUSES = ("awaiting_local", "dispatch_outcome_unknown", "local_unavailable")
+
+
+@pytest.mark.parametrize("field", PROTECTED_FIELDS)
+@pytest.mark.parametrize("status", PROTECTED_STATUSES)
+def test_trim_keeps_unresolved_status_record_at_tiny_cap(store, monkeypatch, field, status):
+    """At a tiny cap the oldest record with an unresolved status survives; an ordinary one is evicted."""
+    st, saves = store
+    rec(st)[field] = status
+    monkeypatch.setattr(app_state, "_PR_REVIEWS_MAX", 2)
+    app_state.record_pr_review("o/a", 1, "t", "u", [], "A")
+    app_state.record_pr_review("o/b", 2, "t", "u", [], "A")
+    saved = saves.calls[-1]
+    assert KEY in saved
+    assert saved[KEY][field] == status
+    assert "o/a#1" not in saved
+    assert set(saved) == {KEY, "o/b#2"}
+    assert len(st["pr_reviews"]) == 2
+
+
+def test_trim_evicts_ordinary_oldest_record_at_tiny_cap(store, monkeypatch):
+    """Control: with no unresolved status, the oldest record is evicted as before."""
+    st, saves = store
+    monkeypatch.setattr(app_state, "_PR_REVIEWS_MAX", 2)
+    app_state.record_pr_review("o/a", 1, "t", "u", [], "A")
+    app_state.record_pr_review("o/b", 2, "t", "u", [], "A")
+    saved = saves.calls[-1]
+    assert KEY not in saved
+    assert set(saved) == {"o/a#1", "o/b#2"}
+
+
+def test_trim_keeps_all_protected_records_when_they_exceed_cap(store, monkeypatch, caplog):
+    """Fail safe: protected records above the cap are all kept, and a warning is logged."""
+    st, saves = store
+    rec(st)["panel_status"] = "local_unavailable"
+    st["pr_reviews"]["o/a#1"] = {"head": "A", "panel2_status": "awaiting_local"}
+    monkeypatch.setattr(app_state, "_PR_REVIEWS_MAX", 1)
+    app_state.record_pr_review("o/b", 2, "t", "u", [], "A")
+    saved = saves.calls[-1]
+    assert set(saved) == {KEY, "o/a#1"}
+    assert saved[KEY]["panel_status"] == "local_unavailable"
+    assert saved["o/a#1"]["panel2_status"] == "awaiting_local"
+    assert "protected records" in caplog.text
+
+
 def test_acknowledgement_api_requires_login(store, monkeypatch):
     """The hold cannot be cleared without the dashboard's authenticated session."""
     st, _ = store

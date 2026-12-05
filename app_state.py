@@ -239,6 +239,23 @@ def _panel_dissent_stats(review):
     return (dissents, rated, min_conf, unrated)
 
 
+_EVICTION_PROTECTED_FIELDS = ("auto_remediate_status", "panel_status", "panel2_status")
+_EVICTION_PROTECTED_STATUSES = ("awaiting_local", "dispatch_outcome_unknown", "local_unavailable")
+
+
+def _eviction_protected(rec):
+    """Return True when a PR record must survive the bounded pr_reviews trim.
+
+    Protected: a pending local hold or in-flight fix marker, or any of the
+    unresolved statuses in _EVICTION_PROTECTED_STATUSES on the auto-remediate
+    or panel fields. Evicting those would lose the retry or the unknown-outcome
+    state that stops a replay.
+    """
+    if rec.get("local_hold") or rec.get("local_in_flight"):
+        return True
+    return any(rec.get(f) in _EVICTION_PROTECTED_STATUSES for f in _EVICTION_PROTECTED_FIELDS)
+
+
 def record_pr_review(repo, number, title, url, findings, head_sha, summary="", review=None, review2=None,
                      base_ref="", head_ref="", config=None):
     """Persist a PR pre-review result so the UI can list/filter 'PRs Reviewed'.
@@ -609,13 +626,19 @@ def record_pr_review(repo, number, title, url, findings, head_sha, summary="", r
                 "reviewed_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             }
             _stamp_pr_state(state["pr_reviews"][key], prev)
-            # Never evict unresolved dispatches: their markers prevent replay.
+            # Never evict unresolved dispatches: their markers prevent replay, and
+            # their statuses carry the retry or the unknown-outcome state.
             extra = len(state["pr_reviews"]) - _PR_REVIEWS_MAX
             if extra > 0:
                 removable = [k for k, rec in state["pr_reviews"].items()
-                             if not rec.get("local_hold") and not rec.get("local_in_flight")]
+                             if not _eviction_protected(rec)]
                 for k in removable[:extra]:
                     state["pr_reviews"].pop(k, None)
+                # Fail safe: if protected records alone exceed the cap, keep them
+                # all rather than drop unresolved state. The list stays over cap.
+                if len(state["pr_reviews"]) > _PR_REVIEWS_MAX:
+                    logger.warning(f"pr_reviews holds {len(state['pr_reviews'])} protected "
+                                   f"records, above the cap of {_PR_REVIEWS_MAX}; none evicted")
             save_pr_reviews(state["pr_reviews"])
     # Persisting a review is best-effort; log and carry on.
     except Exception as e:
