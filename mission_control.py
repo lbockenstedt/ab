@@ -207,6 +207,9 @@ def pr_filter_counts(pr_reviews):
 
 def _pr_state(pr):
     """Where an open PR stands: ("needs", label, why) or ("working", label, why)."""
+    if pr.get("local_hold") or pr.get("local_in_flight"):
+        return "needs", "Local request held", (
+            "Confirm the previous local request has stopped before clearing its hold in Pull requests.")
     hold = pr.get("auto_merge_blocked_reason") or ""
     not_applicable = any(m in hold for m in _NOT_APPLICABLE_HOLDS)
     self_clearing = any(m in hold for m in _SELF_CLEARING_HOLDS)

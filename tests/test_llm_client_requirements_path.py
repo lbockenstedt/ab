@@ -110,6 +110,7 @@ def _load_ns():
         "model_registry": model_registry, "model_selection": model_selection,
         "main": type("M", (), {"state": {}})(),
         "LLMCreditExhausted": LLMCreditExhausted,
+        "LmPoolDispatchUnknown": type("LmPoolDispatchUnknown", (Exception,), {}),
         "LlmHumanEscalationNeeded": LlmHumanEscalationNeeded,
         "_call_provider_timed": _call_provider_timed,
         "llm_perf": type("FakeLlmPerf", (), {
