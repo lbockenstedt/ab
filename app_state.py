@@ -179,7 +179,8 @@ def _panel_dissent_stats(review):
     counted as unrated, but `"   "` is truthy and so used to be counted as a
     rated DISSENT — the same non-answer landing in two different buckets
     depending on whether the provider happened to emit a space. Both now mean
-    the same thing: we did not hear from this seat.
+    the same thing: we did not hear from this seat. Explicitly marked fallback
+    filters are recorded for visibility but do not count as panel seats.
     """
     # No review, or a panel that could not run (status set): nothing to count.
     if not review or review.get("status"):
@@ -202,6 +203,8 @@ def _panel_dissent_stats(review):
         if not isinstance(item, dict):
             # A seat we cannot read at all is still a seat we did not hear from.
             unrated += 1
+            continue
+        if item.get("filter") is True:
             continue
 
         # A non-blank verdict counts as rated; anything other than "approve" is a dissent.

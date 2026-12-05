@@ -23,7 +23,7 @@ _PANEL_NAMES = {
     "_has_verdict_key", "_canon_verdict_keys", "_balanced_brace_span",
     "_is_local_provider", "_cloud_frontier_fallback", "_progress",
     "_resolve_builder", "_review_ladder", "_review_policy", "_csv_models", "_lm_review_filters",
-    "_build_critique_reviews", "_ladder_result", "_run_review_ladder",
+    "_build_critique_reviews", "_ladder_result", "_run_review_filters", "_run_review_ladder",
 }
 _PANEL_ASSIGNS = {
     "_REVIEW_PANEL_MAX", "_REVIEW_PANEL_MIN", "DEFAULT_PANEL_ALLOWLIST",
@@ -86,6 +86,15 @@ def _production():
 
 
 class _FakeLlm:
+    class LmPoolUnavailable(Exception):
+        pass
+
+    class LmPoolDeferred(LmPoolUnavailable):
+        pass
+
+    class LmPoolDispatchUnknown(LmPoolUnavailable):
+        pass
+
     def __init__(self, candidates):
         self._c = candidates
 

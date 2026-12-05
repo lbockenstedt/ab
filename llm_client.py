@@ -2929,7 +2929,7 @@ def _call_provider_timed(provider, model, api_key, base_url, messages, tools, ef
     timeout_s = int(config.get("LLM_TIMEOUT", 900))
     if _is_lm_pool(provider):
         # CPU workers queue and infer for far longer than a cloud call.
-        timeout_s = max(timeout_s, LM_COMPLETE_TIMEOUT_S)
+        timeout_s = max(timeout_s, LM_COMPLETE_TIMEOUT_S + 10)
 
     # Fleet rule 1.10: no paid call once today's AI spend gate is closed. This
     # also stops a candidate chain or tool loop that began while it was open.
@@ -2948,6 +2948,8 @@ def _call_provider_timed(provider, model, api_key, base_url, messages, tools, ef
                     result = _call_provider(provider, model, api_key, base_url, messages, tools, effective_stream, task_id, config,
                                             usage_out=usage_out, **kwargs)
             except TimeoutError:
+                if _is_lm_pool(provider):
+                    raise LmPoolDispatchUnknown("LM pool %s timed out with unknown dispatch outcome" % model)
                 logger.warning("%s/%s timed out after %d seconds — raising TimeoutError to trigger failover",
                                provider, model, timeout_s)
                 raise TimeoutError(f"LLM call to {provider}/{model} timed out after {timeout_s} seconds")
@@ -2966,6 +2968,8 @@ def _call_provider_timed(provider, model, api_key, base_url, messages, tools, ef
 
             # Still running after the timeout: fail over.
             if thread.is_alive():
+                if _is_lm_pool(provider):
+                    raise LmPoolDispatchUnknown("LM pool %s timed out with unknown dispatch outcome" % model)
                 logger.warning("%s/%s timed out after %d seconds — raising TimeoutError to trigger failover",
                                provider, model, timeout_s)
                 thread.join()  # Give it a moment to clean up
@@ -3302,6 +3306,8 @@ def _try_candidate(candidate, messages, tools, effective_stream, task_id, config
         except LLMCreditExhausted as ce:
             _cb_trip(_ENDPOINT_CREDIT_CB, _endpoint_key(provider, base_url), str(ce), None, "credit", provider)
             return None, "credit_exhausted"
+        except LmPoolDispatchUnknown:
+            raise
         except Exception as e:
             err_str = str(e)
             # claude_cli session limit: pause this model.
@@ -3544,6 +3550,8 @@ def _call_llm_with_requirements(reqs, prompt, system_prompt, messages, tools, st
                         used_model_out.update({"key": candidate["key"], "provider": candidate["provider"],
                                                "model": candidate["model"], "base_url": candidate["base_url"]})
                     return result
+                except LmPoolDispatchUnknown:
+                    raise
                 except Exception as e:  # noqa: BLE001 - try the next routed candidate
                     last_err = e
                     if used_model_out is not None:
@@ -3596,13 +3604,13 @@ def _fit_lm_prompt(prompt):
 
 
 def _lm_hub_request(task, prompt):
-    """Send one LLM_COMPLETE job to the hub; return its reply dict, or None with no hub client."""
+    """Send one LLM_COMPLETE job, distinguishing no hub from an unknown dispatch outcome."""
     from workers import _get_hub_agent_client
     client = _get_hub_agent_client()
     if not client:
-        return None
+        return {"status": "ERROR", "code": "no_hub"}
     return client.request_sync("LLM_COMPLETE", {"task": task, "prompt": _fit_lm_prompt(prompt)},
-                               timeout=LM_COMPLETE_TIMEOUT_S)
+                               timeout=LM_COMPLETE_TIMEOUT_S, report_failure=True)
 
 
 def _request_lm_pool(model, messages):
@@ -3615,6 +3623,8 @@ def _request_lm_pool(model, messages):
     reply = _lm_hub_request(model, prompt)
     if not isinstance(reply, dict) or reply.get("status") != "SUCCESS":
         code = reply.get("code") or reply.get("error") if isinstance(reply, dict) else "no hub connection"
+        if code == "dispatch_outcome_unknown" or reply is None:
+            raise LmPoolDispatchUnknown("LM pool %s dispatch outcome unknown" % model)
         raise Exception(f"LM pool {model} unavailable: {code}")
     text = reply.get("text")
     if not isinstance(text, str) or not text.strip():
@@ -3624,6 +3634,14 @@ def _request_lm_pool(model, messages):
 
 class LmPoolUnavailable(Exception):
     """The LM pool could not run a pool-only task; AB must not fall back to cloud."""
+
+
+class LmPoolDispatchUnknown(LmPoolUnavailable):
+    """A dispatched local request may still be running and must not be replayed automatically."""
+
+
+class LmPoolDeferred(LmPoolUnavailable):
+    """No eligible local capacity was available; the caller can queue this work."""
 
 
 def lm_pool_only(config):
@@ -3636,17 +3654,17 @@ def _lm_try(target, prompt):
     try:
         reply = _lm_hub_request(target, prompt)
     except Exception as e:  # noqa: BLE001
-        logger.info("LM %s unavailable: %s", target, e)
-        return None, "error"
+        logger.info("LM %s request failed with unknown outcome: %s", target, e)
+        return None, "dispatch_outcome_unknown"
     if isinstance(reply, dict) and reply.get("status") == "SUCCESS":
         text = reply.get("text")
         if isinstance(text, str) and text.strip():
             return text, None
         return None, "empty"
-    return None, (reply.get("code") or "error") if isinstance(reply, dict) else "no_hub"
+    return None, (reply.get("code") or "error") if isinstance(reply, dict) else "dispatch_outcome_unknown"
 
 
-def lm_complete(lm_task, prompt, system_prompt, config):
+def lm_complete(lm_task, prompt, system_prompt, config, defer_local=False):
     """Run one prompt-only job on the LM-hosted local models.
 
     The AB task maps through config["lm_llm_tasks"] ({ab_task: lm_task}); the hub
@@ -3656,7 +3674,10 @@ def lm_complete(lm_task, prompt, system_prompt, config):
     seconds) until config["lm_pool_wait_s"] (default 3600) passes, then LmPoolUnavailable is raised
     so the caller never silently spends cloud tokens. A misconfigured hub
     (not_configured) raises at once, since waiting cannot fix it. With
-    lm_pool_only off, any miss returns None and the normal chain runs.
+    lm_pool_only off, a miss returns None and the normal chain runs, except
+    an unknown dispatch outcome raises rather than replaying within this call.
+    When defer_local is true, a known capacity or disconnected-hub miss raises
+    LmPoolDeferred instead of holding the caller in the polling loop.
     """
     mapping = (config or {}).get("lm_llm_tasks")
     if not isinstance(mapping, dict):
@@ -3671,6 +3692,10 @@ def lm_complete(lm_task, prompt, system_prompt, config):
         text, code = _lm_try(target, full)
         if text is not None:
             return text
+        if code == "dispatch_outcome_unknown":
+            raise LmPoolDispatchUnknown("LM pool %s dispatch outcome unknown" % target)
+        if defer_local and only and code in ("no_capacity", "no_hub"):
+            raise LmPoolDeferred("Waiting for eligible local capacity for %s (%s)" % (target, code))
         if not only:
             return None
         if code == "not_configured" or time.monotonic() >= deadline:
@@ -3681,7 +3706,7 @@ def lm_complete(lm_task, prompt, system_prompt, config):
 def call_llm(prompt, system_prompt="You are a helpful AI assistant.", task_id=None, messages=None, tools=None, stream=None,
              repo_checkout_path=None, json_schema=None, enable_native_tools=False, search_model=None, profile="readonly",
              extra_add_dirs=None, requirements=None, batch_kind=None, batch_context=None, used_model_out=None,
-             config=None, lm_task=None):
+             config=None, lm_task=None, defer_local=False):
     """Generic LLM caller. Routing is capability/cost-aware: the required
     ``requirements=<LlmRequirements>`` describes what the call needs (complexity,
     context size, structured output, restrict/exclude, escalation) and
@@ -3718,7 +3743,7 @@ def call_llm(prompt, system_prompt="You are a helpful AI assistant.", task_id=No
     config = config if config is not None else load_config()
     # Opt-in local models first, for plain prompts only; any miss falls through.
     if lm_task and not (messages or tools or repo_checkout_path or enable_native_tools or stream):
-        text = lm_complete(lm_task, prompt, system_prompt, config)
+        text = lm_complete(lm_task, prompt, system_prompt, config, defer_local=defer_local)
         if text is not None:
             if isinstance(used_model_out, dict):
                 used_model_out.update(provider="lm", model="lm:" + str(lm_task))

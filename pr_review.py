@@ -1576,6 +1576,11 @@ def _automerge_decision(rec, changed_paths, config, pr_meta, state_flags=None, c
     if rec.get("merged") or rec.get("auto_merged") or pr_meta.get("merged"):
         # Keep the literal (must equal _IDEMPOTENT_MERGED_REASON): the test execs this standalone.
         return False, "already merged (idempotent no-op)"
+    if rec.get("auto_remediate_status") in ("awaiting_local", "dispatch_outcome_unknown", "local_unavailable"):
+        return False, "local remediation has not completed"
+    if any(s in ("dispatch_outcome_unknown", "local_unavailable")
+           for s in (rec.get("panel_status"), rec.get("panel2_status"))):
+        return False, "local review requires human attention"
 
     # Both kill switches must be on, and the repo must be opted in.
     if not config.get("feature_drive_enabled", False):
@@ -2317,6 +2322,12 @@ def _review_one(gh, repo, pr, config, force=False):
     _desc = _desc_digest(pr)
     _prior_review = (state.get("pr_reviews") or {}).get("%s#%s" % (repo.full_name, pr.number)) or {}
     _prior_queued = is_queued_for_retry_stale(_prior_review, head_sha)
+    if (not force and _prior_review.get("head") == head_sha
+            and any(s in ("dispatch_outcome_unknown", "local_unavailable")
+                    for s in (_prior_review.get("panel_status"), _prior_review.get("panel2_status")))):
+        logger.warning("pr_review: %s PR #%s held: local review requires human attention",
+                       repo.full_name, pr.number)
+        return
     already_current = ((not force) and not _prior_queued and bool(existing)
                        and ("<!-- head: %s -->" % head_sha) in (existing.body or "")
                        and _desc_is_current(existing.body if existing else "", _desc)
@@ -2977,6 +2988,12 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
                     # a retry would find none either. Nothing was generated; the
                     # caller decides (pr_remediate gives a rework back for it).
                     import llm_client   # lazy, like this function's other imports
+                    if isinstance(e, llm_client.LmPoolUnavailable):
+                        used_model_out["local_dispatch_status"] = (
+                            "awaiting_local" if isinstance(e, llm_client.LmPoolDeferred)
+                            else "dispatch_outcome_unknown" if isinstance(e, llm_client.LmPoolDispatchUnknown)
+                            else "local_unavailable")
+                        return False, str(e)
                     if isinstance(e, llm_client.LlmHumanEscalationNeeded):
                         return False, "%s %s" % (fix_failures.NO_MODEL, e)
                     last_failure = "Fix generation failed: %s" % e
@@ -3067,6 +3084,9 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
                 # Name the model that wrote this fix so it never reviews its own work.
                 review = review_fix(path, fix_body, fixes, task_id=lock_id, builder_n=0, repo=repo, head_sha=head_sha,
                                     builder_key=used_model_out.get("key"))
+                if isinstance(review, dict) and review.get("status") in ("awaiting_local", "dispatch_outcome_unknown", "local_unavailable"):
+                    used_model_out["local_dispatch_status"] = review["status"]
+                    return False, review.get("reason") or review["status"]
                 if isinstance(review, dict) and review.get("status") == "queue_for_retry":
                     _q_reason = review.get("reason") or "reviewers unavailable"
                     # The panel being DOWN is not the fix's fault — regenerating
