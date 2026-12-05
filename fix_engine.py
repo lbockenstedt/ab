@@ -4640,6 +4640,10 @@ def _already_resolved_verdict(repo_git, issue_body, config, issue_id,
         verdict = verify_already_resolved(
             repo_git.working_dir, issue_body, config, task_id=issue_id,
             landed_context=landed_context)
+    # A local capacity wait or an uncertain dispatch must reach the caller: continuing
+    # into fix generation could replay a request whose outcome is unknown.
+    except (llm_client.LmPoolDeferred, llm_client.LmPoolDispatchUnknown):
+        raise
     except Exception as e:  # noqa: BLE001 - never block the normal path
         logger.warning(f"already-resolved check errored for {issue_id}: {e}")
         return {}
@@ -4726,16 +4730,20 @@ def verify_already_resolved(repo_path, issue_body, config, task_id=None,
     code — i.e. the run produced no accepted fix because there is nothing left to
     fix (a re-filed/duplicate report, or a fix already merged), not because the fix
     could not be found. Returns the parsed dict
-    ``{"resolved": bool, "confidence": float, "evidence": str}`` or ``{}`` on any
-    failure.
+    ``{"resolved": bool, "confidence": float, "evidence": str}``. An ordinary failure
+    returns ``{}``; a deferred or unknown-dispatch pool signal (LmPoolDeferred,
+    LmPoolDispatchUnknown) propagates to the caller instead of returning ``{}``.
 
-    Best-effort and side-effect-free: a provider/cooldown/parse error yields ``{}``
-    so the caller falls through to the normal failure path and never emits a false
-    'resolved'. Judges ONLY from the current file contents on disk (the tree is
-    pristine at HEAD by the time a run is declared failed)."""
+    Best-effort and side-effect-free for ordinary errors: a provider/cooldown/parse
+    error yields ``{}`` so the caller falls through to the normal failure path and
+    never emits a false 'resolved'. Judges ONLY from the current file contents on disk
+    (the tree is pristine at HEAD by the time a run is declared failed)."""
     # Find the files relevant to the issue.
     try:
         files = identify_files_to_fix(repo_path, issue_body) or []
+    # Pool capacity signals propagate to the caller instead of failing open.
+    except (llm_client.LmPoolDeferred, llm_client.LmPoolDispatchUnknown):
+        raise
     except Exception as e:  # noqa: BLE001
         logger.warning(f"already-resolved check: file identification failed: {e}")
         return {}
@@ -4788,6 +4796,9 @@ def verify_already_resolved(repo_path, issue_body, config, task_id=None,
             return {}
         data = _robust_json_loads(match.group())
         return data if isinstance(data, dict) else {}
+    # Pool capacity signals propagate: an uncertain dispatch must not fall through to fix generation.
+    except (llm_client.LmPoolDeferred, llm_client.LmPoolDispatchUnknown):
+        raise
     # On error, log (cooldown separately) and return empty.
     except Exception as e:  # noqa: BLE001
         if is_llm_cooldown_error(e):
@@ -6813,6 +6824,9 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                                 "%s: the referenced commit's changes are NO LONGER "
                                 "in the tree — treating this as a genuine regression "
                                 "and fixing it.", issue_id)
+                except (llm_client.LmPoolDeferred, llm_client.LmPoolDispatchUnknown):
+                    # Hold the run for the outer handler instead of starting fix attempts.
+                    raise
                 except Exception as _pe:  # noqa: BLE001 - never block a real fix
                     logger.debug("landed-fix pre-check skipped for %s: %s", issue_id, _pe)
 
@@ -7190,7 +7204,8 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                         issue.create_comment(
                             "🧑‍⚖️ **AppBuilder — held for human review**\n\nNo configured model currently "
                             "meets the current fix attempt's requirements. Earlier attempts may have "
-                            "run; a human should review.")
+                            "run; a human should review. Once reviewed, remove the ab-needs-human label "
+                            "and then use Retry in AppBuilder.")
                         issue.add_to_labels("ab-needs-human")
                     except Exception as ce:  # noqa: BLE001
                         logger.warning(f"human-review note failed for {issue_id}: {ce}")

@@ -1266,18 +1266,20 @@ def failed_retry_decision(rec, config, now=None):
 
 
 def _hand_to_human(issue, rec):
-    """Label a failed issue ab-needs-human with a short summary of why.
-    True when both the label and the comment were posted."""
+    """Comment on a failed issue with a short summary of why, then label it ab-needs-human.
+    True when both the comment and the label were posted.
+    The comment goes first: if it fails, the label is never applied, so the next scan
+    does not skip the issue and can retry the handoff."""
     runs = 1 + int(rec.get("auto_retries") or 0)
     why = main.redact_identity(str(rec.get("error") or rec.get("reason") or "unknown")[:600])
     try:
         main._ensure_label(issue.repository, NEEDS_HUMAN_LABEL)
-        issue.add_to_labels(NEEDS_HUMAN_LABEL)
         issue.create_comment(
             f"🧑‍⚖️ **AppBuilder — needs a human**\n\nAppBuilder could not fix this issue "
             f"in {runs} run(s) ({rec.get('failure_kind') or rec.get('status')}).\n\n"
-            f"**Last result:** {why}\n\nAdd guidance here and press Retry in AppBuilder, "
-            f"or close the issue if the error is expected.")
+            f"**Last result:** {why}\n\nAdd guidance here. Then remove the ab-needs-human label "
+            f"and press Retry in AppBuilder, or close the issue if the error is expected.")
+        issue.add_to_labels(NEEDS_HUMAN_LABEL)
         return True
     except Exception as e:  # noqa: BLE001
         logger.warning(f"Could not hand #{issue.number} to a human: {e}")

@@ -97,6 +97,29 @@ def test_cap_labels_and_comments_once(monkeypatch):
     assert len(issue.comments) == 1
 
 
+def test_a_comment_failure_leaves_the_label_off_so_the_next_scan_retries(monkeypatch):
+    """The label makes the scan skip an issue, so it is only added after the comment posts."""
+    _store(monkeypatch, _rec(auto_retries=2))
+    issue = _Issue()
+
+    def fail_comment(body):
+        raise RuntimeError("GitHub unavailable")
+
+    issue.create_comment = fail_comment
+    assert workers._hand_to_human(issue, _rec(auto_retries=2)) is False
+    assert issue.labels == []
+
+
+def test_handoff_comment_says_to_remove_the_label_before_retry(monkeypatch):
+    _store(monkeypatch, _rec(auto_retries=2))
+    issue = _Issue()
+    assert workers._hand_to_human(issue, _rec(auto_retries=2)) is True
+    assert issue.labels == ["ab-needs-human"] and len(issue.comments) == 1
+    body = issue.comments[0]
+    assert "remove the ab-needs-human label" in body
+    assert body.index("remove the ab-needs-human label") < body.index("Retry")
+
+
 def test_a_failed_hand_off_is_tried_again(monkeypatch):
     store = _store(monkeypatch, _rec(auto_retries=2))
     monkeypatch.setattr(main, "_ensure_label", lambda repo, name: 1 / 0)

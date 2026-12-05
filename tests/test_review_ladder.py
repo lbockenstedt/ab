@@ -989,3 +989,110 @@ def test_real_fix_path_reaches_native_cloud_attempt_after_pool_misses(monkeypatc
     assert call["lm_task"] == "fix" and call["enable_native_tools"] is True
     assert call["checkout_is_dir"] is True
     assert records["o/r:1"]["status"] not in ("awaiting_local", "awaiting_human")
+
+
+@pytest.mark.parametrize("error", ["LmPoolDeferred", "LmPoolDispatchUnknown"])
+def test_verifier_file_identification_propagates_pool_signal(monkeypatch, tmp_path, error):
+    """A pool signal from file identification is not a 'not resolved' verdict: it propagates."""
+    import main  # noqa: F401
+    import fix_engine
+    import llm_client
+
+    def identify(*args, **kwargs):
+        raise getattr(llm_client, error)("local request")
+
+    monkeypatch.setattr(fix_engine, "identify_files_to_fix", identify)
+    with pytest.raises(getattr(llm_client, error)):
+        fix_engine.verify_already_resolved(str(tmp_path), "bug", {})
+
+
+@pytest.mark.parametrize("error", ["LmPoolDeferred", "LmPoolDispatchUnknown"])
+def test_verifier_call_llm_propagates_pool_signal(monkeypatch, tmp_path, error):
+    """The verifier's call_llm may be an uncertain dispatch; it must not fail open to fix generation."""
+    import main  # noqa: F401
+    import fix_engine
+    import llm_client
+
+    (tmp_path / "module.py").write_text("x = 1\n")
+    monkeypatch.setattr(fix_engine, "identify_files_to_fix", lambda *a, **k: ["module.py"])
+
+    def call(*args, **kwargs):
+        raise getattr(llm_client, error)("local request")
+
+    monkeypatch.setattr(fix_engine, "call_llm", call)
+    with pytest.raises(getattr(llm_client, error)):
+        fix_engine.verify_already_resolved(str(tmp_path), "bug", {}, task_id="o/r:1")
+    repo_git = types.SimpleNamespace(working_dir=str(tmp_path))
+    with pytest.raises(getattr(llm_client, error)):
+        fix_engine._already_resolved_verdict(repo_git, "bug", {}, "o/r:1")
+
+
+def test_verifier_ordinary_failure_still_fails_open(monkeypatch, tmp_path):
+    """An ordinary provider error still returns no verdict, so the normal path continues."""
+    import main  # noqa: F401
+    import fix_engine
+
+    (tmp_path / "module.py").write_text("x = 1\n")
+    monkeypatch.setattr(fix_engine, "identify_files_to_fix", lambda *a, **k: ["module.py"])
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("provider down")
+
+    monkeypatch.setattr(fix_engine, "call_llm", boom)
+    repo_git = types.SimpleNamespace(working_dir=str(tmp_path))
+    assert fix_engine.verify_already_resolved(str(tmp_path), "bug", {}) == {}
+    assert fix_engine._already_resolved_verdict(repo_git, "bug", {}, "o/r:1") == {}
+
+
+@pytest.mark.parametrize("error,status", [
+    ("LmPoolDeferred", "awaiting_local"),
+    ("LmPoolDispatchUnknown", "awaiting_human"),
+])
+def test_landed_fix_precheck_signal_holds_without_fix_generation(monkeypatch, tmp_path, error, status):
+    """A pool signal inside the landed-fix pre-check reaches the outer handler and holds the issue
+    with no fix generation, instead of being swallowed as a skipped pre-check."""
+    import contextlib
+    import main  # noqa: F401
+    import fix_engine
+    import llm_client
+
+    (tmp_path / "module.py").write_text("x = 1\n")
+    issue = types.SimpleNamespace(title="bug", body="bug", create_comment=lambda *_: None,
+                                  add_to_labels=lambda *_: None, get_comments=lambda: [])
+    repo = types.SimpleNamespace(clone_url="https://example.invalid/repo", get_issue=lambda _: issue)
+    cloned = types.SimpleNamespace(
+        git=types.SimpleNamespace(reset=lambda *a: None, clean=lambda *a: None),
+        working_dir=str(tmp_path),
+        remotes=types.SimpleNamespace(origin=types.SimpleNamespace(set_url=lambda *_: None)),
+        config_writer=lambda: contextlib.nullcontext(types.SimpleNamespace(set_value=lambda *a: None)))
+    records = {"o/r:1": {"status": "failed", "auto_retries": 1, "_auto_retry_in_flight": True}}
+    monkeypatch.setattr(fix_engine, "_claim_issue", lambda *_: True)
+    monkeypatch.setattr(fix_engine, "_release_issue", lambda *_: None)
+    monkeypatch.setattr(fix_engine, "recompute_issue_counters", lambda: None)
+    monkeypatch.setattr(fix_engine, "load_config", lambda: {"GITHUB_TOKEN": "test"})
+    monkeypatch.setattr(fix_engine, "Github", lambda *_: types.SimpleNamespace(get_repo=lambda *_: repo))
+    monkeypatch.setattr(fix_engine.git.Repo, "clone_from", lambda *a, **k: cloned)
+    monkeypatch.setattr(fix_engine, "integration_branch", lambda *a: ("dev", "test"))
+    monkeypatch.setattr(fix_engine, "load_processed", lambda: records)
+    monkeypatch.setattr(fix_engine, "update_processed", lambda fn: fn(records))
+    monkeypatch.setattr(fix_engine, "update_task_state", lambda **kw: None)
+    monkeypatch.setattr(fix_engine, "analyze_issue", lambda *_: (True, ""))
+    monkeypatch.setattr(fix_engine, "_notify_bug_in_progress", lambda *_: None)
+    monkeypatch.setattr(fix_engine, "_bug_report_fix_context", lambda *_: "")
+    monkeypatch.setattr(fix_engine, "_module_log_fix_context", lambda *_: "")
+    monkeypatch.setattr(fix_engine, "fleet_gate", lambda *a: "")
+    monkeypatch.setattr(fix_engine, "_should_precheck_landed_fix", lambda *_: True)
+    monkeypatch.setattr(fix_engine, "_landed_fix_commits", lambda *a, **k: [{"sha": "abcdef1234"}])
+    monkeypatch.setattr(fix_engine, "_landed_fix_still_applied", lambda *a, **k: (True, 1.0))
+    monkeypatch.setattr(fix_engine, "_landed_fix_context", lambda *a, **k: "landed diff")
+    monkeypatch.setattr(fix_engine, "identify_files_to_fix", lambda *a, **k: ["module.py"])
+
+    def stop(*args, **kwargs):
+        raise getattr(llm_client, error)("local request")
+
+    monkeypatch.setattr(fix_engine, "call_llm", stop)
+    calls = []
+    monkeypatch.setattr(fix_engine, "apply_ai_fix", lambda *a, **k: calls.append("generate") or "{}")
+    fix_engine.process_single_issue("o/r", 1)
+    assert calls == []
+    assert records["o/r:1"]["status"] == status
