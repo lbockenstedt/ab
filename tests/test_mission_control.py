@@ -57,6 +57,29 @@ def test_open_prs_split_between_a_person_and_appbuilder():
     assert mc["kpis"]["auto_merged_7d"] == 1
 
 
+@pytest.mark.parametrize("field", ["local_hold", "local_in_flight"])
+def test_unresolved_local_pr_request_needs_operator(field):
+    pr = _pr(1, approved=True, auto_merge_reason="approved", **{field: {"id": "marker"}})
+    card = mission_control.build({}, {"o/lm#1": pr}, now=NOW)["attention"][0]
+    assert card["label"] == "Local request held"
+    assert "stopped" in card["why"]
+
+
+def test_dashboard_renders_local_hold_action(monkeypatch):
+    """The operator can identify and acknowledge an unresolved request."""
+    import routes
+    monkeypatch.setattr(auth, "any_users", lambda: True)
+    monkeypatch.setattr(auth, "verify_session", lambda token: "admin")
+    monkeypatch.setattr(routes, "load_config", lambda: {"dashboard_mission_control": False})
+    monkeypatch.setitem(state, "processed", {})
+    monkeypatch.setitem(state, "active_tasks", {})
+    monkeypatch.setitem(state, "pr_reviews", {
+        "o/lm#1": _pr(1, local_hold={"id": "request-1", "status": "dispatch_outcome_unknown"})})
+    html = TestClient(main.app).get("/").text
+    assert 'data-mc="ack-local-hold" data-id="request-1" data-repo="o/lm" data-num="1"' in html
+    assert "Verify it has stopped before clearing the hold" in html
+
+
 def test_issues_route_by_status_and_only_recent_finishes_count():
     processed = {
         "o/nw:1": {"status": "ops-alert", "timestamp": _ago(50), "reason": "device down"},

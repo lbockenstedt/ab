@@ -146,6 +146,98 @@ def test_local_wait_does_not_charge_remediation_budget(status):
     assert record["auto_remediate_status"] == status
 
 
+def test_local_wait_records_the_head_it_originated_at():
+    """The wait is stamped with the head the attempt ran against, so a newer head
+    can tell it is stale (record_pr_review and the automerge gate read it)."""
+    repo = MockRepo("lbockenstedt/nw")
+    pr = MockPR(number=99, files=[MockFile("src/clean.py", "+ def clean(): pass")])
+    pr.head = type("Head", (), {"sha": "shaA"})()
+    pr_remediate.state["pr_reviews"] = {"lbockenstedt/nw#99": {"remediation_attempts": 0}}
+
+    def fix(*args, **kwargs):
+        kwargs["used_model_out"]["local_dispatch_status"] = "awaiting_local"
+        kwargs["used_model_out"]["local_dispatch_head"] = "shaA"
+        return False, "local request"
+
+    auto_remediate_pr(None, repo, pr, {"pr_auto_remediate_max_attempts": 3}, fix_fn=fix)
+    record = pr_remediate.state["pr_reviews"]["lbockenstedt/nw#99"]
+    assert record["auto_remediate_status"] == "awaiting_local"
+    assert record["auto_remediate_local_head"] == "shaA"
+
+
+def test_local_wait_origin_is_the_freshly_fetched_head_not_the_scan_head():
+    """The scan's pr.head is stale by the time fix_one_pr fetches the PR. The wait
+    must carry the head fix_one_pr reports (shaActual), never the scan's (shaScan)."""
+    repo = MockRepo("lbockenstedt/nw")
+    pr = MockPR(number=99, files=[MockFile("src/clean.py", "+ def clean(): pass")])
+    pr.head = type("Head", (), {"sha": "shaScan"})()
+    pr_remediate.state["pr_reviews"] = {"lbockenstedt/nw#99": {"remediation_attempts": 0}}
+
+    def fix(*args, **kwargs):
+        kwargs["used_model_out"]["local_dispatch_status"] = "awaiting_local"
+        kwargs["used_model_out"]["local_dispatch_head"] = "shaActual"
+        return False, "local request"
+
+    auto_remediate_pr(None, repo, pr, {"pr_auto_remediate_max_attempts": 3}, fix_fn=fix)
+    record = pr_remediate.state["pr_reviews"]["lbockenstedt/nw#99"]
+    assert record["auto_remediate_local_head"] == "shaActual"
+
+
+def test_local_wait_with_no_origin_fails_closed_and_never_uses_scan_head():
+    """If fix_one_pr reports no origin, the wait records None rather than falling
+    back to the scan's pr.head, which may not be the head the attempt ran against."""
+    repo = MockRepo("lbockenstedt/nw")
+    pr = MockPR(number=99, files=[MockFile("src/clean.py", "+ def clean(): pass")])
+    pr.head = type("Head", (), {"sha": "shaScan"})()
+    pr_remediate.state["pr_reviews"] = {"lbockenstedt/nw#99": {"remediation_attempts": 0}}
+
+    def fix(*args, **kwargs):
+        kwargs["used_model_out"]["local_dispatch_status"] = "awaiting_local"
+        return False, "local request"
+
+    auto_remediate_pr(None, repo, pr, {"pr_auto_remediate_max_attempts": 3}, fix_fn=fix)
+    record = pr_remediate.state["pr_reviews"]["lbockenstedt/nw#99"]
+    assert record["auto_remediate_status"] == "awaiting_local"
+    assert record.get("auto_remediate_local_head") is None
+
+
+def test_managed_hold_is_not_recreated_after_acknowledgement():
+    """A late remediation writer must not resurrect an acknowledged hold."""
+    repo = MockRepo("lbockenstedt/nw")
+    pr = MockPR(number=99, files=[MockFile("src/clean.py", "+ def clean(): pass")])
+    pr_remediate.state["pr_reviews"] = {"lbockenstedt/nw#99": {"remediation_attempts": 0}}
+
+    def fix(*args, **kwargs):
+        kwargs["used_model_out"].update(local_dispatch_status="dispatch_outcome_unknown",
+                                        local_hold_managed=True)
+        return False, "local request"
+
+    auto_remediate_pr(None, repo, pr, {"pr_auto_remediate_max_attempts": 3}, fix_fn=fix)
+    record = pr_remediate.state["pr_reviews"]["lbockenstedt/nw#99"]
+    assert record.get("auto_remediate_status") != "dispatch_outcome_unknown"
+
+
+def test_refused_local_admission_does_not_spend_an_attempt():
+    repo = MockRepo("lbockenstedt/nw")
+    pr = MockPR(number=99, files=[MockFile("src/clean.py", "+ def clean(): pass")])
+    pr_remediate.state["pr_reviews"] = {"lbockenstedt/nw#99": {"remediation_attempts": 0}}
+
+    def fix(*args, **kwargs):
+        kwargs["used_model_out"]["local_admission_blocked"] = True
+        return False, "PR hold prevents a fix"
+
+    auto_remediate_pr(None, repo, pr, {"pr_auto_remediate_max_attempts": 3}, fix_fn=fix)
+    assert pr_remediate.state["pr_reviews"]["lbockenstedt/nw#99"]["remediation_attempts"] == 0
+
+
+@pytest.mark.parametrize("field", ["local_hold", "local_in_flight"])
+def test_sticky_local_marker_stops_automatic_remediation(field):
+    rec = {"panel_verdict": "Deny", "panel_confidence": 0.1, field: {"id": "marker"}}
+    should, reason, _ = pr_remediate.should_remediate(rec, {})
+    assert not should
+    assert "human review" in reason
+
+
 def test_contention_does_not_exclude_the_model():
     """The model never answered; blaming it permanently shrinks the pool."""
     rec = {"remediation_attempts": 1, "panel_critique": "Issue persists"}

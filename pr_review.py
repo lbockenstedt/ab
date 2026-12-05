@@ -511,6 +511,12 @@ def _regenerate_pr_description(pr, files, critique, config, repo=None):
     try:
         out = call_llm(prompt, system_prompt=system, requirements=reqs, lm_task="pr_summary")
     except Exception as e:  # noqa: BLE001
+        # A local-pool outcome (deferred, dispatch unknown, unavailable) must reach the
+        # caller: swallowing it would hide a possibly running local request and let the
+        # caller fall through to a second generation.
+        import llm_client  # lazy, like the other LLM imports here
+        if isinstance(e, getattr(llm_client, "LmPoolUnavailable", ())):
+            raise
         logger.info("pr_review: description fix skipped (%s)", e)
         return ""
     # Make sure we have a trimmed string.
@@ -1576,7 +1582,21 @@ def _automerge_decision(rec, changed_paths, config, pr_meta, state_flags=None, c
     if rec.get("merged") or rec.get("auto_merged") or pr_meta.get("merged"):
         # Keep the literal (must equal _IDEMPOTENT_MERGED_REASON): the test execs this standalone.
         return False, "already merged (idempotent no-op)"
-    if rec.get("auto_remediate_status") in ("awaiting_local", "dispatch_outcome_unknown", "local_unavailable"):
+    # A durable hold or an in-flight local fix means the outcome is not settled.
+    if rec.get("local_hold") or rec.get("local_in_flight"):
+        return False, "local remediation has not completed"
+    # An undispatched local wait (awaiting_local) only holds the head it was started
+    # on: when its origin (auto_remediate_local_head) and the PR's current head are
+    # both known and differ, it cannot block this newer head. Unknown dispatch and
+    # local_unavailable hold across head changes, as before.
+    _status = rec.get("auto_remediate_status")
+    # Only the explicit origin counts: rec.head may be a later head than the one the
+    # wait began on, so an absent origin is unknown and fails closed (refuse).
+    _wait_origin = rec.get("auto_remediate_local_head")
+    _stale_wait = bool(_status == "awaiting_local" and _wait_origin and pr_meta.get("head_sha")
+                       and _wait_origin != pr_meta.get("head_sha"))
+    if _status in ("dispatch_outcome_unknown", "local_unavailable") or (
+            _status == "awaiting_local" and not _stale_wait):
         return False, "local remediation has not completed"
     if any(s in ("dispatch_outcome_unknown", "local_unavailable")
            for s in (rec.get("panel_status"), rec.get("panel2_status"))):
@@ -1904,6 +1924,7 @@ def _maybe_auto_merge(gh, repo, pr, config):
     logged and swallowed — a failed auto-merge attempt leaves the PR exactly
     where a normal reviewed-but-not-yet-approved PR would be, safe for a
     human to pick up."""
+    claimed, lock_id = False, None
     try:
         # Load the saved review record and the PR's changed files.
         key = "%s#%s" % (repo.full_name, pr.number)
@@ -2009,6 +2030,34 @@ def _maybe_auto_merge(gh, repo, pr, config):
                 logger.info("pr_review: auto-merge held for %s: %s", key, reason)
                 _update_automerge_comment(pr, key, _automerge_note(reason, False))
             return
+        # Admission: the decision above read a record and did network work, so a local
+        # PR-fix marker may have appeared since. Take the shared nonblocking claim
+        # (also held by fix_one_pr, whose _review_one therefore defers here; the next
+        # scan retries) and keep it until approval and merge finish (see finally).
+        from fix_engine import _claim_issue
+        lock_id = "pr-fix:%s" % key
+        if not _claim_issue(lock_id):
+            logger.info("pr_review: auto-merge deferred for %s — a PR fix holds the claim", key)
+            return
+        claimed = True
+        # Re-read the live record and re-run the whole gate (marker/hold, reviewed head,
+        # eligibility). A missing record fails closed.
+        rec = (state.get("pr_reviews") or {}).get(key)
+        if not rec:
+            logger.info("pr_review: auto-merge deferred for %s — no review record", key)
+            return
+        should_merge, reason = _automerge_decision(rec, changed_paths, config, pr_meta, state_flags, changed_files)
+        if not should_merge:
+            logger.info("pr_review: auto-merge no longer cleared for %s at admission: %s", key, reason)
+            return
+        try:
+            pending, why = pr_remediate.remediation_pending(rec, config, pr_files)
+        except Exception as e:  # noqa: BLE001 - preserve the existing best-effort policy
+            logger.warning("pr_review: remediation_pending recheck skipped for %s: %s", key, e)
+            pending = False
+        if pending:
+            logger.info("pr_review: auto-merge deferred for %s — %s", key, why)
+            return
         # Read BEFORE the update below, which clears auto_merge_blocked_reason:
         # this must survive across polls to suppress a repeated refusal, and it
         # is deliberately a separate field for that reason.
@@ -2063,6 +2112,11 @@ def _maybe_auto_merge(gh, repo, pr, config):
     # Unexpected error: log it; the PR stays for a human.
     except Exception as e:
         logger.exception("pr_review: auto-merge attempt failed for %s#%s: %s", repo.full_name, pr.number, e)
+    finally:
+        # Release only a claim this call took.
+        if claimed:
+            from fix_engine import _release_issue
+            _release_issue(lock_id)
 
 
 def _maybe_auto_remediate(gh, repo, pr, config):
@@ -2529,7 +2583,89 @@ def reprocess_one_pr(repo_full_name, number, config=None):
     _review_one(gh, repo, pr, config, force=True)
 
 
-def fix_pr_description(repo_full_name, number, config=None):
+_LOCAL_OUTCOME_STATUSES = ("awaiting_local", "dispatch_outcome_unknown", "local_unavailable")
+
+
+def _pool_status(exc):
+    """Map a LmPoolUnavailable exception to its durable status string."""
+    import llm_client  # lazy, like the other LLM imports here
+    if isinstance(exc, llm_client.LmPoolDeferred):
+        return "awaiting_local"
+    if isinstance(exc, llm_client.LmPoolDispatchUnknown):
+        return "dispatch_outcome_unknown"
+    return "local_unavailable"
+
+
+class _FixMarker:
+    """The durable in-flight marker of one PR fix (see pr_local_hold).
+
+    The caller must hold the shared ``pr-fix:<repo>#<n>`` claim. ``begin`` saves the
+    marker BEFORE any fix LLM call and raises when a hold or marker already exists,
+    the record is missing, or the save fails, so the caller never dispatches then.
+    ``finish`` ends it: no status clears it (a known outcome); a status records a
+    local outcome. An exception of unknown outcome must skip ``finish`` so the marker
+    stays and the PR fails closed.
+    """
+
+    def __init__(self, repo, number, used_model_out):
+        """Remember the PR and the dict that reports the outcome to the caller."""
+        self.repo, self.number, self.out, self.id = repo, number, used_model_out, None
+        # Set when an exception of unknown outcome escapes: the marker must then stay.
+        self.failed = False
+
+    def begin(self, head):
+        """Persist the marker for the freshly fetched ``head``; raise on refusal."""
+        import pr_local_hold
+        self.id = pr_local_hold.begin_pr_fix(self.repo, self.number, head)
+        # fix_one_pr's caller records the head the fix really ran against.
+        self.out["local_dispatch_head"] = head
+
+    def finish(self, status=None):
+        """End the marker with ``status`` (None clears it); a no-op when not begun."""
+        if self.id is None:
+            return
+        import pr_local_hold
+        try:
+            pr_local_hold.finish_pr_fix(self.repo, self.number, self.id, status)
+        except Exception:
+            # The begin marker is already durable, so after a failed save a hold is still
+            # represented (an in-flight marker reads as unknown). A deferred wait is not,
+            # so awaiting_local is not marked managed and the caller's legacy write runs.
+            if status in ("dispatch_outcome_unknown", "local_unavailable"):
+                self.out["local_hold_managed"] = True
+            raise
+        self.id = None
+        if status in _LOCAL_OUTCOME_STATUSES:
+            # The outcome (hold or deferred wait) was saved durably: the caller must not
+            # also write a legacy status, which an acknowledgement could not clear or
+            # which could resurrect a stale wait.
+            self.out["local_hold_managed"] = True
+
+    def finish_from_out(self):
+        """Finish with the local outcome the fix reported in ``used_model_out``, if any."""
+        status = self.out.get("local_dispatch_status")
+        self.finish(status if status in _LOCAL_OUTCOME_STATUSES else None)
+
+
+def fix_pr_description(repo_full_name, number, config=None, used_model_out=None):
+    """Repair a PR's description, serialised on the shared ``pr-fix`` claim.
+
+    See _fix_pr_description_locked for the contract. ``used_model_out`` (optional)
+    receives ``local_dispatch_status`` / ``local_dispatch_head`` for a local outcome.
+    """
+    from fix_engine import _claim_issue, _release_issue
+    # The same claim fix_one_pr takes, so a description fix and a code fix never overlap.
+    lock_id = "pr-fix:%s#%s" % (repo_full_name, number)
+    if not _claim_issue(lock_id):
+        return False, "A fix is already in progress for this PR."
+    try:
+        return _fix_pr_description_locked(repo_full_name, number, config, used_model_out)
+    # Always release the claim.
+    finally:
+        _release_issue(lock_id)
+
+
+def _fix_pr_description_locked(repo_full_name, number, config=None, used_model_out=None):
     """Repair a PR's DESCRIPTION when that is what the panel is objecting to.
 
     The skeptical panel is asked to judge the description against the diff, so
@@ -2548,7 +2684,10 @@ def fix_pr_description(repo_full_name, number, config=None):
     """
     # Imported here to avoid import cycles.
     from github import Github
-    from fix_engine import _claim_issue, _release_issue
+
+    # The caller holds the pr-fix claim. A caller-less dict still carries the outcome.
+    if used_model_out is None:
+        used_model_out = {}
 
     # Need a GitHub token.
     config = config or load_config()
@@ -2578,15 +2717,38 @@ def fix_pr_description(repo_full_name, number, config=None):
         return False, ("Description already rewritten %d time(s) for this head — "
                        "the objection is not being resolved by rewording." % done)
 
-    # Same concurrency guard fix_one_pr uses: the scan loop and the UI button
-    # can both land here, and a double rewrite would double-spend the budget.
-    lock_id = "pr-desc:%s#%s" % (repo_full_name, number)
-    if not _claim_issue(lock_id):
-        return False, "A description fix is already in progress for this PR."
+    # Save the in-flight marker, with the head just fetched, before the LLM call. A
+    # refusal (existing hold, no record, failed save) means nothing is dispatched.
+    used_model_out.pop("local_dispatch_status", None)
+    files = list(pr.get_files())
+    marker = _FixMarker(repo_full_name, number, used_model_out)
+    try:
+        marker.begin(head_sha)
+    except Exception as e:  # noqa: BLE001
+        # Admission was refused, not attempted: the caller must not charge an attempt.
+        used_model_out["local_admission_blocked"] = True
+        return False, "A local fix hold or marker prevents a description fix: %s" % e
     try:
         # Ask the LLM for a corrected description.
-        files = list(pr.get_files())
-        new_body = _regenerate_pr_description(pr, files, critique, config, repo=repo)
+        try:
+            new_body = _regenerate_pr_description(pr, files, critique, config, repo=repo)
+        except Exception as e:  # noqa: BLE001
+            import llm_client
+            if not isinstance(e, llm_client.LmPoolUnavailable):
+                # Outcome unknown: leave the marker so the PR stays held.
+                marker = None
+                raise
+            # A local outcome: record it and stop. Never fall through to code generation.
+            used_model_out["local_dispatch_status"] = _pool_status(e)
+            return False, str(e)
+        # A known outcome (an edit, or nothing usable) clears the marker.
+        try:
+            marker.finish()
+        except Exception as e:  # noqa: BLE001
+            # The marker stays, so the PR stays held; nothing is written to the PR.
+            marker = None
+            return False, "Could not clear the local fix marker: %s" % e
+        marker = None
 
         # Reject an empty, too-short or unchanged result.
         if not new_body or len(new_body.strip()) < 200:
@@ -2614,9 +2776,14 @@ def fix_pr_description(repo_full_name, number, config=None):
                     "(%d/%d for this head)", repo_full_name, number,
                     done + 1, _MAX_DESC_FIXES)
         return True, "Description updated to match the diff."
-    # Always release the lock.
+    # A local outcome ends the marker with its status; an unknown outcome left it intact.
     finally:
-        _release_issue(lock_id)
+        if marker is not None:
+            try:
+                marker.finish_from_out()
+            except Exception as e:  # noqa: BLE001
+                logger.error("pr_review: could not end the fix marker for %s#%s (%s); "
+                             "the PR stays held", repo_full_name, number, e)
 
 
 def _rework_brief(rounds):
@@ -2695,35 +2862,54 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
     if not token:
         raise RuntimeError("No GitHub token configured")
 
-    # A description-level objection cannot be answered by editing files, so
-    # repair the description FIRST and let the re-review settle. Without this
-    # the loop below spends its whole budget producing code edits that cannot
-    # possibly address the finding, and the PR stalls with attempts exhausted.
-    _rec = (state.get("pr_reviews") or {}).get("%s#%s" % (repo_full_name, number)) or {}
-    if not rework and _panel_objects_to_description(_rec.get("panel_critique") or ""):
-        try:
-            _ok, _msg = fix_pr_description(repo_full_name, number, config=config)
-        except Exception as e:  # noqa: BLE001
-            _ok, _msg = False, "description fix failed: %s" % e
-        # Rewritten: re-review the PR now and stop here.
-        if _ok:
-            try:
-                _gh = Github(token)
-                _repo = _gh.get_repo(repo_full_name)
-                _review_one(_gh, _repo, _repo.get_pull(int(number)), config, force=True)
-            except Exception as e:  # noqa: BLE001
-                logger.warning("fix_one_pr: post-description-fix reprocess failed "
-                               "for %s#%s: %s", repo_full_name, number, e)
-            return True, _msg
-        logger.info("fix_one_pr: %s#%s — panel objects to the description but it was "
-                    "not rewritten (%s); continuing with the code fix",
-                    repo_full_name, number, _msg)
-
-    # Only one fix per PR at a time.
+    # Only one fix per PR at a time. The claim is taken first and shared with the
+    # description fix, so neither can overlap the other, manual or automatic.
     lock_id = "pr-fix:%s#%s" % (repo_full_name, number)
     if not _claim_issue(lock_id):
         return False, fix_failures.CONTENDED_LOCK
+    # The marker for the code fix, set before its first LLM call; the finally block ends it.
+    if used_model_out is None:
+        used_model_out = {}
+    used_model_out.pop("local_dispatch_status", None)
+    used_model_out.pop("local_dispatch_head", None)
+    used_model_out.pop("local_admission_blocked", None)
+    marker = _FixMarker(repo_full_name, number, used_model_out)
     try:
+        # A description-level objection cannot be answered by editing files, so
+        # repair the description FIRST and let the re-review settle. Without this
+        # the loop below spends its whole budget producing code edits that cannot
+        # possibly address the finding, and the PR stalls with attempts exhausted.
+        _rec = (state.get("pr_reviews") or {}).get("%s#%s" % (repo_full_name, number)) or {}
+        if not rework and _panel_objects_to_description(_rec.get("panel_critique") or ""):
+            try:
+                # The claim is already held: use the locked variant, never fix_pr_description.
+                _ok, _msg = _fix_pr_description_locked(repo_full_name, number, config=config,
+                                                       used_model_out=used_model_out)
+            except Exception as e:  # noqa: BLE001
+                _ok, _msg = False, "description fix failed: %s" % e
+                if used_model_out.get("local_dispatch_head"):
+                    # Marker begun and outcome unknown: do not run a second generation.
+                    return False, _msg
+            # Rewritten: re-review the PR now and stop here.
+            if _ok:
+                try:
+                    _gh = Github(token)
+                    _repo = _gh.get_repo(repo_full_name)
+                    _review_one(_gh, _repo, _repo.get_pull(int(number)), config, force=True)
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("fix_one_pr: post-description-fix reprocess failed "
+                                   "for %s#%s: %s", repo_full_name, number, e)
+                return True, _msg
+            # Admission refused (hold, marker, no record, failed save): no code fallback.
+            if used_model_out.get("local_admission_blocked"):
+                return False, _msg
+            # A local outcome stops here: falling through would start a second generation.
+            if used_model_out.get("local_dispatch_status") in _LOCAL_OUTCOME_STATUSES:
+                return False, _msg
+            logger.info("fix_one_pr: %s#%s — panel objects to the description but it was "
+                        "not rewritten (%s); continuing with the code fix",
+                        repo_full_name, number, _msg)
+
         # Fetch the PR; it must still be open.
         gh = Github(token)
         repo = gh.get_repo(repo_full_name)
@@ -2865,6 +3051,19 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
             except Exception as e:
                 return False, "Could not check out PR branch %s: %s" % (branch, e)
 
+            if repo_git.head.commit.hexsha != head_sha:
+                used_model_out["local_admission_blocked"] = True
+                return False, "PR head changed before checkout; retry with a fresh review."
+
+            # Save the in-flight marker, with the head just fetched, before any fix LLM
+            # call. Refusal (hold, marker, no record, failed save) dispatches nothing.
+            try:
+                marker.begin(head_sha)
+            except Exception as e:  # noqa: BLE001
+                # Admission was refused, not attempted: the caller must not charge an attempt.
+                used_model_out["local_admission_blocked"] = True
+                return False, "A local fix hold or marker prevents this fix: %s" % e
+
             # Closed-loop fix generation. This was previously a SINGLE blind
             # attempt: a parse failure, a panel rejection or a verification
             # failure each returned immediately, and the reason — which the fix
@@ -2933,9 +3132,6 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
             attempt_succeeded = False
             barren = 0
 
-            # Which model wrote each attempt is recorded even when the caller passed no dict.
-            if used_model_out is None:
-                used_model_out = {}
             # True when this attempt is a retry fed by the reviewer panel's critique.
             # Every other failure replaces error_context with its own output, so the
             # next attempt is no longer a feedback retry and the flag resets.
@@ -3171,6 +3367,13 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
             if not attempt_succeeded:
                 return False, last_failure
 
+            # A known outcome: clear the marker before the push and the re-review, so the
+            # re-review (and any auto-merge) is not blocked by our own in-flight marker.
+            try:
+                marker.finish()
+            except Exception as e:  # noqa: BLE001
+                return False, "Could not clear the local fix marker; fix not pushed: %s" % e
+
             # Commit the fix and push it to the PR branch.
             final_confidence = (confidence + review_conf) / 2
             files_list = ", ".join(fixes.keys())
@@ -3196,9 +3399,20 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
                 logger.warning("fix_one_pr: post-fix reprocess failed for %s#%s: %s", repo_full_name, number, e)
 
             return True, "Fix pushed to %s (%s)" % (branch, files_list)
-    # Always release the lock.
+    # An exception of unknown outcome leaves the marker intact (fail closed); a return
+    # ends it with the reported local outcome. Then always release the claim.
+    except BaseException:
+        marker.failed = True
+        raise
     finally:
-        _release_issue(lock_id)
+        try:
+            if not marker.failed:
+                marker.finish_from_out()
+        except Exception as e:  # noqa: BLE001
+            logger.error("fix_one_pr: could not end the fix marker for %s#%s (%s); "
+                         "the PR stays held", repo_full_name, number, e)
+        finally:
+            _release_issue(lock_id)
 
 
 # Held while a scan reviews PRs, so the hourly scan_open_prs and the promotion

@@ -526,7 +526,17 @@ def record_pr_review(repo, number, title, url, findings, head_sha, summary="", r
                 # the one-attempt cap on the most expensive models on the
                 # roster would silently become unbounded.
                 "premium_attempts": int(prev.get("premium_attempts") or 0),
-                "auto_remediate_status": prev.get("auto_remediate_status"),
+                # Clear a capacity wait only when its explicit origin and the
+                # new head differ; a rebuilt record's head is not proof of origin.
+                "auto_remediate_status": (
+                    None if (prev.get("auto_remediate_status") == "awaiting_local"
+                             and prev.get("auto_remediate_local_head")
+                             and head_sha
+                             and prev.get("auto_remediate_local_head") != head_sha)
+                    else prev.get("auto_remediate_status")),
+                "auto_remediate_local_head": prev.get("auto_remediate_local_head"),
+                "local_hold": prev.get("local_hold"),
+                "local_in_flight": prev.get("local_in_flight"),
                 "auto_remediate_failure": prev.get("auto_remediate_failure"),
                 "auto_remediate_blocked": prev.get("auto_remediate_blocked"),
                 "auto_remediate_blocked_head": prev.get("auto_remediate_blocked_head"),
@@ -599,10 +609,12 @@ def record_pr_review(repo, number, title, url, findings, head_sha, summary="", r
                 "reviewed_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             }
             _stamp_pr_state(state["pr_reviews"][key], prev)
-            # Bound: drop oldest (dicts preserve insertion order) beyond the cap.
+            # Never evict unresolved dispatches: their markers prevent replay.
             extra = len(state["pr_reviews"]) - _PR_REVIEWS_MAX
             if extra > 0:
-                for k in list(state["pr_reviews"].keys())[:extra]:
+                removable = [k for k, rec in state["pr_reviews"].items()
+                             if not rec.get("local_hold") and not rec.get("local_in_flight")]
+                for k in removable[:extra]:
                     state["pr_reviews"].pop(k, None)
             save_pr_reviews(state["pr_reviews"])
     # Persisting a review is best-effort; log and carry on.

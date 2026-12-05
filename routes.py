@@ -1089,6 +1089,47 @@ async def pr_review_reprocess(request: Request):
     return {"status": "triggered", "message": f"Reprocessing {repo_name}#{number}…"}
 
 
+@router.post("/api/pr-review/acknowledge-local-hold")
+async def pr_review_acknowledge_local_hold(request: Request):
+    """Clear a specific PR hold only after an operator confirms the request stopped."""
+    try:
+        data = await request.json()
+        repo_name = (data.get("repo") or "").strip()
+        number = int(data.get("number"))
+        marker_id = data.get("marker_id")
+        if not repo_name or number <= 0 or not isinstance(marker_id, str) or not marker_id:
+            raise ValueError("missing PR or marker")
+        if data.get("request_stopped") is not True:
+            raise ValueError("confirmation required")
+    except (TypeError, ValueError, AttributeError):
+        return JSONResponse(status_code=400, content={"status": "error",
+            "message": "PR, marker and confirmation that the request has stopped are required."})
+
+    def acknowledge():
+        """Serialize acknowledgement against every PR fix."""
+        from fix_engine import _claim_issue, _release_issue
+        from pr_local_hold import acknowledge_pr_hold
+
+        lock_id = "pr-fix:%s#%s" % (repo_name, number)
+        if not _claim_issue(lock_id):
+            return False
+        try:
+            acknowledge_pr_hold(repo_name, number, marker_id)
+            return True
+        finally:
+            _release_issue(lock_id)
+
+    try:
+        if not await asyncio.to_thread(acknowledge):
+            return JSONResponse(status_code=409, content={"status": "error",
+                "message": "A PR fix is still in progress; the hold was not cleared."})
+    except ReviewPersistenceError as e:
+        logger.warning("PR local hold acknowledgement failed for %s#%s: %s", repo_name, number, e)
+        return JSONResponse(status_code=409, content={"status": "error",
+            "message": "The hold changed or could not be saved; refresh and try again."})
+    return {"status": "success", "message": "Local request hold cleared."}
+
+
 @router.post("/api/pr-review/fix")
 async def pr_review_fix(request: Request):
     """Human 'Fix' for a reviewed PR — the ONLY trigger for this; AppBuilder never

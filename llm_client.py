@@ -3620,7 +3620,10 @@ def _request_lm_pool(model, messages):
     """
     # Flatten the chat into one prompt: the pool takes text, not messages.
     prompt = "\n\n".join(str(m.get("content") or "") for m in (messages or []) if isinstance(m, dict))
-    reply = _lm_hub_request(model, prompt)
+    try:
+        reply = _lm_hub_request(model, prompt)
+    except Exception as e:
+        raise LmPoolDispatchUnknown("LM pool %s dispatch outcome unknown" % model) from e
     if not isinstance(reply, dict) or reply.get("status") != "SUCCESS":
         code = reply.get("code") or reply.get("error") if isinstance(reply, dict) else "no hub connection"
         if code == "dispatch_outcome_unknown" or reply is None:
