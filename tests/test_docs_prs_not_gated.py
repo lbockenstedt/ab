@@ -321,6 +321,67 @@ def test_docs_bypass_reason_still_says_reviewed_when_panel_ran(decide):
 
 
 # ---------------------------------------------------------------------------
+# Local waits are tied to the head they started on
+# ---------------------------------------------------------------------------
+
+def test_awaiting_local_from_an_older_head_does_not_block_the_new_head(decide):
+    """The race: the record was rebuilt at head B, then a remediation at head A
+    wrote awaiting_local with its origin A. That undispatched wait is stale at B."""
+    should, reason = decide(_rec(head="shaB", auto_remediate_status="awaiting_local",
+                                 auto_remediate_local_head="shaA"),
+                            ["README.md"], _cfg(), _meta(head_sha="shaB"), changed_files=DOCS)
+    assert should is True, reason
+
+
+def test_awaiting_local_without_origin_fails_closed_even_when_rec_head_differs(decide):
+    """An unknown origin is never guessed from rec.head: the record may have been
+    rebuilt at a later head, so the wait could belong to the current one."""
+    for rec_head in ("shaA", "shaB"):
+        should, reason = decide(_rec(head=rec_head, auto_remediate_status="awaiting_local"),
+                                ["README.md"], _cfg(), _meta(head_sha="shaB"), changed_files=DOCS)
+        assert should is False
+        assert "local remediation has not completed" in reason
+
+
+@pytest.mark.parametrize("marker", ["local_hold", "local_in_flight"])
+def test_a_durable_local_hold_or_in_flight_marker_refuses_the_merge(decide, marker):
+    """A durable marker means a local fix may still be running or is unacknowledged."""
+    should, reason = decide(_rec(head="shaB", **{marker: {"id": "m1", "head": "shaB"}}),
+                            ["README.md"], _cfg(), _meta(head_sha="shaB"), changed_files=DOCS)
+    assert should is False
+    assert "local remediation has not completed" in reason
+
+
+def test_awaiting_local_with_origin_equal_to_the_head_still_holds(decide):
+    should, reason = decide(_rec(head="shaB", auto_remediate_status="awaiting_local",
+                                 auto_remediate_local_head="shaB"),
+                            ["README.md"], _cfg(), _meta(head_sha="shaB"), changed_files=DOCS)
+    assert should is False
+    assert "local remediation has not completed" in reason
+
+
+@pytest.mark.parametrize("status", ["awaiting_local", "dispatch_outcome_unknown", "local_unavailable"])
+def test_local_wait_with_unknown_current_head_fails_safe(decide, status):
+    """No current head means no proof the wait is stale: refuse."""
+    should, reason = decide(_rec(head="shaB", auto_remediate_status=status,
+                                 auto_remediate_local_head="shaA"),
+                            ["README.md"], _cfg(), _meta(), changed_files=DOCS)
+    assert should is False
+    assert "local remediation has not completed" in reason
+
+
+@pytest.mark.parametrize("status", ["dispatch_outcome_unknown", "local_unavailable"])
+def test_unknown_or_unavailable_dispatch_holds_at_a_different_head(decide, status):
+    """Unknown dispatch and local_unavailable are not undispatched waits, so a
+    head change never clears them."""
+    should, reason = decide(_rec(head="shaB", auto_remediate_status=status,
+                                 auto_remediate_local_head="shaA"),
+                            ["README.md"], _cfg(), _meta(head_sha="shaB"), changed_files=DOCS)
+    assert should is False
+    assert "local remediation has not completed" in reason
+
+
+# ---------------------------------------------------------------------------
 # maybe_auto_remediate — don't rewrite docs to satisfy a non-gate
 # ---------------------------------------------------------------------------
 
