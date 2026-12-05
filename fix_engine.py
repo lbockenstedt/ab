@@ -1685,7 +1685,7 @@ def analyze_issue(issue):
         if sentinel:
             return True, ""
         return False, "Information provided is not in a usable format. Please provide more details."
-    except llm_client.LmPoolUnavailable:
+    except (llm_client.LmPoolDeferred, llm_client.LmPoolDispatchUnknown):
         raise
     except Exception as e:
         # Log the error (quieter for cooldowns) and treat the issue as actionable.
@@ -2046,7 +2046,7 @@ def identify_files_to_fix(repo_path, issue_body, error_context=None, retarget=Fa
         res = call_llm(prompt, system_prompt="You are a repository analyzer. Only return a JSON array of paths.",
                        requirements=reqs, lm_task="identify_files", defer_local=True)
         llm_files = _first_json_array_of_strings(res or "") or []
-    except llm_client.LmPoolUnavailable:
+    except (llm_client.LmPoolDeferred, llm_client.LmPoolDispatchUnknown):
         raise
     except Exception as e:
         # Log the error (quieter for cooldowns).
@@ -3821,7 +3821,7 @@ def _reviewer_vote(r, prompt, checkout_path, task_id, repo, head_sha, config, pa
         # Normalise confidence and tag the vote with the reviewer's name.
         _v["confidence"] = _norm_confidence(_v.get("confidence"))
         return ({**_v, "reviewer": r["name"]}, None)
-    except llm_client.LmPoolUnavailable:
+    except (llm_client.LmPoolDeferred, llm_client.LmPoolDispatchUnknown):
         raise
     except Exception as e:
         if is_llm_cooldown_error(e):
@@ -3892,7 +3892,7 @@ def _reviewer_vote(r, prompt, checkout_path, task_id, repo, head_sha, config, pa
         # Retry; a second exception counts this reviewer as failed.
         try:
             _v = _attempt(retry_reviewer)
-        except llm_client.LmPoolUnavailable:
+        except (llm_client.LmPoolDeferred, llm_client.LmPoolDispatchUnknown):
             raise
         except Exception as e2:
             _log_hard_failure(e2)

@@ -3696,8 +3696,6 @@ def lm_complete(lm_task, prompt, system_prompt, config, defer_local=False):
             raise LmPoolDispatchUnknown("LM pool %s dispatch outcome unknown" % target)
         if defer_local and only and code in ("no_capacity", "no_hub"):
             raise LmPoolDeferred("Waiting for eligible local capacity for %s (%s)" % (target, code))
-        if defer_local and only:
-            raise LmPoolUnavailable("LM pool %s unavailable: %s" % (target, code))
         if not only:
             return None
         if code == "not_configured" or time.monotonic() >= deadline:

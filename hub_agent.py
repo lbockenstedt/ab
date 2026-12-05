@@ -58,6 +58,10 @@ except ImportError:
 logger = logging.getLogger("HubAgent")
 
 
+class HubNotReadyError(RuntimeError):
+    """A hub request could not be dispatched because the connection was not ready."""
+
+
 class _HubLogRelayHandler(logging.Handler):
     """Captures INFO+ records into a bounded ring buffer for relay to the hub as
     SPOKE_LOG. Per logging-observability-contract.md: the AppBuilder's own logs
@@ -488,6 +492,9 @@ class HubAgentClient:
             coro = self.request(req_type, data or {}, timeout)
             future = asyncio.run_coroutine_threadsafe(coro, self.loop)
             return future.result(timeout=timeout + 5)
+        except HubNotReadyError as e:
+            logger.warning("Hub request '%s' was not dispatched: %s", req_type, e)
+            return {"status": "ERROR", "code": "no_hub"} if report_failure else None
         except Exception as e:
             logger.warning("Hub request '%s' failed: %s", req_type, e)
             return {"status": "ERROR", "code": "dispatch_outcome_unknown"} if report_failure else None
@@ -496,7 +503,7 @@ class HubAgentClient:
         """Send a signed HUB_REQUEST and await the correlated HUB_RESPONSE."""
         # Need both a signer and a live socket.
         if not self.signer or not self._ws:
-            raise RuntimeError("agent not ready (no secret or no connection)")
+            raise HubNotReadyError("agent not ready (no secret or no connection)")
 
         # Build the signed HUB_REQUEST with a fresh message id.
         msg_id = str(uuid.uuid4())

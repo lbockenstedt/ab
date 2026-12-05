@@ -254,7 +254,9 @@ LM-pool calls run in parallel: they skip the per-model lock and use their own pi
 
 The review ladder seats two LM passes ahead of the cloud filter: `review`
 (Qwen), then `review_deep` (DeepSeek). A Reject from either returns the findings to
-the coder and skips the later seats; an unavailable pass is skipped. Only the
+the coder and skips the later seats; a pass unavailable for reasons other than
+capacity or an unknown dispatch is skipped. Capacity waits are retried, while
+unknown dispatches are held for a human. Only the
 cloud frontier reviewer's Approve at the pass confidence passes a ladder panel. If the ladder frontier is unavailable, the local filters precede the existing fallback panel; their approvals do not count as panel votes.
 
 When the frontier reviewer rejects (or approves below the pass confidence), its

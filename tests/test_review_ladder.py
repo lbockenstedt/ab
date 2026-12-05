@@ -535,7 +535,7 @@ def test_local_review_control_signal_stops_before_frontier(monkeypatch, error, s
     assert seen == ["lm"]
 
 
-@pytest.mark.parametrize("error", ["LmPoolDeferred", "LmPoolDispatchUnknown", "LmPoolUnavailable"])
+@pytest.mark.parametrize("error", ["LmPoolDeferred", "LmPoolDispatchUnknown"])
 def test_reviewer_does_not_retry_local_control_signal(monkeypatch, error):
     import main  # noqa: F401
     import fix_engine
@@ -552,6 +552,49 @@ def test_reviewer_does_not_retry_local_control_signal(monkeypatch, error):
         fix_engine._reviewer_vote({"name": "local", "candidate": {"provider": "lm"}},
                                   "prompt", None, None, None, None, {}, allow_fallback=False)
     assert len(calls) == 1
+
+
+def test_unconfigured_local_review_filter_is_skipped_before_cloud(monkeypatch):
+    import time
+    import main  # noqa: F401
+    import fix_engine
+    import llm_client
+
+    cloud = {"key": ("cloud", "", "model"), "provider": "cloud", "model": "cloud"}
+    monkeypatch.setattr(fix_engine, "load_config", lambda: {"lm_llm_tasks": {"review": "review"}})
+    monkeypatch.setattr(fix_engine, "_review_ladder", lambda *a, **k: None)
+    monkeypatch.setattr(fix_engine, "_select_review_panel", lambda *a, **k: [cloud])
+    monkeypatch.setattr(fix_engine, "_progress", lambda *a, **k: None)
+    monkeypatch.setattr(fix_engine, "reviewer_prompt", lambda *a: "review")
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    seen = []
+
+    def run(prompt, system, candidate, *args, **kwargs):
+        seen.append(candidate["provider"])
+        if candidate["provider"] == "lm":
+            raise llm_client.LmPoolUnavailable("not_configured")
+        return '{"verdict":"Approve","confidence":0.95,"critique":"ok"}'
+
+    monkeypatch.setattr(fix_engine, "_run_reviewer_turn", run)
+    result = fix_engine.review_fix(None, "issue", {}, diff_override="diff")
+    assert result["verdict"] == "Approve"
+    assert seen == ["lm", "lm", "cloud"]
+
+
+def test_unconfigured_local_triage_and_file_selection_fail_open(monkeypatch, tmp_path):
+    import main  # noqa: F401
+    import fix_engine
+    import llm_client
+
+    def unavailable(*args, **kwargs):
+        raise llm_client.LmPoolUnavailable("not_configured")
+
+    monkeypatch.setattr(fix_engine, "call_llm", unavailable)
+    monkeypatch.setattr(fix_engine, "load_config", lambda: {})
+    issue = types.SimpleNamespace(title="error", body="bad_symbol", get_comments=lambda: [])
+    assert fix_engine.analyze_issue(issue) == (True, "")
+    (tmp_path / "module.py").write_text("bad_symbol = 1\n")
+    assert "module.py" in fix_engine.identify_files_to_fix(str(tmp_path), "bad_symbol")
 
 
 def test_issue_capacity_wait_preserves_fix_and_resumes_review(monkeypatch):
@@ -611,7 +654,6 @@ def test_issue_capacity_wait_preserves_fix_and_resumes_review(monkeypatch):
 @pytest.mark.parametrize("error,status", [
     ("LmPoolDeferred", "awaiting_local"),
     ("LmPoolDispatchUnknown", "awaiting_human"),
-    ("LmPoolUnavailable", "awaiting_human"),
 ])
 def test_issue_triage_local_signal_is_persisted_without_a_fix_attempt(monkeypatch, error, status):
     import main  # noqa: F401

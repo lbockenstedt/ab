@@ -134,6 +134,24 @@ def test_capacity_wait_can_be_deferred_without_sleeping_or_falling_back():
         assert len(client.sent) == 1
 
 
+def test_empty_and_error_responses_retry_before_succeeding():
+    replies = [{"status": "SUCCESS", "text": ""}, {"status": "ERROR", "code": "error"},
+               {"status": "SUCCESS", "text": "fixed"}]
+
+    class _Seq(_Client):
+        def request_sync(self, kind, data, timeout, report_failure=False):
+            self.sent.append((kind, data))
+            return replies[len(self.sent) - 1]
+
+    client = _Seq(None)
+    fn, ns = _load(client)
+    sleeps = []
+    ns["time"].sleep = sleeps.append
+    assert fn("fix", "p", "", {}, defer_local=True) == "fixed"
+    assert len(client.sent) == 3
+    assert sleeps == [15.0, 15.0]
+
+
 def test_missing_reply_is_unknown_not_replayed():
     import pytest
     client = _Client(None)
@@ -159,6 +177,48 @@ def test_hub_client_distinguishes_not_ready_from_uncertain_dispatch(monkeypatch)
     monkeypatch.setattr(hub_agent.asyncio, "run_coroutine_threadsafe", fail)
     assert client.request_sync("LLM_COMPLETE", report_failure=True)["code"] == "dispatch_outcome_unknown"
     assert client.request_sync("LLM_COMPLETE") is None
+
+
+def test_hub_request_classifies_presend_failures_and_ambiguous_dispatch(monkeypatch):
+    import asyncio
+    import hub_agent
+
+    client = hub_agent.HubAgentClient.__new__(hub_agent.HubAgentClient)
+    client.loop, client._approved, client.spoke_id, client._pending = object(), True, "ab", {}
+
+    class _Future:
+        def __init__(self, coro):
+            self.coro = coro
+
+        def result(self, timeout):
+            return asyncio.run(self.coro)
+
+    monkeypatch.setattr(hub_agent.asyncio, "run_coroutine_threadsafe", lambda coro, loop: _Future(coro))
+    monkeypatch.setattr(hub_agent, "encode_frame", lambda signer, msg: b"frame")
+    for signer, socket in ((None, object()), (object(), None)):
+        client.signer, client._ws = signer, socket
+        assert client.request_sync("LLM_COMPLETE", report_failure=True)["code"] == "no_hub"
+        assert client.request_sync("LLM_COMPLETE") is None
+
+    class _Socket:
+        def __init__(self, outcome):
+            self.outcome = outcome
+
+        async def send(self, frame):
+            if self.outcome == "send_error":
+                raise OSError("connection lost during send")
+            if self.outcome == "reply":
+                next(iter(client._pending.values())).set_result({"status": "SUCCESS", "text": "ok"})
+
+    client.signer = object()
+    for outcome in ("send_error", "timeout"):
+        client._ws = _Socket(outcome)
+        assert client.request_sync("LLM_COMPLETE", timeout=0.001, report_failure=True)["code"] == \
+            "dispatch_outcome_unknown"
+        assert not client._pending
+    client._ws = _Socket("reply")
+    assert client.request_sync("LLM_COMPLETE", timeout=1, report_failure=True) == \
+        {"status": "SUCCESS", "text": "ok"}
 
 
 def test_unknown_pool_dispatch_cannot_fall_through_picker(monkeypatch):

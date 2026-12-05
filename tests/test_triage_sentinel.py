@@ -14,7 +14,9 @@ def _analyze_issue(call_llm):
                 for t in n.targets))]
     log = type("L", (), {"__getattr__": lambda s, _: (lambda *a, **k: None)})()
     ns = {"re": re, "json": json, "logger": log, "call_llm": call_llm,
-          "llm_client": type("Client", (), {"LmPoolUnavailable": type("LmPoolUnavailable", (Exception,), {})}),
+          "llm_client": type("Client", (), {
+              "LmPoolDeferred": type("LmPoolDeferred", (Exception,), {}),
+              "LmPoolDispatchUnknown": type("LmPoolDispatchUnknown", (Exception,), {})}),
           "load_config": lambda: {"TRIAGE_STRICTNESS": "Strict"}, "_robust_json_loads": json.loads,
           "is_llm_cooldown_error": lambda e: False}
     exec("\n\n".join(segs), ns)
