@@ -26,7 +26,7 @@ def _extract(path, funcs):
     src = open(path, encoding="utf-8").read()
     segs = []
     for node in ast.parse(src).body:
-        if isinstance(node, ast.FunctionDef) and node.name in funcs:
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in funcs:
             segs.append(ast.get_source_segment(src, node))
     return "\n\n".join(segs)
 
@@ -73,7 +73,7 @@ class _Git:
 
 
 class _RepoGit:
-    def __init__(self, rec):
+    def __init__(self, rec, head="deadbeef"):
         self.git = _Git(rec)
         self.rec = rec
         self.remotes = types.SimpleNamespace(
@@ -81,6 +81,7 @@ class _RepoGit:
                                          push=lambda spec: rec.append(("push", spec))))
         self.index = types.SimpleNamespace(
             commit=lambda msg: rec.append(("commit", msg)))
+        self.head = types.SimpleNamespace(commit=types.SimpleNamespace(hexsha=head))
 
 
 class _PR:
@@ -106,6 +107,33 @@ class _Repo:
         return self._pr
 
 
+class FakeHold:
+    """Stands in for pr_local_hold: records the marker calls, in memory only."""
+
+    def __init__(self):
+        self.calls = []          # ("begin", head) / ("finish", status)
+        self.refuse = None       # an exception begin_pr_fix raises
+        self.finish_error = None  # an exception finish_pr_fix raises
+
+    def module(self):
+        """Return a module object with the two functions fix_one_pr uses."""
+        mod = types.ModuleType("pr_local_hold")
+
+        def begin_pr_fix(repo, number, head):
+            if self.refuse:
+                raise self.refuse
+            self.calls.append(("begin", head))
+            return "marker-1"
+
+        def finish_pr_fix(repo, number, marker_id, status=None):
+            if self.finish_error:
+                raise self.finish_error
+            self.calls.append(("finish", status))
+
+        mod.begin_pr_fix, mod.finish_pr_fix = begin_pr_fix, finish_pr_fix
+        return mod
+
+
 class Harness:
     """Drives fix_one_pr with scripted per-attempt outcomes."""
 
@@ -118,6 +146,8 @@ class Harness:
         self.reviews = list(reviews)
         self.verify = list(verify or [])
         self.rec = []
+        self.hold = FakeHold()
+        self.claims = []   # ("claim"|"release", lock id)
         self.pr = _PR()
         self.parse_kw = []   # kwargs each parse_and_apply call received
         self.error_contexts = []   # the feedback handed to each apply_ai_fix call
@@ -168,7 +198,8 @@ class Harness:
         so a fake left in sys.modules would be imported by later tests.
         Subclasses call this rather than _namespace(), so they restore too:
         extra_config is added to fix_one_pr's config, kw is passed to it."""
-        saved = {name: sys.modules.get(name) for name in ("fix_engine", "git", "github")}
+        saved = {name: sys.modules.get(name)
+                 for name in ("fix_engine", "git", "github", "pr_local_hold")}
         try:
             ns = self._namespace()
             config = {"qa_enabled": self.qa, "pr_fix_max_attempts": self.max_attempts,
@@ -187,8 +218,8 @@ class Harness:
         import re as _re
 
         fix_engine = types.ModuleType("fix_engine")
-        fix_engine._claim_issue = lambda i: True
-        fix_engine._release_issue = lambda i: None
+        fix_engine._claim_issue = lambda i: self.claims.append(("claim", i)) or True
+        fix_engine._release_issue = lambda i: self.claims.append(("release", i))
         fix_engine._authenticated_remote = lambda *a, **kw: contextlib.nullcontext()
         fix_engine.push_or_raise = lambda remote, refspec, force=False: remote.push(refspec)
         fix_engine.apply_ai_fix = self.apply_ai_fix
@@ -212,14 +243,14 @@ class Harness:
 
         git_mod = types.ModuleType("git")
         git_mod.Repo = types.SimpleNamespace(
-            clone_from=lambda url, path: _RepoGit(self.rec))
+            clone_from=lambda url, path: _RepoGit(self.rec, getattr(self, "checkout_head", self.pr.head.sha)))
 
         gh_mod = types.ModuleType("github")
         gh_mod.Github = lambda tok: types.SimpleNamespace(
             get_repo=lambda name: _Repo(self.pr))
 
         for name, mod in (("fix_engine", fix_engine), ("git", git_mod),
-                          ("github", gh_mod)):
+                          ("github", gh_mod), ("pr_local_hold", self.hold.module())):
             sys.modules[name] = mod
 
         ns = {
@@ -241,13 +272,14 @@ class Harness:
             # the panel's objection is about the PR body. These cases all carry
             # an empty critique, so the REAL detector below returns False and
             # the code-fix path under test runs exactly as before.
-            "fix_pr_description": self._fix_pr_description,
+            "_fix_pr_description_locked": self._fix_pr_description,
         }
         exec(_extract_assigns("pr_review.py",
                               {"_DESC_NOUN_RE", "_DESC_COMPLAINT_RE",
-                               "_DESC_OBJECTION_WINDOW"}), ns)
+                               "_DESC_OBJECTION_WINDOW", "_LOCAL_OUTCOME_STATUSES"}), ns)
         exec(_extract("pr_review.py",
-                      {"fix_one_pr", "_panel_objects_to_description"}), ns)
+                      {"fix_one_pr", "_panel_objects_to_description", "_FixMarker",
+                       "_pool_status"}), ns)
         return ns
 
 

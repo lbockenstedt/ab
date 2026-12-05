@@ -40,6 +40,24 @@ def test_after_the_cap_it_goes_to_a_human_once():
     assert workers.failed_retry_decision(_rec(), {"failed_retry_max": 0}, NOW) == "wait"
 
 
+def test_known_fix_failures_retry_without_recurrence_but_handoffs_do_not():
+    for kind in ("no_json", "no_edits", "edit_anchor_miss", "review_rejected", "held_no_model"):
+        rec = _rec(last_recurrence_at=None, failure_kind=kind)
+        assert workers.failed_retry_decision(rec, CFG, NOW) == "retry"
+        assert workers.failed_retry_decision(dict(rec, auto_retries=2), CFG, NOW) == "needs_human"
+        assert workers.failed_retry_decision(dict(rec, needs_human_at="x"), CFG, NOW) == "wait"
+        assert workers.failed_retry_decision(rec, {"failed_retry_max": 0}, NOW) == "wait"
+        assert workers.failed_retry_decision(dict(rec, status="non-actionable"), CFG, NOW) == "wait"
+    assert workers.failed_retry_decision(_rec(last_recurrence_at=None, failure_kind="error"), CFG, NOW) == "wait"
+
+
+def test_local_issue_routing_is_not_blocked_by_cloud_cooldowns():
+    assert workers._can_attempt_local_issue({})
+    assert workers._can_attempt_local_issue({"lm_llm_tasks": {"fix": "coding"}})
+    assert not workers._can_attempt_local_issue({"lm_llm_tasks": {}})
+    assert not workers._can_attempt_local_issue({"lm_pool_only": False})
+
+
 class _Issue:
     def __init__(self):
         self.labels, self.comments = [], []
@@ -77,6 +95,29 @@ def test_cap_labels_and_comments_once(monkeypatch):
     assert "Reviewers rejected the fix" in issue.comments[0]
     assert workers._retry_failed_issue(issue, "o/lm:1", processed, CFG) is False
     assert len(issue.comments) == 1
+
+
+def test_a_comment_failure_leaves_the_label_off_so_the_next_scan_retries(monkeypatch):
+    """The label makes the scan skip an issue, so it is only added after the comment posts."""
+    _store(monkeypatch, _rec(auto_retries=2))
+    issue = _Issue()
+
+    def fail_comment(body):
+        raise RuntimeError("GitHub unavailable")
+
+    issue.create_comment = fail_comment
+    assert workers._hand_to_human(issue, _rec(auto_retries=2)) is False
+    assert issue.labels == []
+
+
+def test_handoff_comment_says_to_remove_the_label_before_retry(monkeypatch):
+    _store(monkeypatch, _rec(auto_retries=2))
+    issue = _Issue()
+    assert workers._hand_to_human(issue, _rec(auto_retries=2)) is True
+    assert issue.labels == ["ab-needs-human"] and len(issue.comments) == 1
+    body = issue.comments[0]
+    assert "remove the ab-needs-human label" in body
+    assert body.index("remove the ab-needs-human label") < body.index("Retry")
 
 
 def test_a_failed_hand_off_is_tried_again(monkeypatch):
