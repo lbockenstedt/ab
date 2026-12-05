@@ -30,5 +30,5 @@ def test_call_provider_sends_the_task_as_model_and_raises_on_a_miss(monkeypatch)
     with pytest.raises(Exception, match="no_capacity"):
         llm_client._call_provider("lm_pool", "review", "", "", msgs, None, False, None, {})
     monkeypatch.setattr(llm_client, "_lm_hub_request", lambda t, p: None)
-    with pytest.raises(Exception, match="no hub connection"):
+    with pytest.raises(llm_client.LmPoolDispatchUnknown, match="dispatch outcome unknown"):
         llm_client._call_provider("lm_pool", "scout", "", "", msgs, None, False, None, {})

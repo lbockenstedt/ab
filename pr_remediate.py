@@ -573,6 +573,11 @@ def should_remediate(rec, config):
     # No review record: nothing to act on.
     if not rec:
         return False, "no review record yet", 0.0
+    if rec.get("auto_remediate_status") in ("dispatch_outcome_unknown", "local_unavailable"):
+        return False, "local remediation requires human review", 0.0
+    if any(s in ("dispatch_outcome_unknown", "local_unavailable")
+           for s in (rec.get("panel_status"), rec.get("panel2_status"))):
+        return False, "local review requires human attention", 0.0
 
     # Each panel's status (set when it failed to run).
     panel_status = rec.get("panel_status")
@@ -1521,6 +1526,13 @@ def _remediate(gh, repo, pr, config, fix_fn, deficit, rework):
 
     # Which model actually ran.
     used_model = used_model_out.get("model") or used_model_out.get("key")
+
+    local_status = used_model_out.get("local_dispatch_status")
+    if not success and local_status in ("awaiting_local", "dispatch_outcome_unknown", "local_unavailable"):
+        update_pr_review(
+            repo_full_name, pr.number, remediation_attempts=attempts,
+            auto_remediate_status=local_status, auto_remediate_failure=msg, **undo_rework)
+        return False, msg
 
     # Contention is not an attempt. fix_one_pr bailed on the per-PR lock before
     # selecting a model or touching a checkout, so there is no work to charge

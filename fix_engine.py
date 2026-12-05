@@ -1664,7 +1664,7 @@ def analyze_issue(issue):
         reqs = LlmRequirements(complexity="trivial", needs_structured_output=True,
                                min_context_tokens=len(prompt) // 4)
         res = call_llm(prompt, system_prompt="You are a triage bot. Only return a JSON object.",
-                       requirements=reqs, lm_task="triage")
+                       requirements=reqs, lm_task="triage", defer_local=True)
         # Pull the JSON object out of the reply and read its fields.
         import re
         match = re.search(r'\{.*\}', res, re.DOTALL)
@@ -1685,6 +1685,8 @@ def analyze_issue(issue):
         if sentinel:
             return True, ""
         return False, "Information provided is not in a usable format. Please provide more details."
+    except (llm_client.LmPoolDeferred, llm_client.LmPoolDispatchUnknown):
+        raise
     except Exception as e:
         # Log the error (quieter for cooldowns) and treat the issue as actionable.
         if is_llm_cooldown_error(e):
@@ -2042,8 +2044,10 @@ def identify_files_to_fix(repo_path, issue_body, error_context=None, retarget=Fa
                 reqs, complexity="medium",
                 exclude_models=stage_models.exclusions(_cfg, "diag_identify", reqs.exclude_models))
         res = call_llm(prompt, system_prompt="You are a repository analyzer. Only return a JSON array of paths.",
-                       requirements=reqs, lm_task="identify_files")
+                       requirements=reqs, lm_task="identify_files", defer_local=True)
         llm_files = _first_json_array_of_strings(res or "") or []
+    except (llm_client.LmPoolDeferred, llm_client.LmPoolDispatchUnknown):
+        raise
     except Exception as e:
         # Log the error (quieter for cooldowns).
         if is_llm_cooldown_error(e):
@@ -2781,7 +2785,8 @@ def _run_reviewer_turn(prompt, system_prompt, reviewer_candidate, task_id, repo,
     # LM seats are prompt-only: no tools, and a miss raises so the seat counts as failed.
     if provider == "lm":
         text = llm_client.lm_complete(reviewer_candidate["lm_task"], prompt, system_prompt,
-                                      {"lm_llm_tasks": {reviewer_candidate["lm_task"]: reviewer_candidate["lm_task"]}})
+                                      {**config, "lm_llm_tasks": {reviewer_candidate["lm_task"]: reviewer_candidate["lm_task"]}},
+                                      defer_local=True)
         if text is None:
             raise RuntimeError("LM review pass %s unavailable" % reviewer_candidate["lm_task"])
         return text
@@ -3816,6 +3821,8 @@ def _reviewer_vote(r, prompt, checkout_path, task_id, repo, head_sha, config, pa
         # Normalise confidence and tag the vote with the reviewer's name.
         _v["confidence"] = _norm_confidence(_v.get("confidence"))
         return ({**_v, "reviewer": r["name"]}, None)
+    except (llm_client.LmPoolDeferred, llm_client.LmPoolDispatchUnknown):
+        raise
     except Exception as e:
         if is_llm_cooldown_error(e):
             # A cooldown is a known, already-classified condition — not worth
@@ -3885,6 +3892,8 @@ def _reviewer_vote(r, prompt, checkout_path, task_id, repo, head_sha, config, pa
         # Retry; a second exception counts this reviewer as failed.
         try:
             _v = _attempt(retry_reviewer)
+        except (llm_client.LmPoolDeferred, llm_client.LmPoolDispatchUnknown):
+            raise
         except Exception as e2:
             _log_hard_failure(e2)
             return (None, r["name"])
@@ -4032,6 +4041,23 @@ def _ladder_result(votes, reviewers, failed_reviewers, verdict, confidence, stag
     }
 
 
+def _run_review_filters(filters, reviewers, review_one, pass_confidence):
+    """Run filter seats in order, returning their votes, failures and any rejection."""
+    votes, failed_reviewers = [], []
+    for r in filters:
+        vote, failed = review_one(r)
+        if failed is not None or vote is None or "escalated_to" in vote:
+            failed_reviewers.append(failed or r["name"])
+            continue
+        votes.append(vote)
+        if vote.get("verdict") == "Reject":
+            result = _ladder_result(votes, reviewers, failed_reviewers, "Reject",
+                                    float(vote.get("confidence") or 0), "filter",
+                                    pass_confidence)
+            return votes, failed_reviewers, result
+    return votes, failed_reviewers, None
+
+
 def _run_review_ladder(reviewers, review_one, pass_confidence):
     """Run the review ladder one seat at a time and return review_fix's result.
 
@@ -4042,21 +4068,10 @@ def _run_review_ladder(reviewers, review_one, pass_confidence):
     ``pass_confidence`` or more. A frontier that gives no verdict (or whose
     seat was answered by an escalated fallback model) is queued for retry.
     """
-    votes, failed_reviewers = [], []
     *filters, frontier_r = reviewers
-    # Cheap filters, in ladder order.
-    for r in filters:
-        vote, failed = review_one(r)
-        # A filter seat answered by an escalated fallback model is not the cheap
-        # filter's verdict, so it is skipped like a failed filter.
-        if failed is not None or vote is None or "escalated_to" in vote:
-            failed_reviewers.append(failed or r["name"])
-            continue
-        votes.append(vote)
-        if vote.get("verdict") == "Reject":
-            return _ladder_result(votes, reviewers, failed_reviewers, "Reject",
-                                  float(vote.get("confidence") or 0), "filter",
-                                  pass_confidence)
+    votes, failed_reviewers, rejected = _run_review_filters(filters, reviewers, review_one, pass_confidence)
+    if rejected is not None:
+        return rejected
     # The frontier reviewer's own verdict is the gate.
     vote, _failed = review_one(frontier_r)
     if vote is None or "escalated_to" in vote:
@@ -4079,9 +4094,12 @@ def _frontier_rework_local(last_failure, used_model_out):
     already written by a local model. The findings then get one local try;
     the review ladder restarts at its local seats either way, because the next
     review_fix call always begins at the first seat."""
+    used = used_model_out or {}
+    key = used.get("key")
+    provider = used.get("provider") or (key[0] if isinstance(key, (tuple, list)) and key else None)
     return (isinstance(last_failure, dict) and last_failure.get("kind") == "review_rejected"
             and last_failure.get("stage") == "frontier"
-            and (used_model_out or {}).get("provider") != "lm")
+            and provider not in ("lm", "lm_pool"))
 
 
 def review_fix(repo_path, issue_body, proposed_fixes, force_cloud=None, task_id=None,
@@ -4156,6 +4174,17 @@ def review_fix(repo_path, issue_body, proposed_fixes, force_cloud=None, task_id=
         logger.warning("No reviewers configured. Falling back to default LLM review.")
         reviewers = [{"name": "Default Reviewer", "candidate": None}]
 
+    local_filters = []
+    if ladder is None and config.get("REVIEW_MODEL_LADDER", True):
+        local_filters = [{"name": _reviewer_name(c), "candidate": c}
+                         for c in _lm_review_filters(config)]
+    all_reviewers = local_filters + reviewers
+    panel_candidates = [r["candidate"] for r in all_reviewers if r.get("candidate")]
+    panel_keys = {c["key"] for c in panel_candidates if c.get("key")}
+    for r in all_reviewers:
+        r["panel_candidates"] = panel_candidates
+        r["seated_panel_keys"] = panel_keys
+
     # Show reviewers the actual working-tree DIFF (parse_and_apply already wrote
     # the change) rather than dumping full file bodies — a targeted edit to a large
     # file would otherwise flood the review prompt with ~1MB of unchanged code and
@@ -4219,12 +4248,13 @@ def review_fix(repo_path, issue_body, proposed_fixes, force_cloud=None, task_id=
     # Votes collected, and names of reviewers that failed.
     votes = []
     failed_reviewers = []
+    filter_votes, filter_failures = [], []
 
     progress_task, progress_label = progress or (task_id, "Review panel")
     progress_done = []
-    for r in reviewers:
+    for r in all_reviewers:
         _progress(progress_task, model=(r.get("candidate") or {}).get("model"))
-    _progress(progress_task, "%s reviewing the diff — 0 of %d reviewers done" % (progress_label, len(reviewers)),
+    _progress(progress_task, "%s reviewing the diff — 0 of %d reviewers done" % (progress_label, len(all_reviewers)),
               stage="review")
 
     def _review_one(r, allow_fallback=True):
@@ -4236,7 +4266,7 @@ def review_fix(repo_path, issue_body, proposed_fixes, force_cloud=None, task_id=
         # list.append is atomic, so the count stays right without a lock.
         progress_done.append(r["name"])
         _progress(progress_task, "%s reviewing the diff — %d of %d reviewers done (last: %s)" % (
-            progress_label, len(progress_done), len(reviewers),
+            progress_label, len(progress_done), len(all_reviewers),
             (r.get("candidate") or {}).get("model") or r["name"]))
         return result
 
@@ -4246,6 +4276,12 @@ def review_fix(repo_path, issue_body, proposed_fixes, force_cloud=None, task_id=
             return _run_review_ladder(reviewers, lambda r: _review_one(r, allow_fallback=False),
                                       ladder["pass_confidence"])
         else:
+            # Local filters can reject but never contribute to the fallback panel's verdict.
+            filter_votes, filter_failures, rejected = _run_review_filters(
+                local_filters, all_reviewers, lambda r: _review_one(r, allow_fallback=False),
+                _REVIEW_PASS_FLOOR)
+            if rejected is not None:
+                return rejected
             # Existing panel path: run all reviewers in parallel.
             if len(reviewers) <= 1:
                 results = [_review_one(r) for r in reviewers]
@@ -4258,6 +4294,12 @@ def review_fix(repo_path, issue_body, proposed_fixes, force_cloud=None, task_id=
                     votes.append(vote)
                 if failed is not None:
                     failed_reviewers.append(failed)
+    except llm_client.LmPoolDeferred as e:
+        return {"status": "awaiting_local", "reason": str(e)}
+    except llm_client.LmPoolDispatchUnknown as e:
+        return {"status": "dispatch_outcome_unknown", "reason": str(e)}
+    except llm_client.LmPoolUnavailable as e:
+        return {"status": "local_unavailable", "reason": str(e)}
     # Always delete a temporary review clone.
     finally:
         if checkout_is_temp and checkout_path:
@@ -4279,11 +4321,16 @@ def review_fix(repo_path, issue_body, proposed_fixes, force_cloud=None, task_id=
         logger.warning("review_fix: all %d reviewer(s) failed to produce a parseable response (%s).",
                        len(reviewers), _names)
         return {"status": "queue_for_retry", "reason": "all_reviewers_failed: %s" % _names,
-                "seats": [r["name"] for r in reviewers]}
+                "seats": [r["name"] for r in all_reviewers]}
 
     # Average confidence, the panel's verdict, and all critiques joined into one string.
     avg_conf, final_verdict = panel_verdict(votes, len(failed_reviewers))
-    critiques, reviews = _build_critique_reviews(votes)
+    critiques, reviews = _build_critique_reviews(filter_votes + votes)
+    for review in reviews[:len(filter_votes)]:
+        review["filter"] = True
+    reviews.extend({"reviewer": name, "verdict": None, "confidence": None,
+                    "critique": "Local filter produced no verdict.", "filter": True}
+                   for name in filter_failures)
 
     # If some reviewers were skipped, decide whether to proceed or queue.
     if final_verdict == "Retry":
@@ -4299,7 +4346,7 @@ def review_fix(repo_path, issue_body, proposed_fixes, force_cloud=None, task_id=
             "partial_votes": votes,
             "critique": critiques,
             "reviews": reviews,
-            "seats": [r["name"] for r in reviewers],
+            "seats": [r["name"] for r in all_reviewers],
         }
     if failed_reviewers:
         logger.warning(
@@ -5185,6 +5232,8 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
         # to the next untried cloud rung of the coding ladder after the pool has failed.
         local_first = (local_first or (llm_client.lm_pool_only(config) and not cloud_ok)
                        or not (requirements.exclude_models or requirements.pin_key or requirements.restrict))
+        if requirements.pin_key or requirements.restrict in ("cloud", "claude"):
+            local_first = False
         # Only pool-only mode changes: with it off the picker already chooses, so cloud_ok is moot.
         if cloud_ok and llm_client.lm_pool_only(config):
             local_first = False
@@ -5229,11 +5278,15 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
         # Frontier findings go to the local coder first; a miss (or an unusable
         # reply, which the caller's retry handles) falls through to the cloud.
         if local_first:
-            _local = llm_client.lm_complete("fix", prompt, "You are a master coder. Only return a JSON object.", config)
+            _local = llm_client.lm_complete("fix", prompt, "You are a master coder. Only return a JSON object.",
+                                            config, defer_local=True)
             if _local is not None:
                 if isinstance(used_model_out, dict):
-                    used_model_out.update(provider="lm", model="lm:coding")
-                logger.info("Fix generated by the LM pool (lm:coding); no cloud model used.")
+                    mapping = config.get("lm_llm_tasks")
+                    target = (mapping if isinstance(mapping, dict) else llm_client.DEFAULT_LM_TASKS)["fix"]
+                    used_model_out.update(provider="lm", model="lm:" + target,
+                                          key=llm_client._model_key("lm_pool", "", target))
+                logger.info("Fix generated by the LM pool; no cloud model used.")
                 return _local
         # Ask for the fix.
         _reply = call_llm(prompt, system_prompt="You are a master coder. Only return a JSON object.", task_id=task_id,
@@ -5244,7 +5297,8 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
         if isinstance(used_model_out, dict):
             logger.info("Fix generated by %s / %s.", used_model_out.get("provider"), used_model_out.get("model"))
         return _reply
-    except (llm_client.LlmHumanEscalationNeeded, llm_client.LLMCreditExhausted):
+    except (llm_client.LlmHumanEscalationNeeded, llm_client.LLMCreditExhausted,
+            llm_client.LmPoolUnavailable):
         # Typed control-flow signals from the picker must reach the fix loop's
         # dedicated handlers with their type intact. Wrapping them in a bare
         # Exception here erased LlmHumanEscalationNeeded's type, so the loop's
@@ -6409,6 +6463,7 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
         logger.info(f"{issue_id}: already being processed by another worker — skipping duplicate.")
         return False, "Already being processed"
     publication, publication_context = {}, {}
+    pending_review_fix = None
     publication_counted = False
     # Load settings; a GitHub token is required.
     try:
@@ -6436,10 +6491,34 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
         # --- Resume from awaiting_review ---
         processed = load_processed()
         issue_info = processed.get(issue_id, {})
+        if issue_info.get("status") == "processing" and issue_info.get("_processing_unfinished"):
+            def hold_interrupted(current):
+                """Do not automatically replay work whose previous process disappeared."""
+                rec = current.get(issue_id)
+                if rec and rec.get("status") == "processing" and rec.get("_processing_unfinished"):
+                    rec.update(status="awaiting_human", reason="Previous issue run was interrupted; "
+                               "a local dispatch may still be running.", timestamp=datetime.now().isoformat())
+                    rec.pop("_processing_unfinished", None)
+                    return True
+                return False
+
+            if update_processed(hold_interrupted):
+                logger.warning("%s: interrupted issue run held for human review", issue_id)
+                return False, "Previous run interrupted; a local dispatch may still be running"
+            return False, "Issue state changed while checking an interrupted run"
         # Was this issue reopened (by the operator or a recurrence)? If so, its
         # eventual close/resolve is tallied in the ReOpened buckets, and the flag
         # is carried into the terminal processed entry.
         was_reopened = bool(issue_info.get("reopened"))
+        if issue_info.get("status") == "awaiting_local":
+            last_attempt = issue_info.get("timestamp")
+            if last_attempt:
+                try:
+                    ts = datetime.fromisoformat(last_attempt)
+                    if (datetime.now() - ts).total_seconds() < max(1.0, float(config.get("lm_pool_poll_s", 15))):
+                        return False, "Waiting for eligible local capacity"
+                except (ValueError, TypeError):
+                    logger.warning("%s: invalid local retry timestamp or poll interval", issue_id)
         if issue_info.get("status") == "awaiting_review":
             last_attempt = issue_info.get("timestamp")
             if last_attempt:
@@ -6465,6 +6544,7 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
             prior = current.get(issue_id) or {}
             current[issue_id] = {
                 **prior, "status": "processing",
+                "_processing_unfinished": True,
                 "title": title or prior.get("title", ""),
                 "original_body": prior.get("original_body") or body,
                 "timestamp": stamp,
@@ -6707,6 +6787,7 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                     logger.debug("landed-fix pre-check skipped for %s: %s", issue_id, _pe)
 
             # Fix attempts: generate, apply, review and test, escalating between attempts.
+            previous_model_out = {}
             for attempt in range(1, max_attempts + 1):
                 try:
                     # Show progress for this attempt.
@@ -6719,7 +6800,7 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                     used_model_out = {}
 
                     # --- Resume from awaiting_review ---
-                    pending_fix = issue_info.get("pending_fix") if attempt == 1 and issue_info.get("status") == "awaiting_review" else None
+                    pending_fix = issue_info.get("pending_fix") if attempt == 1 and issue_info.get("status") in ("awaiting_review", "awaiting_local") else None
                     parse_feedback = {}
                     if pending_fix:
                         logger.info(f"Resuming from queued review for {issue_id} using saved fix.")
@@ -6732,6 +6813,7 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                             """A deleted record must not be restored by a stale resume."""
                             if issue_id in current:
                                 current[issue_id]["status"] = "processing"
+                                current[issue_id].pop("pending_fix", None)
 
                         update_processed(resume_review)
                         # Restore the model that built the queued fix, so a rejection still
@@ -6744,7 +6826,7 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                         fix_code = apply_ai_fix(path, _fix_body_for_coder(fix_body, fix_issue_text), error_context, task_id=issue_id, requirements=reqs, used_model_out=used_model_out,
                                                 retarget=(last_failure.get("kind") == "review_rejected"),
                                                 avoid_paths=sorted(modified_paths),
-                                                local_first=_frontier_rework_local(last_failure, used_model_out),
+                                                local_first=_frontier_rework_local(last_failure, previous_model_out),
                                                 cloud_ok=bool(attempt == max_attempts and max_attempts > 1
                                                               and config.get("fix_frontier_last_attempt", True)))
                         success_applied, fixes, confidence = parse_and_apply(
@@ -6753,6 +6835,7 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                             shown_text=used_model_out.get("shown_text"))
                     # Remember which model built this fix.
                     built_key = used_model_out.get("key")
+                    previous_model_out = dict(used_model_out)
                     # Every attempt's reply hash, so the failure log can flag a repeated reply.
                     _fail_state["prev"], _fail_state["cur"] = _fail_state.get("cur"), parse_feedback.get("last_raw_sha")
                     if isinstance(built_key, tuple) and built_key:
@@ -6893,8 +6976,17 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                         else:
                             # Show the review step and run the panel.
                             update_task_state(task_id=issue_id, task_name=f"Reviewing {issue_id}", action="start", stage="review")
+                            pending_review_fix = {"confidence": confidence, "fixes": fixes,
+                                                  "builder_key": list(built_key) if built_key else None}
                             review = review_fix(path, fix_body, fixes, task_id=issue_id, builder_key=built_key)
 
+                            if isinstance(review, dict) and review.get("status") == "awaiting_local":
+                                raise llm_client.LmPoolDeferred(review.get("reason") or "Waiting for eligible local capacity")
+                            if isinstance(review, dict) and review.get("status") == "dispatch_outcome_unknown":
+                                raise llm_client.LmPoolDispatchUnknown(review.get("reason") or "Local dispatch outcome unknown")
+                            if isinstance(review, dict) and review.get("status") == "local_unavailable":
+                                raise llm_client.LmPoolUnavailable(review.get("reason") or "Local pool unavailable")
+                            pending_review_fix = None
                             # --- Handle Queue for Retry ---
                             if isinstance(review, dict) and review.get("status") == "queue_for_retry":
                                 _q_reason = review.get("reason") or "reviewers unavailable"
@@ -7067,8 +7159,8 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                     try:
                         issue.create_comment(
                             "🧑‍⚖️ **AppBuilder — held for human review**\n\nNo configured model currently "
-                            "meets this fix's requirements (checked every available tier), so no fix "
-                            "attempt was made. A human should review.")
+                            "meets the current fix attempt's requirements. Earlier attempts may have "
+                            "run; a human should review.")
                         issue.add_to_labels("ab-needs-human")
                     except Exception as ce:  # noqa: BLE001
                         logger.warning(f"human-review note failed for {issue_id}: {ce}")
@@ -7092,6 +7184,8 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                 # Other errors: stop if no LLM providers exist at all.
                 except ProcessedStoreError:
                     # A storage failure cannot be repaired by another LLM attempt.
+                    raise
+                except llm_client.LmPoolUnavailable:
                     raise
                 except Exception as inner_e:
                     if "No LLM providers" in str(inner_e):
@@ -7486,6 +7580,37 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
             update_task_state(task_id=issue_id, action="end")
             return True, f"Fixed via {commit_type}"
 
+    except llm_client.LmPoolUnavailable as e:
+        deferred = isinstance(e, llm_client.LmPoolDeferred)
+        stamp = datetime.now().isoformat()
+        reason = str(e)
+
+        def record_local_wait(current):
+            """Keep queued edits and release an automatic retry charge for capacity waits."""
+            rec = current.get(issue_id)
+            if rec is None:
+                return
+            if deferred and rec.get("_auto_retry_in_flight"):
+                rec["auto_retries"] = max(0, int(rec.get("auto_retries") or 0) - 1)
+            rec.pop("_auto_retry_in_flight", None)
+            rec.pop("_processing_unfinished", None)
+            rec.update(status="awaiting_local" if deferred else "awaiting_human",
+                       reason=reason, timestamp=stamp)
+            if pending_review_fix is not None:
+                rec["pending_fix"] = pending_review_fix
+            return True
+
+        try:
+            saved = update_processed(record_local_wait)
+            update_task_state(task_id=issue_id, action="end")
+        except ProcessedStoreError as store_error:
+            logger.error("%s: failed to persist local wait: %s", issue_id, store_error)
+            return False, f"History persistence failed: {store_error}"
+        if not saved:
+            logger.warning("%s: local wait not saved because the issue record was removed", issue_id)
+            return False, "Issue record removed while processing"
+        logger.warning("%s: %s", issue_id, e)
+        return False, str(e)
     except ProcessedStoreError as e:
         message = (f"Published {_fix_publication_outcome(publication)}; History persistence failed: {e}"
                    if publication else f"History persistence failed (external actions may have completed): {e}")

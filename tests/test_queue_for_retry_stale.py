@@ -21,6 +21,15 @@ import sys
 from pr_review_retry import is_queued_for_retry_stale
 
 
+def test_local_capacity_wait_retries_without_spending_review_retry_budget():
+    for seat in ("panel_status", "panel2_status"):
+        rec = {"head": "abc", seat: "awaiting_local", "queue_retry_count": 100}
+        assert is_queued_for_retry_stale(rec, "abc")
+        assert not is_queued_for_retry_stale(rec, "new")
+        rec[seat] = "dispatch_outcome_unknown"
+        assert not is_queued_for_retry_stale(rec, "abc")
+
+
 def _check(label, condition):
     status = "PASS" if condition else "FAIL"
     print(f"  [{status}] {label}")
