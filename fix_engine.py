@@ -6813,6 +6813,7 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                             """A deleted record must not be restored by a stale resume."""
                             if issue_id in current:
                                 current[issue_id]["status"] = "processing"
+                                current[issue_id].pop("pending_fix", None)
 
                         update_processed(resume_review)
                         # Restore the model that built the queued fix, so a rejection still

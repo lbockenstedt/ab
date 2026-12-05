@@ -641,6 +641,17 @@ def test_issue_capacity_wait_preserves_fix_and_resumes_review(monkeypatch):
     record = records["o/r:1"]
     assert record["status"] == "awaiting_local" and record["auto_retries"] == 0
     assert record["pending_fix"]["fixes"] == {"a.py": "x"}
+    import llm_client
+    record["timestamp"] = (datetime.now() - timedelta(minutes=1)).isoformat()
+
+    def defer_triage(*args):
+        raise llm_client.LmPoolDeferred("waiting")
+
+    monkeypatch.setattr(fix_engine, "analyze_issue", defer_triage)
+    fix_engine.process_single_issue("o/r", 1)
+    record = records["o/r:1"]
+    assert record["pending_fix"]["fixes"] == {"a.py": "x"}
+    monkeypatch.setattr(fix_engine, "analyze_issue", lambda *_: (True, ""))
     record["timestamp"] = (datetime.now() - timedelta(minutes=1)).isoformat()
     monkeypatch.setattr(fix_engine, "review_fix", lambda *a, **kw: {
         "status": "dispatch_outcome_unknown", "reason": "unknown"})
@@ -649,6 +660,24 @@ def test_issue_capacity_wait_preserves_fix_and_resumes_review(monkeypatch):
     record = records["o/r:1"]
     assert record["status"] == "awaiting_human"
     assert record["pending_fix"]["fixes"] == {"a.py": "x"}
+
+    record["status"] = "awaiting_local"
+    record["timestamp"] = (datetime.now() - timedelta(minutes=1)).isoformat()
+    monkeypatch.setattr(fix_engine, "review_fix", lambda *a, **kw: {
+        "verdict": "Reject", "confidence": 0.9, "critique": "incorrect"})
+
+    def defer_generation(*args, **kwargs):
+        calls.append("deferred")
+        raise llm_client.LmPoolDeferred("waiting")
+
+    monkeypatch.setattr(fix_engine, "apply_ai_fix", defer_generation)
+    fix_engine.process_single_issue("o/r", 1)
+    assert calls == ["generate", "deferred"]
+    assert records["o/r:1"]["status"] == "awaiting_local"
+    assert "pending_fix" not in records["o/r:1"]
+    records["o/r:1"]["timestamp"] = (datetime.now() - timedelta(minutes=1)).isoformat()
+    fix_engine.process_single_issue("o/r", 1)
+    assert calls == ["generate", "deferred", "deferred"]
 
 
 @pytest.mark.parametrize("error,status", [
