@@ -40,6 +40,24 @@ def test_after_the_cap_it_goes_to_a_human_once():
     assert workers.failed_retry_decision(_rec(), {"failed_retry_max": 0}, NOW) == "wait"
 
 
+def test_known_fix_failures_retry_without_recurrence_but_handoffs_do_not():
+    for kind in ("no_json", "no_edits", "edit_anchor_miss", "review_rejected", "held_no_model"):
+        rec = _rec(last_recurrence_at=None, failure_kind=kind)
+        assert workers.failed_retry_decision(rec, CFG, NOW) == "retry"
+        assert workers.failed_retry_decision(dict(rec, auto_retries=2), CFG, NOW) == "needs_human"
+        assert workers.failed_retry_decision(dict(rec, needs_human_at="x"), CFG, NOW) == "wait"
+        assert workers.failed_retry_decision(rec, {"failed_retry_max": 0}, NOW) == "wait"
+        assert workers.failed_retry_decision(dict(rec, status="non-actionable"), CFG, NOW) == "wait"
+    assert workers.failed_retry_decision(_rec(last_recurrence_at=None, failure_kind="error"), CFG, NOW) == "wait"
+
+
+def test_local_issue_routing_is_not_blocked_by_cloud_cooldowns():
+    assert workers._can_attempt_local_issue({})
+    assert workers._can_attempt_local_issue({"lm_llm_tasks": {"fix": "coding"}})
+    assert not workers._can_attempt_local_issue({"lm_llm_tasks": {}})
+    assert not workers._can_attempt_local_issue({"lm_pool_only": False})
+
+
 class _Issue:
     def __init__(self):
         self.labels, self.comments = [], []

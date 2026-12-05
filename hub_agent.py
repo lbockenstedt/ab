@@ -476,12 +476,13 @@ class HubAgentClient:
                 fut.set_exception(RuntimeError("agent shutting down"))
         self._pending.clear()
 
-    def request_sync(self, req_type: str, data: Optional[dict] = None, timeout: float = 20.0) -> Optional[dict]:
+    def request_sync(self, req_type: str, data: Optional[dict] = None, timeout: float = 20.0,
+                     report_failure: bool = False) -> Optional[dict]:
         """Thread-safe request. Returns the result dict, or None if the agent
         is not approved/connected (callers treat None as "skip, not 401")."""
         # Not running or not approved: skip.
         if not self.loop or not self._approved:
-            return None
+            return {"status": "ERROR", "code": "no_hub"} if report_failure else None
         # Run the async request on the agent's loop and wait for it.
         try:
             coro = self.request(req_type, data or {}, timeout)
@@ -489,7 +490,7 @@ class HubAgentClient:
             return future.result(timeout=timeout + 5)
         except Exception as e:
             logger.warning("Hub request '%s' failed: %s", req_type, e)
-            return None
+            return {"status": "ERROR", "code": "dispatch_outcome_unknown"} if report_failure else None
 
     async def request(self, req_type: str, data: dict, timeout: float = 20.0) -> dict:
         """Send a signed HUB_REQUEST and await the correlated HUB_RESPONSE."""

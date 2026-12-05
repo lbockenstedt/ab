@@ -27,7 +27,7 @@ _FIX_NAMES = {
     "_lm_review_filters",
     "_build_critique_reviews",
     "_ladder_result",
-    "_run_review_ladder",
+    "_run_review_filters", "_run_review_ladder",
     "_frontier_rework_local",
 }
 
@@ -334,10 +334,60 @@ def test_frontier_findings_go_to_the_local_coder_first(ns):
     assert f(frontier, {}) is True
     # Already written by the local coder: the next try climbs to the cloud.
     assert f(frontier, {"provider": "lm"}) is False
+    assert f(frontier, {"key": ("lm_pool", "", "coding")}) is False
     # A local filter seat rejected it, or it failed for another reason.
     assert f({"kind": "review_rejected", "stage": "filter"}, {}) is False
     assert f({"kind": "qa_failed"}, {}) is False
     assert f({}, None) is False
+
+
+@pytest.mark.parametrize("provider,expected", [("lm", False), ("copilot", True)])
+def test_issue_retry_remembers_frontier_builder(monkeypatch, provider, expected):
+    """Frontier feedback goes to the local coder only when a cloud coder wrote the fix."""
+    import contextlib
+    import main  # noqa: F401
+    import fix_engine
+    import llm_client
+
+    issue = types.SimpleNamespace(title="bug", body="bug", create_comment=lambda *_: None,
+                                  add_to_labels=lambda *_: None)
+    repo = types.SimpleNamespace(clone_url="https://example.invalid/repo",
+                                 get_issue=lambda _: issue)
+    fake_git = types.SimpleNamespace(reset=lambda *a: None, clean=lambda *a: None)
+    cloned = types.SimpleNamespace(
+        git=fake_git, remotes=types.SimpleNamespace(origin=types.SimpleNamespace(set_url=lambda *_: None)),
+        config_writer=lambda: contextlib.nullcontext(types.SimpleNamespace(set_value=lambda *a: None)))
+    monkeypatch.setattr(fix_engine, "_claim_issue", lambda *_: True)
+    monkeypatch.setattr(fix_engine, "_release_issue", lambda *_: None)
+    monkeypatch.setattr(fix_engine, "recompute_issue_counters", lambda: None)
+    monkeypatch.setattr(fix_engine, "load_config", lambda: {"GITHUB_TOKEN": "test"})
+    monkeypatch.setattr(fix_engine, "Github", lambda *_: types.SimpleNamespace(get_repo=lambda *_: repo))
+    monkeypatch.setattr(fix_engine.git.Repo, "clone_from", lambda *a, **k: cloned)
+    monkeypatch.setattr(fix_engine, "integration_branch", lambda *a: ("dev", "test"))
+    monkeypatch.setattr(fix_engine, "load_processed", lambda: {})
+    monkeypatch.setattr(fix_engine, "update_processed", lambda fn: fn({}))
+    monkeypatch.setattr(fix_engine, "update_task_state", lambda **kw: None)
+    monkeypatch.setattr(fix_engine, "analyze_issue", lambda *_: (True, ""))
+    monkeypatch.setattr(fix_engine, "_notify_bug_in_progress", lambda *_: None)
+    monkeypatch.setattr(fix_engine, "_bug_report_fix_context", lambda *_: "")
+    monkeypatch.setattr(fix_engine, "_module_log_fix_context", lambda *_: "")
+    monkeypatch.setattr(fix_engine, "_should_precheck_landed_fix", lambda *_: False)
+    monkeypatch.setattr(fix_engine, "fleet_gate", lambda *a: "")
+    monkeypatch.setattr(fix_engine, "parse_and_apply", lambda *a, **kw: (True, {"a.py": "x"}, 0.9))
+    monkeypatch.setattr(fix_engine, "review_fix", lambda *a, **kw: {
+        "verdict": "Reject", "confidence": 0.7, "critique": "bug", "ladder_stage": "frontier"})
+    calls = []
+
+    def generate(*args, **kwargs):
+        calls.append(kwargs["local_first"])
+        if len(calls) == 1:
+            kwargs["used_model_out"].update(provider=provider, key=(provider, "", "coding"))
+            return "{}"
+        raise llm_client.LlmHumanEscalationNeeded("test stop")
+
+    monkeypatch.setattr(fix_engine, "apply_ai_fix", generate)
+    fix_engine.process_single_issue("o/r", 1)
+    assert calls == [False, expected]
 
 
 def test_apply_ai_fix_tries_lm_before_the_cloud_when_local_first():
@@ -360,3 +410,251 @@ def test_settings_override_the_policy_frontier_and_bar(ns):
     assert ns["_review_policy"]({})["frontier"]["anthropic_author"] == "gpt-5.6-sol"
     ladder = ns["_review_ladder"]({"REVIEW_PASS_CONFIDENCE": "0.5"})
     assert ladder["pass_confidence"] == 0.9
+
+
+@pytest.mark.parametrize("local_vote,cloud_vote,expected,calls", [
+    ("Reject", "Approve", "Reject", ["lm:review"]),
+    ("Approve", "Reject", "Reject", ["lm:review", "cloud"]),
+    ("Approve", "Approve", "Approve", ["lm:review", "cloud"]),
+    (None, "Approve", "Approve", ["lm:review", "cloud"]),
+    ("Approve", None, "queue_for_retry", ["lm:review", "cloud"]),
+])
+def test_fallback_review_uses_local_filter_without_counting_its_vote(
+        monkeypatch, local_vote, cloud_vote, expected, calls):
+    """A local filter can reject, but cannot influence the fallback panel's decision."""
+    import main  # noqa: F401
+    import fix_engine
+
+    cloud = {"key": ("cloud", "", "model"), "provider": "cloud", "model": "cloud"}
+    monkeypatch.setattr(fix_engine, "load_config", lambda: {"lm_llm_tasks": {"review": "custom"}})
+    monkeypatch.setattr(fix_engine, "_review_ladder", lambda *a, **k: None)
+    monkeypatch.setattr(fix_engine, "_select_review_panel", lambda *a, **k: [cloud])
+    monkeypatch.setattr(fix_engine, "_progress", lambda *a, **k: None)
+    monkeypatch.setattr(fix_engine, "reviewer_prompt", lambda *a: "review")
+    seen = []
+
+    def vote(reviewer, *args, **kwargs):
+        candidate = reviewer["candidate"]
+        model = candidate["model"]
+        seen.append(model)
+        verdict = local_vote if model == "lm:review" else cloud_vote
+        if model == "lm:review":
+            assert candidate["lm_task"] == "custom"
+            assert kwargs["allow_fallback"] is False
+        if verdict is None:
+            return None, reviewer["name"]
+        return {"reviewer": reviewer["name"], "verdict": verdict,
+                "confidence": 0.95 if verdict == "Approve" else 0.7}, None
+
+    monkeypatch.setattr(fix_engine, "_reviewer_vote", vote)
+    result = fix_engine.review_fix(None, "issue", {}, diff_override="diff")
+    assert result.get("verdict", result.get("status")) == expected
+    assert seen == calls
+    if seen[-1] == "cloud" and cloud_vote is not None:
+        import app_state
+        import pr_review
+        assert len(result["reviews"]) == 2
+        assert any(r["reviewer"] == fix_engine._reviewer_name(cloud) for r in result["reviews"])
+        assert result["confidence"] == (0.95 if cloud_vote == "Approve" else 0.7)
+        assert "lm:review" in "\n".join(pr_review._render_panel(result))
+        assert app_state._panel_dissent_stats(result) == (
+            0 if cloud_vote == "Approve" else 1, 1, result["confidence"], 0)
+    if cloud_vote is None:
+        assert len(result["seats"]) == 2
+
+
+def test_fallback_without_frontier_does_not_run_local_as_a_panel(monkeypatch):
+    """A local approval cannot fill an absent allowlisted panel."""
+    import main  # noqa: F401
+    import fix_engine
+
+    monkeypatch.setattr(fix_engine, "load_config", lambda: {})
+    monkeypatch.setattr(fix_engine, "_review_ladder", lambda *a, **k: None)
+    monkeypatch.setattr(fix_engine, "_select_review_panel", lambda *a, **k: [])
+    monkeypatch.setattr(fix_engine, "_panel_allowlist", lambda *a: ["frontier"])
+    result = fix_engine.review_fix(None, "issue", {}, diff_override="diff")
+    assert result["status"] == "queue_for_retry"
+
+
+def test_custom_local_review_mapping_reaches_hub(monkeypatch):
+    """A configured review task is sent to the hub without remapping it."""
+    import main  # noqa: F401
+    import fix_engine
+    import llm_client
+
+    sent = []
+    monkeypatch.setattr(fix_engine, "load_config", lambda: {})
+    monkeypatch.setattr(llm_client, "_lm_hub_request", lambda task, prompt: (
+        sent.append(task) or {"status": "SUCCESS", "text": "ok"}))
+    seat = fix_engine._lm_review_filters({"lm_llm_tasks": {"review": "custom"}})[0]
+    assert fix_engine._run_reviewer_turn("prompt", "system", seat, None, None, None) == "ok"
+    assert sent == ["custom"]
+
+
+def test_ladder_disabled_does_not_add_local_filters(monkeypatch):
+    """The ladder switch leaves the existing fallback panel unchanged."""
+    import main  # noqa: F401
+    import fix_engine
+
+    cloud = {"key": ("cloud", "", "model"), "provider": "cloud", "model": "cloud"}
+    monkeypatch.setattr(fix_engine, "load_config", lambda: {"REVIEW_MODEL_LADDER": False})
+    monkeypatch.setattr(fix_engine, "_review_ladder", lambda *a, **k: None)
+    monkeypatch.setattr(fix_engine, "_select_review_panel", lambda *a, **k: [cloud])
+    monkeypatch.setattr(fix_engine, "_lm_review_filters", lambda *a: pytest.fail("unexpected local filter"))
+    monkeypatch.setattr(fix_engine, "_progress", lambda *a, **k: None)
+    monkeypatch.setattr(fix_engine, "reviewer_prompt", lambda *a: "review")
+    monkeypatch.setattr(fix_engine, "_reviewer_vote", lambda *a, **k: (
+        {"reviewer": "cloud", "verdict": "Approve", "confidence": 0.95}, None))
+    assert fix_engine.review_fix(None, "issue", {}, diff_override="diff")["verdict"] == "Approve"
+
+
+@pytest.mark.parametrize("error,status", [
+    ("LmPoolDeferred", "awaiting_local"),
+    ("LmPoolDispatchUnknown", "dispatch_outcome_unknown"),
+    ("LmPoolUnavailable", "local_unavailable"),
+])
+def test_local_review_control_signal_stops_before_frontier(monkeypatch, error, status):
+    import main  # noqa: F401
+    import fix_engine
+    import llm_client
+
+    cloud = {"key": ("cloud", "", "model"), "provider": "cloud", "model": "cloud"}
+    monkeypatch.setattr(fix_engine, "load_config", lambda: {"lm_llm_tasks": {"review": "review"}})
+    monkeypatch.setattr(fix_engine, "_review_ladder", lambda *a, **k: None)
+    monkeypatch.setattr(fix_engine, "_select_review_panel", lambda *a, **k: [cloud])
+    monkeypatch.setattr(fix_engine, "_progress", lambda *a, **k: None)
+    monkeypatch.setattr(fix_engine, "reviewer_prompt", lambda *a: "review")
+    seen = []
+
+    def vote(reviewer, *args, **kwargs):
+        seen.append(reviewer["candidate"]["provider"])
+        raise getattr(llm_client, error)("local request")
+
+    monkeypatch.setattr(fix_engine, "_reviewer_vote", vote)
+    assert fix_engine.review_fix(None, "issue", {}, diff_override="diff")["status"] == status
+    assert seen == ["lm"]
+
+
+@pytest.mark.parametrize("error", ["LmPoolDeferred", "LmPoolDispatchUnknown", "LmPoolUnavailable"])
+def test_reviewer_does_not_retry_local_control_signal(monkeypatch, error):
+    import main  # noqa: F401
+    import fix_engine
+    import llm_client
+
+    calls = []
+
+    def run(*args, **kwargs):
+        calls.append(True)
+        raise getattr(llm_client, error)("local request")
+
+    monkeypatch.setattr(fix_engine, "_run_reviewer_turn", run)
+    with pytest.raises(getattr(llm_client, error)):
+        fix_engine._reviewer_vote({"name": "local", "candidate": {"provider": "lm"}},
+                                  "prompt", None, None, None, None, {}, allow_fallback=False)
+    assert len(calls) == 1
+
+
+def test_issue_capacity_wait_preserves_fix_and_resumes_review(monkeypatch):
+    import contextlib
+    from datetime import datetime, timedelta
+    import main  # noqa: F401
+    import fix_engine
+
+    issue = types.SimpleNamespace(title="bug", body="bug", create_comment=lambda *_: None)
+    repo = types.SimpleNamespace(clone_url="https://example.invalid/repo", get_issue=lambda _: issue)
+    fake_git = types.SimpleNamespace(reset=lambda *a: None, clean=lambda *a: None)
+    cloned = types.SimpleNamespace(
+        git=fake_git, remotes=types.SimpleNamespace(origin=types.SimpleNamespace(set_url=lambda *_: None)),
+        config_writer=lambda: contextlib.nullcontext(types.SimpleNamespace(set_value=lambda *a: None)))
+    records = {"o/r:1": {"status": "failed", "auto_retries": 1, "_auto_retry_in_flight": True}}
+    monkeypatch.setattr(fix_engine, "_claim_issue", lambda *_: True)
+    monkeypatch.setattr(fix_engine, "_release_issue", lambda *_: None)
+    monkeypatch.setattr(fix_engine, "recompute_issue_counters", lambda: None)
+    monkeypatch.setattr(fix_engine, "load_config", lambda: {"GITHUB_TOKEN": "test"})
+    monkeypatch.setattr(fix_engine, "Github", lambda *_: types.SimpleNamespace(get_repo=lambda *_: repo))
+    monkeypatch.setattr(fix_engine.git.Repo, "clone_from", lambda *a, **k: cloned)
+    monkeypatch.setattr(fix_engine, "integration_branch", lambda *a: ("dev", "test"))
+    monkeypatch.setattr(fix_engine, "load_processed", lambda: records)
+    monkeypatch.setattr(fix_engine, "update_processed", lambda fn: fn(records))
+    monkeypatch.setattr(fix_engine, "update_task_state", lambda **kw: None)
+    monkeypatch.setattr(fix_engine, "analyze_issue", lambda *_: (True, ""))
+    monkeypatch.setattr(fix_engine, "_notify_bug_in_progress", lambda *_: None)
+    monkeypatch.setattr(fix_engine, "_bug_report_fix_context", lambda *_: "")
+    monkeypatch.setattr(fix_engine, "_module_log_fix_context", lambda *_: "")
+    monkeypatch.setattr(fix_engine, "_should_precheck_landed_fix", lambda *_: False)
+    monkeypatch.setattr(fix_engine, "fleet_gate", lambda *a: "")
+    monkeypatch.setattr(fix_engine, "parse_and_apply", lambda *a, **kw: (True, {"a.py": "x"}, 0.9))
+    calls = []
+
+    def generate(*args, **kwargs):
+        calls.append("generate")
+        kwargs["used_model_out"]["key"] = ("lm_pool", "", "coding")
+        return "{}"
+
+    monkeypatch.setattr(fix_engine, "apply_ai_fix", generate)
+    monkeypatch.setattr(fix_engine, "review_fix", lambda *a, **kw: {
+        "status": "awaiting_local", "reason": "waiting"})
+    fix_engine.process_single_issue("o/r", 1)
+    record = records["o/r:1"]
+    assert record["status"] == "awaiting_local" and record["auto_retries"] == 0
+    assert record["pending_fix"]["fixes"] == {"a.py": "x"}
+    record["timestamp"] = (datetime.now() - timedelta(minutes=1)).isoformat()
+    monkeypatch.setattr(fix_engine, "review_fix", lambda *a, **kw: {
+        "status": "dispatch_outcome_unknown", "reason": "unknown"})
+    fix_engine.process_single_issue("o/r", 1)
+    assert calls == ["generate"]
+    record = records["o/r:1"]
+    assert record["status"] == "awaiting_human"
+    assert record["pending_fix"]["fixes"] == {"a.py": "x"}
+
+
+@pytest.mark.parametrize("error,status", [
+    ("LmPoolDeferred", "awaiting_local"),
+    ("LmPoolDispatchUnknown", "awaiting_human"),
+    ("LmPoolUnavailable", "awaiting_human"),
+])
+def test_issue_triage_local_signal_is_persisted_without_a_fix_attempt(monkeypatch, error, status):
+    import main  # noqa: F401
+    import fix_engine
+    import llm_client
+
+    issue = types.SimpleNamespace(title="bug", body="bug")
+    repo = types.SimpleNamespace(get_issue=lambda _: issue)
+    records = {"o/r:1": {"status": "failed", "auto_retries": 1, "_auto_retry_in_flight": True}}
+    monkeypatch.setattr(fix_engine, "_claim_issue", lambda *_: True)
+    monkeypatch.setattr(fix_engine, "_release_issue", lambda *_: None)
+    monkeypatch.setattr(fix_engine, "recompute_issue_counters", lambda: None)
+    monkeypatch.setattr(fix_engine, "load_config", lambda: {"GITHUB_TOKEN": "test"})
+    monkeypatch.setattr(fix_engine, "Github", lambda *_: types.SimpleNamespace(get_repo=lambda *_: repo))
+    monkeypatch.setattr(fix_engine, "load_processed", lambda: records)
+    monkeypatch.setattr(fix_engine, "update_processed", lambda fn: fn(records))
+    monkeypatch.setattr(fix_engine, "update_task_state", lambda **kw: None)
+
+    def stop(*args, **kwargs):
+        raise getattr(llm_client, error)("local request")
+
+    monkeypatch.setattr(fix_engine, "call_llm", stop)
+    issue.get_comments = lambda: []
+    fix_engine.process_single_issue("o/r", 1)
+    record = records["o/r:1"]
+    assert record["status"] == status
+    assert record["auto_retries"] == (0 if status == "awaiting_local" else 1)
+
+
+def test_interrupted_issue_run_is_held_without_redispatch(monkeypatch):
+    import main  # noqa: F401
+    import fix_engine
+
+    issue = types.SimpleNamespace(title="bug", body="bug")
+    repo = types.SimpleNamespace(get_issue=lambda _: issue)
+    records = {"o/r:1": {"status": "processing", "_processing_unfinished": True}}
+    monkeypatch.setattr(fix_engine, "_claim_issue", lambda *_: True)
+    monkeypatch.setattr(fix_engine, "_release_issue", lambda *_: None)
+    monkeypatch.setattr(fix_engine, "recompute_issue_counters", lambda: None)
+    monkeypatch.setattr(fix_engine, "load_config", lambda: {"GITHUB_TOKEN": "test"})
+    monkeypatch.setattr(fix_engine, "Github", lambda *_: types.SimpleNamespace(get_repo=lambda *_: repo))
+    monkeypatch.setattr(fix_engine, "load_processed", lambda: records)
+    monkeypatch.setattr(fix_engine, "update_processed", lambda fn: fn(records))
+    monkeypatch.setattr(fix_engine, "analyze_issue", lambda *_: pytest.fail("unexpected redispatch"))
+    assert fix_engine.process_single_issue("o/r", 1)[0] is False
+    assert records["o/r:1"]["status"] == "awaiting_human"

@@ -4,6 +4,7 @@ import sys
 import time as _time
 import types
 from pathlib import Path
+from unittest.mock import patch
 
 
 def _load(client):
@@ -11,16 +12,20 @@ def _load(client):
     src = Path(__file__).resolve().parents[1].joinpath("llm_client.py").read_text(encoding="utf-8")
     segs = [ast.get_source_segment(src, n) for n in ast.parse(src).body
             if (isinstance(n, ast.FunctionDef) and n.name in ("lm_complete", "_lm_hub_request", "_lm_try", "lm_pool_only", "_fit_lm_prompt"))
-            or (isinstance(n, ast.ClassDef) and n.name == "LmPoolUnavailable")
+            or (isinstance(n, ast.ClassDef) and n.name in ("LmPoolUnavailable", "LmPoolDeferred", "LmPoolDispatchUnknown"))
             or (isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") in
                 ("LM_COMPLETE_TIMEOUT_S", "DEFAULT_LM_TASKS", "LM_PROMPT_MAX_BYTES"))]
     workers = types.ModuleType("workers")
     workers._get_hub_agent_client = lambda: client
-    sys.modules["workers"] = workers
     ns = {"logger": types.SimpleNamespace(info=lambda *a, **k: None),
           "time": types.SimpleNamespace(monotonic=_time.monotonic, sleep=lambda s: None)}
     exec("\n".join(segs), ns)
-    return ns["lm_complete"], ns
+
+    def run(*args, **kwargs):
+        with patch.dict(sys.modules, {"workers": workers}):
+            return ns["lm_complete"](*args, **kwargs)
+
+    return run, ns
 
 
 class _Client:
@@ -28,7 +33,7 @@ class _Client:
     def __init__(self, reply):
         self.reply, self.sent = reply, []
 
-    def request_sync(self, kind, data, timeout):
+    def request_sync(self, kind, data, timeout, report_failure=False):
         """Return the canned reply."""
         self.sent.append((kind, data))
         return self.reply
@@ -80,7 +85,7 @@ def test_busy_pool_is_retried_on_the_poll_interval_until_a_worker_frees():
     replies = [{"status": "ERROR", "code": "no_capacity"}] * 2 + [{"status": "SUCCESS", "text": "done"}]
 
     class _Seq(_Client):
-        def request_sync(self, kind, data, timeout):
+        def request_sync(self, kind, data, timeout, report_failure=False):
             self.sent.append((kind, data))
             return replies[len(self.sent) - 1]
 
@@ -91,3 +96,85 @@ def test_busy_pool_is_retried_on_the_poll_interval_until_a_worker_frees():
         ns["time"].sleep = sleeps.append
         assert fn("log_review", "p", "", cfg) == "done"
         assert sleeps == [wait, wait] and len(client.sent) == 3
+
+
+def test_dispatch_outcome_unknown_raises_immediately_no_retry():
+    """The direct call raises on an ambiguous dispatch without retrying or falling through."""
+    import pytest
+    replies = [{"status": "ERROR", "code": "dispatch_outcome_unknown"},
+                {"status": "ERROR", "code": "dispatch_outcome_unknown"},
+                {"status": "SUCCESS", "text": "should_not_reach"}]
+
+    class _Seq(_Client):
+        def request_sync(self, kind, data, timeout, report_failure=False):
+            self.sent.append((kind, data))
+            return replies[len(self.sent) - 1]
+
+    for pool_only in (True, False):
+        client = _Seq(None)
+        fn, ns = _load(client)
+        sleeps = []
+        ns["time"].sleep = sleeps.append
+        cfg = {"lm_pool_wait_s": 3600, "lm_pool_poll_s": 15, "lm_pool_only": pool_only}
+        with pytest.raises(ns["LmPoolDispatchUnknown"]):
+            fn("identify_files", "p", "", cfg)
+        # Exactly one request: the initial attempt that raised.
+        assert len(client.sent) == 1, f"pool_only={pool_only} should make exactly 1 request"
+        assert len(sleeps) == 0, f"pool_only={pool_only} should not sleep"
+
+
+def test_capacity_wait_can_be_deferred_without_sleeping_or_falling_back():
+    import pytest
+    for reply in ({"status": "ERROR", "code": "no_capacity"},
+                  {"status": "ERROR", "code": "no_hub"}):
+        client = _Client(reply)
+        fn, ns = _load(client)
+        with pytest.raises(ns["LmPoolDeferred"]):
+            fn("fix", "p", "", {}, defer_local=True)
+        assert len(client.sent) == 1
+
+
+def test_missing_reply_is_unknown_not_replayed():
+    import pytest
+    client = _Client(None)
+    fn, ns = _load(client)
+    with pytest.raises(ns["LmPoolDispatchUnknown"]):
+        fn("fix", "p", "", {"lm_pool_only": False})
+    assert len(client.sent) == 1
+
+
+def test_hub_client_distinguishes_not_ready_from_uncertain_dispatch(monkeypatch):
+    import hub_agent
+
+    client = hub_agent.HubAgentClient.__new__(hub_agent.HubAgentClient)
+    client.loop, client._approved = None, False
+    assert client.request_sync("LLM_COMPLETE", report_failure=True)["code"] == "no_hub"
+    assert client.request_sync("LLM_COMPLETE") is None
+    client.loop, client._approved = object(), True
+
+    def fail(coro, loop):
+        coro.close()
+        raise TimeoutError("no response")
+
+    monkeypatch.setattr(hub_agent.asyncio, "run_coroutine_threadsafe", fail)
+    assert client.request_sync("LLM_COMPLETE", report_failure=True)["code"] == "dispatch_outcome_unknown"
+    assert client.request_sync("LLM_COMPLETE") is None
+
+
+def test_unknown_pool_dispatch_cannot_fall_through_picker(monkeypatch):
+    import pytest
+    import main  # noqa: F401
+    import llm_client
+
+    calls = []
+
+    def dispatch(*args, **kwargs):
+        calls.append(True)
+        raise llm_client.LmPoolDispatchUnknown("unknown")
+
+    monkeypatch.setattr(llm_client, "_call_provider_timed", dispatch)
+    candidate = {"provider": "lm_pool", "model": "coding", "base_url": "", "api_key": "",
+                 "key": ("lm_pool", "", "coding")}
+    with pytest.raises(llm_client.LmPoolDispatchUnknown):
+        llm_client._try_candidate(candidate, [], None, False, None, {})
+    assert len(calls) == 1

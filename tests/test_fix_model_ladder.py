@@ -186,6 +186,69 @@ def test_failed_endpoints_are_reported_by_llm_client_and_replayed_by_fix_engine(
     assert fix_src.count('"failed_keys"') >= 1
 
 
+@pytest.mark.parametrize("mapping,target", [(None, "coding"), ({"fix": "custom"}, "custom")])
+def test_local_builder_identity_excludes_the_actual_pool_task(monkeypatch, tmp_path, mapping, target):
+    """A local fix records the mapped task's model key for retry and review."""
+    import main  # noqa: F401
+    import fix_engine
+    import llm_client
+
+    config = {} if mapping is None else {"lm_llm_tasks": mapping}
+    monkeypatch.setattr(fix_engine, "load_config", lambda: config)
+    monkeypatch.setattr(fix_engine, "_ladder_exclusions", lambda *a: None)
+    monkeypatch.setattr(fix_engine, "_fix_model_exclusions", lambda *a: ())
+    monkeypatch.setattr(llm_client, "lm_complete", lambda *a, **k: '{"confidence": 0.9, "edits": []}')
+    used = {}
+    fix_engine.apply_ai_fix(str(tmp_path), "bug", files_override=["missing.py"], used_model_out=used)
+    assert used["key"] == ("lm_pool", "", target)
+    assert used["model"] == "lm:" + target
+
+
+def test_diagnostic_retry_can_leave_exhausted_local_stage(monkeypatch, tmp_path):
+    """The final permitted cloud attempt is not barred by a used-up local-only stage."""
+    import main  # noqa: F401
+    import fix_engine
+    import llm_client
+    from model_selection import LlmRequirements
+
+    pool = {"key": ("lm_pool", "", "coding"), "model": "coding"}
+    cloud = {"key": ("copilot", "", "claude-opus-5.5"), "model": "claude-opus-5.5"}
+    monkeypatch.setattr(fix_engine, "load_config", lambda: {
+        "lm_pool_only": True, "diagnostic_fix_models": ["coding"]})
+    monkeypatch.setattr(llm_client, "_enumerate_candidates", lambda config: [pool, cloud])
+    monkeypatch.setattr(llm_client, "lm_complete", lambda *a, **k: '{"confidence": 0.9, "edits": []}')
+    monkeypatch.setattr(fix_engine, "_fix_model_exclusions", lambda config, existing: tuple(existing))
+    selected = []
+    monkeypatch.setattr(fix_engine, "call_llm", lambda *a, **kw: selected.append(kw["requirements"]) or "{}")
+    req = LlmRequirements(complexity="large", needs_structured_output=True)
+    used = {}
+    issue = "verdict: `health-check`"
+    fix_engine.apply_ai_fix(str(tmp_path), issue, files_override=["missing.py"], requirements=req, used_model_out=used)
+    req = fix_engine.next_attempt_requirements(req, "no_json", used["key"], {})
+    fix_engine.apply_ai_fix(str(tmp_path), issue, files_override=["missing.py"], requirements=req, cloud_ok=True)
+    assert pool["key"] in selected[0].exclude_models
+    assert cloud["key"] not in selected[0].exclude_models
+
+
+@pytest.mark.parametrize("routing", [
+    {"restrict": "cloud"}, {"restrict": "claude"}, {"pin_key": ("copilot", "", "model")},
+])
+def test_explicit_coder_routing_is_not_overridden_by_local_first(monkeypatch, tmp_path, routing):
+    """Pool-only defaults cannot override a user's explicit cloud or pinned provider."""
+    import main  # noqa: F401
+    import fix_engine
+    import llm_client
+    from model_selection import LlmRequirements
+
+    monkeypatch.setattr(fix_engine, "load_config", lambda: {"lm_pool_only": True})
+    monkeypatch.setattr(fix_engine, "_fix_model_exclusions", lambda config, existing: tuple(existing))
+    monkeypatch.setattr(llm_client, "lm_complete", lambda *a: pytest.fail("explicit route ignored"))
+    monkeypatch.setattr(fix_engine, "call_llm", lambda *a, **kw: "cloud")
+    req = LlmRequirements(complexity="large", needs_structured_output=True, **routing)
+    assert fix_engine.apply_ai_fix(
+        str(tmp_path), "bug", files_override=["missing.py"], requirements=req, local_first=True) == "cloud"
+
+
 def test_tried_dated_endpoint_uses_the_whole_rung(tmp_path, monkeypatch):
     """Two providers with different dated Sonnet ids: once one is tried, the rung is used and Opus is seated."""
     policy = tmp_path / "model-policy.json"

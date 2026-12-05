@@ -100,12 +100,19 @@ def test_agentic_fix_loop_prose_nudge_is_bounded():
     calls = []
 
     def fake_llm(messages, tools):
-        calls.append(messages)
+        calls.append((messages, tools))
+        if tools is None:
+            # Final tools-disabled call returns a valid JSON edits object.
+            return {"text": json.dumps({"confidence": 1, "edits": []}), "tool_calls": None}
+        # Tool-enabled calls return prose.
         return {"text": "still thinking", "tool_calls": None}
 
     out = repo_tools.run_agentic_fix(fake_llm, [{"role": "user", "content": "Fix."}], str(root))
-    assert out == "still thinking"
-    assert len(calls) == 3
+    assert json.loads(out) == {"confidence": 1, "edits": []}
+    assert len(calls) == 4
+    for i in range(3):
+        assert calls[i][1] == repo_tools.REPO_TOOLS
+    assert calls[3][1] is None
 
 
 def _load_llm_ns():

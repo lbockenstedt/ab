@@ -129,6 +129,23 @@ def test_contention_does_not_charge_the_remediation_budget():
         "a contended scan spent a real remediation attempt -- this is the bug")
 
 
+@pytest.mark.parametrize("status", ["awaiting_local", "dispatch_outcome_unknown", "local_unavailable"])
+def test_local_wait_does_not_charge_remediation_budget(status):
+    repo = MockRepo("lbockenstedt/nw")
+    pr = MockPR(number=99, files=[MockFile("src/clean.py", "+ def clean(): pass")])
+    pr_remediate.state["pr_reviews"] = {"lbockenstedt/nw#99": {
+        "remediation_attempts": 1, "panel_critique": "Issue persists"}}
+
+    def fix(*args, **kwargs):
+        kwargs["used_model_out"]["local_dispatch_status"] = status
+        return False, "local request"
+
+    success, _ = auto_remediate_pr(None, repo, pr, {"pr_auto_remediate_max_attempts": 3}, fix_fn=fix)
+    record = pr_remediate.state["pr_reviews"]["lbockenstedt/nw#99"]
+    assert not success and record["remediation_attempts"] == 1
+    assert record["auto_remediate_status"] == status
+
+
 def test_contention_does_not_exclude_the_model():
     """The model never answered; blaming it permanently shrinks the pool."""
     rec = {"remediation_attempts": 1, "panel_critique": "Issue persists"}
