@@ -77,6 +77,9 @@ def _load_apply_ai_fix(call_llm_stub, llm_client_stub):
 
 
 class _LlmClientStub:
+    class LmPoolUnavailable(Exception):
+        pass
+
     class LlmHumanEscalationNeeded(Exception):
         pass
 
