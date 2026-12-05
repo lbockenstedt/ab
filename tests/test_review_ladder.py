@@ -597,6 +597,25 @@ def test_unconfigured_local_triage_and_file_selection_fail_open(monkeypatch, tmp
     assert "module.py" in fix_engine.identify_files_to_fix(str(tmp_path), "bad_symbol")
 
 
+@pytest.mark.parametrize("status", ["awaiting_local", "dispatch_outcome_unknown", "local_unavailable"])
+def test_feature_guardrails_do_not_treat_local_wait_as_rejection(monkeypatch, status):
+    import main  # noqa: F401
+    import feature_build
+
+    calls = []
+    repo = types.SimpleNamespace(git=types.SimpleNamespace(add=lambda **kw: None))
+    issue = types.SimpleNamespace(title="feature", body="details")
+    monkeypatch.setattr(feature_build, "_changed_files", lambda *_: [])
+    monkeypatch.setattr(feature_build, "_syntax_errors", lambda *_: [])
+    monkeypatch.setattr(feature_build.fleet_checks, "gate", lambda *a: "")
+    monkeypatch.setattr(feature_build, "review_fix", lambda *a, **kw: (
+        calls.append(status) or {"status": status, "reason": status}))
+    monkeypatch.setattr(feature_build, "prepare_environment", lambda *_: pytest.fail("unexpected tests"))
+    assert feature_build._run_guardrails(".", repo, "o/r", issue, "o/r:1", {}, None) == (
+        False, "review_unavailable", status, None)
+    assert calls == [status]
+
+
 def test_issue_capacity_wait_preserves_fix_and_resumes_review(monkeypatch):
     import contextlib
     from datetime import datetime, timedelta
