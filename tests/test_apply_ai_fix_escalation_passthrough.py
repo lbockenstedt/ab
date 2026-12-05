@@ -80,6 +80,13 @@ class _LlmClientStub:
     class LmPoolUnavailable(Exception):
         pass
 
+    # Mirrors llm_client: deferred and unknown-dispatch are LmPoolUnavailable subclasses.
+    class LmPoolDeferred(LmPoolUnavailable):
+        pass
+
+    class LmPoolDispatchUnknown(LmPoolUnavailable):
+        pass
+
     class LlmHumanEscalationNeeded(Exception):
         pass
 
@@ -139,6 +146,35 @@ def main():
     except Exception as e:  # noqa: BLE001
         ok &= _check("ordinary error wrapped as 'Fix generation failed: …'",
                      str(e).startswith("Fix generation failed:") and "boom" in str(e))
+
+    # Known capacity waits and uncertain dispatches keep their type.
+    for exc_name in ("LmPoolDeferred", "LmPoolDispatchUnknown"):
+        def _raise_pool(*a, _n=exc_name, **k):
+            raise getattr(_LlmClientStub, _n)("pool signal")
+
+        fn = _load_apply_ai_fix(_raise_pool, _LlmClientStub)
+        try:
+            fn(tmp, "some issue", files_override=["nope.py"])
+            ok &= _check(f"{exc_name} propagates (raised something)", False)
+        except getattr(_LlmClientStub, exc_name):
+            ok &= _check(f"{exc_name} propagates with type intact", True)
+        except Exception as e:  # noqa: BLE001
+            ok &= _check(f"{exc_name} NOT re-wrapped (got {type(e).__name__})", False)
+
+    # A plain pool failure (not_configured, error, empty) is an ordinary attempt
+    # failure: wrapped, so the fix loop's generic retry path handles it.
+    def _raise_plain_pool(*a, **k):
+        raise _LlmClientStub.LmPoolUnavailable("LM pool x unavailable: not_configured")
+
+    fn = _load_apply_ai_fix(_raise_plain_pool, _LlmClientStub)
+    try:
+        fn(tmp, "some issue", files_override=["nope.py"])
+        ok &= _check("plain LmPoolUnavailable wrapped (raised something)", False)
+    except _LlmClientStub.LmPoolUnavailable:
+        ok &= _check("plain LmPoolUnavailable no longer escapes apply_ai_fix", False)
+    except Exception as e:  # noqa: BLE001
+        ok &= _check("plain LmPoolUnavailable wrapped as 'Fix generation failed: …'",
+                     str(e).startswith("Fix generation failed:") and "not_configured" in str(e))
 
     print("\nALL PASS" if ok else "\nSOME FAILED")
     return 0 if ok else 1

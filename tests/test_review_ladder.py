@@ -748,3 +748,244 @@ def test_interrupted_issue_run_is_held_without_redispatch(monkeypatch):
     monkeypatch.setattr(fix_engine, "analyze_issue", lambda *_: pytest.fail("unexpected redispatch"))
     assert fix_engine.process_single_issue("o/r", 1)[0] is False
     assert records["o/r:1"]["status"] == "awaiting_human"
+
+
+SECRET_TEXT = "token=abc123 https://secret.invalid"
+
+
+class _HoldLog:
+    """Records warnings so tests can check each notification failure is logged."""
+    def __init__(self):
+        self.warnings = []
+
+    def warning(self, msg, *args):
+        self.warnings.append(msg % args if args else msg)
+
+    def __getattr__(self, _):
+        return lambda *a, **k: None
+
+
+def _hold_issue(**overrides):
+    """A fake GitHub issue that records labels and comments."""
+    posted = {"labels": [], "comments": []}
+    issue = types.SimpleNamespace(
+        title="bug", body="bug", posted=posted,
+        create_comment=lambda text: posted["comments"].append(text),
+        add_to_labels=lambda name: posted["labels"].append(name))
+    for key, value in overrides.items():
+        setattr(issue, key, value)
+    return issue
+
+
+def _run_issue_with_fake_pool(monkeypatch, records, issue, apply_fn=None, review=None, config=None):
+    """Drive process_single_issue through clone, fix, review and persistence stubs.
+
+    The fake clone creates the directory: apply_ai_fix routes natively only when
+    repo_path is a real directory, which the production path always is. With
+    apply_fn None the real apply_ai_fix runs, so only the network edge is stubbed.
+    """
+    import contextlib
+    import os
+    import main  # noqa: F401
+    import fix_engine
+
+    repo = types.SimpleNamespace(clone_url="https://example.invalid/repo", get_issue=lambda _: issue)
+    fake_git = types.SimpleNamespace(reset=lambda *a: None, clean=lambda *a: None)
+    cloned = types.SimpleNamespace(
+        git=fake_git, remotes=types.SimpleNamespace(origin=types.SimpleNamespace(set_url=lambda *_: None)),
+        config_writer=lambda: contextlib.nullcontext(types.SimpleNamespace(set_value=lambda *a: None)))
+
+    def clone(url, to, *a, **k):
+        os.makedirs(to, exist_ok=True)
+        return cloned
+
+    monkeypatch.setattr(fix_engine, "_claim_issue", lambda *_: True)
+    monkeypatch.setattr(fix_engine, "_release_issue", lambda *_: None)
+    monkeypatch.setattr(fix_engine, "recompute_issue_counters", lambda: None)
+    monkeypatch.setattr(fix_engine, "load_config", lambda: config or {"GITHUB_TOKEN": "test"})
+    monkeypatch.setattr(fix_engine, "Github", lambda *_: types.SimpleNamespace(get_repo=lambda *_: repo))
+    monkeypatch.setattr(fix_engine.git.Repo, "clone_from", clone)
+    monkeypatch.setattr(fix_engine, "integration_branch", lambda *a: ("dev", "test"))
+    monkeypatch.setattr(fix_engine, "load_processed", lambda: records)
+    monkeypatch.setattr(fix_engine, "update_processed", lambda fn: fn(records))
+    monkeypatch.setattr(fix_engine, "update_task_state", lambda **kw: None)
+    monkeypatch.setattr(fix_engine, "analyze_issue", lambda *_: (True, ""))
+    monkeypatch.setattr(fix_engine, "_notify_bug_in_progress", lambda *_: None)
+    monkeypatch.setattr(fix_engine, "_bug_report_fix_context", lambda *_: "")
+    monkeypatch.setattr(fix_engine, "_module_log_fix_context", lambda *_: "")
+    monkeypatch.setattr(fix_engine, "_should_precheck_landed_fix", lambda *_: False)
+    monkeypatch.setattr(fix_engine, "_should_check_already_resolved", lambda *_: False)
+    monkeypatch.setattr(fix_engine, "fleet_gate", lambda *a: "")
+    monkeypatch.setattr(fix_engine, "parse_and_apply", lambda *a, **kw: (True, {"a.py": "x"}, 0.9))
+    if apply_fn is not None:
+        monkeypatch.setattr(fix_engine, "apply_ai_fix", apply_fn)
+    monkeypatch.setattr(fix_engine, "review_fix", review or (lambda *a, **kw: {
+        "verdict": "Approve", "confidence": 0.95, "critique": ""}))
+    return fix_engine.process_single_issue("o/r", 1)
+
+
+@pytest.mark.parametrize("code", ["not_configured", "error", "empty"])
+def test_plain_pool_failure_retries_to_the_cloud_ok_final_attempt(monkeypatch, code):
+    import main  # noqa: F401  (import order: main before llm_client avoids a cycle)
+    import llm_client
+    records = {"o/r:1": {"status": "failed", "auto_retries": 0}}
+    attempts = []
+
+    def generate(path, *args, **kwargs):
+        # Each attempt records its cloud_ok flag and whether native routing applies.
+        attempts.append((kwargs["cloud_ok"], os.path.isdir(path)))
+        if not kwargs["cloud_ok"]:
+            raise llm_client.LmPoolUnavailable("LM pool coding unavailable: %s" % code)
+        raise RuntimeError("cloud final attempt failed")
+
+    _run_issue_with_fake_pool(monkeypatch, records, _hold_issue(), generate)
+    # Plain pool failures never escape; the bounded loop reaches the cloud_ok attempt.
+    assert attempts == [(False, True), (False, True), (True, True)]
+    assert records["o/r:1"]["status"] not in ("awaiting_local", "awaiting_human")
+
+
+@pytest.mark.parametrize("error,status,notified", [
+    ("LmPoolDeferred", "awaiting_local", False),
+    ("LmPoolDispatchUnknown", "awaiting_human", True),
+])
+def test_capacity_and_unknown_dispatch_never_replay(monkeypatch, error, status, notified):
+    import main  # noqa: F401  (import order: main before llm_client avoids a cycle)
+    import llm_client
+    records = {"o/r:1": {"status": "failed", "auto_retries": 0}}
+    issue = _hold_issue()
+    calls = []
+
+    def generate(*args, **kwargs):
+        calls.append(error)
+        raise getattr(llm_client, error)("local request")
+
+    _run_issue_with_fake_pool(monkeypatch, records, issue, generate)
+    assert calls == [error]
+    assert records["o/r:1"]["status"] == status
+    assert bool(issue.posted["labels"]) is notified
+    assert bool(issue.posted["comments"]) is notified
+
+
+def test_interrupted_run_hold_is_notified_after_persist(monkeypatch):
+    import main  # noqa: F401
+    import fix_engine
+    records = {"o/r:1": {"status": "processing", "_processing_unfinished": True}}
+    issue = _hold_issue()
+    repo = types.SimpleNamespace(get_issue=lambda _: issue)
+    monkeypatch.setattr(fix_engine, "_claim_issue", lambda *_: True)
+    monkeypatch.setattr(fix_engine, "_release_issue", lambda *_: None)
+    monkeypatch.setattr(fix_engine, "recompute_issue_counters", lambda: None)
+    monkeypatch.setattr(fix_engine, "load_config", lambda: {"GITHUB_TOKEN": "test"})
+    monkeypatch.setattr(fix_engine, "Github", lambda *_: types.SimpleNamespace(get_repo=lambda *_: repo))
+    monkeypatch.setattr(fix_engine, "load_processed", lambda: records)
+    monkeypatch.setattr(fix_engine, "update_processed", lambda fn: fn(records))
+    monkeypatch.setattr(fix_engine, "analyze_issue", lambda *_: pytest.fail("unexpected redispatch"))
+    ensured = []
+    monkeypatch.setattr(fix_engine.github_ops, "_ensure_label", lambda repo_obj, name: ensured.append(name))
+    assert fix_engine.process_single_issue("o/r", 1)[0] is False
+    assert records["o/r:1"]["status"] == "awaiting_human"
+    assert ensured == ["ab-needs-human"] and issue.posted["labels"] == ["ab-needs-human"]
+    assert "remove the ab-needs-human label" in issue.posted["comments"][0]
+    assert "Retry in AppBuilder" in issue.posted["comments"][0]
+
+
+def test_human_hold_notification_logs_each_failure_without_leaking(monkeypatch):
+    import main  # noqa: F401
+    import fix_engine
+    log = _HoldLog()
+    monkeypatch.setattr(fix_engine, "logger", log)
+
+    def fail_label_lookup(repo_obj, name):
+        raise RuntimeError("token=abc123 https://secret.invalid")
+
+    monkeypatch.setattr(fix_engine.github_ops, "_ensure_label", fail_label_lookup)
+    issue = _hold_issue(add_to_labels=lambda name: (_ for _ in ()).throw(RuntimeError(SECRET_TEXT)),
+                        create_comment=lambda text: (_ for _ in ()).throw(RuntimeError(SECRET_TEXT)))
+    fix_engine._notify_human_hold(object(), issue, "o/r:1")
+    # Each step fails on its own; each failure is logged by type only; nothing is posted.
+    assert len(log.warnings) == 3
+    assert all("RuntimeError" in w for w in log.warnings)
+    assert not any(s in w for w in log.warnings for s in ("abc123", "secret.invalid"))
+    assert any("ensure ab-needs-human label" in w for w in log.warnings)
+    assert any("add ab-needs-human label" in w for w in log.warnings)
+    assert any("post human-hold comment" in w for w in log.warnings)
+    assert issue.posted == {"labels": [], "comments": []}
+
+
+def test_human_hold_comment_is_fixed_text_and_actionable(monkeypatch):
+    import main  # noqa: F401
+    import fix_engine
+    log = _HoldLog()
+    monkeypatch.setattr(fix_engine, "logger", log)
+    monkeypatch.setattr(fix_engine.github_ops, "_ensure_label", lambda repo_obj, name: None)
+
+    def fail_label(name):
+        raise RuntimeError(SECRET_TEXT)
+
+    issue = _hold_issue(add_to_labels=fail_label)
+    fix_engine._notify_human_hold(object(), issue, "o/r:1")
+    comment = issue.posted["comments"][0]
+    # The operator is told the exact next step; the label failure is logged, never posted.
+    assert "remove the ab-needs-human label" in comment and "Retry in AppBuilder" in comment
+    assert not any(s in text for text in log.warnings + issue.posted["comments"]
+                   for s in ("abc123", "secret.invalid"))
+    assert len(log.warnings) == 1 and "RuntimeError" in log.warnings[0]
+
+
+def test_human_hold_label_creation_does_not_log_secrets(monkeypatch):
+    import main  # noqa: F401
+    import fix_engine
+
+    log = _HoldLog()
+    monkeypatch.setattr(fix_engine.github_ops, "logger", log)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError(SECRET_TEXT)
+
+    repo = types.SimpleNamespace(full_name="o/r", get_label=fail, create_label=fail)
+    issue = _hold_issue()
+    fix_engine._notify_human_hold(repo, issue, "o/r:1")
+    assert log.warnings and "RuntimeError" in log.warnings[0]
+    assert not any(s in text for text in log.warnings + issue.posted["comments"]
+                   for s in ("abc123", "secret.invalid"))
+
+
+@pytest.mark.parametrize("code", ["not_configured", "error", "empty"])
+def test_real_fix_path_reaches_native_cloud_attempt_after_pool_misses(monkeypatch, code):
+    """Integration: the real apply_ai_fix and process_single_issue; only the hub edge is stubbed.
+
+    Two local hub attempts fail (lm_pool_wait_s=0, so each miss raises at once),
+    then the cloud_ok final attempt skips the pool and reaches the native call_llm
+    with the real checkout directory.
+    """
+    import main  # noqa: F401  (import order: main before llm_client avoids a cycle)
+    import llm_client
+    import fix_engine
+    records = {"o/r:1": {"status": "failed", "auto_retries": 0}}
+    hub_calls, native_calls = [], []
+
+    def hub(task, prompt):
+        """Fake hub edge: every local request misses in the parametrised way."""
+        hub_calls.append(task)
+        if code == "empty":
+            return {"status": "SUCCESS", "text": "   "}
+        return {"status": "ERROR", "code": code}
+
+    def native(prompt, *args, **kwargs):
+        """Answer file identification with no files; record the final fix call and stop the run."""
+        if kwargs.get("lm_task") != "fix":
+            return "[]"
+        # Check the directory now: process_single_issue deletes its temporary checkout on return.
+        native_calls.append(dict(kwargs, checkout_is_dir=os.path.isdir(kwargs["repo_checkout_path"])))
+        raise RuntimeError("native call reached")
+
+    monkeypatch.setattr(llm_client, "_lm_hub_request", hub)
+    monkeypatch.setattr(fix_engine, "call_llm", native)
+    config = {"GITHUB_TOKEN": "test", "lm_pool_wait_s": 0}
+    _run_issue_with_fake_pool(monkeypatch, records, _hold_issue(), config=config)
+    assert len(hub_calls) == 2
+    assert len(native_calls) == 1
+    call = native_calls[0]
+    assert call["lm_task"] == "fix" and call["enable_native_tools"] is True
+    assert call["checkout_is_dir"] is True
+    assert records["o/r:1"]["status"] not in ("awaiting_local", "awaiting_human")
