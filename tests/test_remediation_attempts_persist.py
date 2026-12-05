@@ -139,3 +139,82 @@ def test_ceiling_binds_once_attempts_persist(pr_env):
         rec, {"pr_auto_remediate_enabled": True, "pr_auto_remediate_max_attempts": 3})
     assert pending is False
     assert "exhausted" in why
+
+
+def test_awaiting_local_kept_at_same_head(pr_env):
+    """No capacity at this head: the status still holds on a rescan of the same head."""
+    record, update, state = pr_env
+    record("o/r", 1, "t", "u", [], "sha1")
+    update("o/r", 1, auto_remediate_status="awaiting_local")
+    record("o/r", 1, "t", "u", [], "sha1")
+    assert state["pr_reviews"]["o/r#1"]["auto_remediate_status"] == "awaiting_local"
+
+
+def test_awaiting_local_cleared_on_new_head_and_counts_kept(pr_env):
+    """A newer head is a new review: the stale no-capacity status goes, the budget stays."""
+    record, update, state = pr_env
+    record("o/r", 1, "t", "u", [], "sha1")
+    update("o/r", 1, auto_remediate_status="awaiting_local", auto_remediate_local_head="sha1",
+           remediation_attempts=2, premium_attempts=1)
+    record("o/r", 1, "t", "u", [], "sha2")
+    rec = state["pr_reviews"]["o/r#1"]
+    assert rec["auto_remediate_status"] is None
+    assert rec["remediation_attempts"] == 2
+    assert rec["premium_attempts"] == 1
+
+
+@pytest.mark.parametrize("status", ["dispatch_outcome_unknown", "local_unavailable",
+                                    "exhausted_human_review"])
+def test_other_statuses_kept_on_new_head(pr_env, status):
+    """Unknown dispatch, local_unavailable and exhausted are not cleared by a head change."""
+    record, update, state = pr_env
+    record("o/r", 1, "t", "u", [], "sha1")
+    update("o/r", 1, auto_remediate_status=status)
+    record("o/r", 1, "t", "u", [], "sha2")
+    assert state["pr_reviews"]["o/r#1"]["auto_remediate_status"] == status
+
+
+@pytest.mark.parametrize("old_head, new_head", [("sha1", None), ("sha1", ""), (None, "sha2")])
+def test_awaiting_local_kept_when_a_head_is_missing(pr_env, old_head, new_head):
+    """Fail safe: if either head is unknown, we cannot prove the status is stale, so keep it."""
+    record, update, state = pr_env
+    record("o/r", 1, "t", "u", [], old_head)
+    update("o/r", 1, auto_remediate_status="awaiting_local")
+    record("o/r", 1, "t", "u", [], new_head)
+    assert state["pr_reviews"]["o/r#1"]["auto_remediate_status"] == "awaiting_local"
+
+
+def test_missing_origin_does_not_infer_it_from_rebuilt_record(pr_env):
+    """A late wait can have an unknown origin even if the review has a head."""
+    record, update, state = pr_env
+    record("o/r", 1, "t", "u", [], "shaB")
+    update("o/r", 1, auto_remediate_status="awaiting_local", auto_remediate_local_head=None)
+    record("o/r", 1, "t", "u", [], "shaC")
+    assert state["pr_reviews"]["o/r#1"]["auto_remediate_status"] == "awaiting_local"
+
+
+def test_stale_wait_written_after_head_b_reconstruction_clears_on_rescan(pr_env):
+    """The in-flight race: the record was rebuilt at head B, then a remediation that
+    started at head A wrote awaiting_local (origin A). Comparing only the record head
+    (B) would keep the wait at B forever; the stored origin clears it, and the
+    budgets survive."""
+    record, update, state = pr_env
+    record("o/r", 1, "t", "u", [], "shaA")
+    record("o/r", 1, "t", "u", [], "shaB")
+    update("o/r", 1, remediation_attempts=2, premium_attempts=1,
+           auto_remediate_status="awaiting_local", auto_remediate_local_head="shaA")
+    record("o/r", 1, "t", "u", [], "shaB")
+    rec = state["pr_reviews"]["o/r#1"]
+    assert rec["auto_remediate_status"] is None
+    assert rec["remediation_attempts"] == 2
+    assert rec["premium_attempts"] == 1
+
+
+def test_origin_head_is_carried_across_rescans(pr_env):
+    """The origin must survive rebuilds, or the stale check falls back to the record head."""
+    record, update, state = pr_env
+    record("o/r", 1, "t", "u", [], "shaB")
+    update("o/r", 1, auto_remediate_status="awaiting_local", auto_remediate_local_head="shaA")
+    record("o/r", 1, "t", "u", [], "shaB")
+    assert state["pr_reviews"]["o/r#1"]["auto_remediate_local_head"] == "shaA"
+    assert state["pr_reviews"]["o/r#1"]["auto_remediate_status"] is None

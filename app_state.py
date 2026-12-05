@@ -179,7 +179,8 @@ def _panel_dissent_stats(review):
     counted as unrated, but `"   "` is truthy and so used to be counted as a
     rated DISSENT — the same non-answer landing in two different buckets
     depending on whether the provider happened to emit a space. Both now mean
-    the same thing: we did not hear from this seat.
+    the same thing: we did not hear from this seat. Explicitly marked fallback
+    filters are recorded for visibility but do not count as panel seats.
     """
     # No review, or a panel that could not run (status set): nothing to count.
     if not review or review.get("status"):
@@ -202,6 +203,8 @@ def _panel_dissent_stats(review):
         if not isinstance(item, dict):
             # A seat we cannot read at all is still a seat we did not hear from.
             unrated += 1
+            continue
+        if item.get("filter") is True:
             continue
 
         # A non-blank verdict counts as rated; anything other than "approve" is a dissent.
@@ -523,7 +526,17 @@ def record_pr_review(repo, number, title, url, findings, head_sha, summary="", r
                 # the one-attempt cap on the most expensive models on the
                 # roster would silently become unbounded.
                 "premium_attempts": int(prev.get("premium_attempts") or 0),
-                "auto_remediate_status": prev.get("auto_remediate_status"),
+                # Clear a capacity wait only when its explicit origin and the
+                # new head differ; a rebuilt record's head is not proof of origin.
+                "auto_remediate_status": (
+                    None if (prev.get("auto_remediate_status") == "awaiting_local"
+                             and prev.get("auto_remediate_local_head")
+                             and head_sha
+                             and prev.get("auto_remediate_local_head") != head_sha)
+                    else prev.get("auto_remediate_status")),
+                "auto_remediate_local_head": prev.get("auto_remediate_local_head"),
+                "local_hold": prev.get("local_hold"),
+                "local_in_flight": prev.get("local_in_flight"),
                 "auto_remediate_failure": prev.get("auto_remediate_failure"),
                 "auto_remediate_blocked": prev.get("auto_remediate_blocked"),
                 "auto_remediate_blocked_head": prev.get("auto_remediate_blocked_head"),
@@ -596,10 +609,12 @@ def record_pr_review(repo, number, title, url, findings, head_sha, summary="", r
                 "reviewed_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             }
             _stamp_pr_state(state["pr_reviews"][key], prev)
-            # Bound: drop oldest (dicts preserve insertion order) beyond the cap.
+            # Never evict unresolved dispatches: their markers prevent replay.
             extra = len(state["pr_reviews"]) - _PR_REVIEWS_MAX
             if extra > 0:
-                for k in list(state["pr_reviews"].keys())[:extra]:
+                removable = [k for k, rec in state["pr_reviews"].items()
+                             if not rec.get("local_hold") and not rec.get("local_in_flight")]
+                for k in removable[:extra]:
                     state["pr_reviews"].pop(k, None)
             save_pr_reviews(state["pr_reviews"])
     # Persisting a review is best-effort; log and carry on.

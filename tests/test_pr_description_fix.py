@@ -184,7 +184,7 @@ class WiredIntoTheFixLoop(unittest.TestCase):
     def setUp(self):
         src = SRC.read_text(encoding="utf-8")
         i = src.find("def fix_one_pr(")
-        self.body = src[i:i + 4000]
+        self.body = src[i:i + 7000]
 
     def test_fix_one_pr_tries_the_description_first(self):
         self.assertIn("_panel_objects_to_description", self.body,
