@@ -26,7 +26,7 @@ def _extract(path, funcs):
     src = open(path, encoding="utf-8").read()
     segs = []
     for node in ast.parse(src).body:
-        if isinstance(node, ast.FunctionDef) and node.name in funcs:
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in funcs:
             segs.append(ast.get_source_segment(src, node))
     return "\n\n".join(segs)
 
@@ -73,7 +73,7 @@ class _Git:
 
 
 class _RepoGit:
-    def __init__(self, rec):
+    def __init__(self, rec, head="deadbeef"):
         self.git = _Git(rec)
         self.rec = rec
         self.remotes = types.SimpleNamespace(
@@ -81,6 +81,7 @@ class _RepoGit:
                                          push=lambda spec: rec.append(("push", spec))))
         self.index = types.SimpleNamespace(
             commit=lambda msg: rec.append(("commit", msg)))
+        self.head = types.SimpleNamespace(commit=types.SimpleNamespace(hexsha=head))
 
 
 class _PR:
@@ -106,6 +107,33 @@ class _Repo:
         return self._pr
 
 
+class FakeHold:
+    """Stands in for pr_local_hold: records the marker calls, in memory only."""
+
+    def __init__(self):
+        self.calls = []          # ("begin", head) / ("finish", status)
+        self.refuse = None       # an exception begin_pr_fix raises
+        self.finish_error = None  # an exception finish_pr_fix raises
+
+    def module(self):
+        """Return a module object with the two functions fix_one_pr uses."""
+        mod = types.ModuleType("pr_local_hold")
+
+        def begin_pr_fix(repo, number, head):
+            if self.refuse:
+                raise self.refuse
+            self.calls.append(("begin", head))
+            return "marker-1"
+
+        def finish_pr_fix(repo, number, marker_id, status=None):
+            if self.finish_error:
+                raise self.finish_error
+            self.calls.append(("finish", status))
+
+        mod.begin_pr_fix, mod.finish_pr_fix = begin_pr_fix, finish_pr_fix
+        return mod
+
+
 class Harness:
     """Drives fix_one_pr with scripted per-attempt outcomes."""
 
@@ -118,6 +146,10 @@ class Harness:
         self.reviews = list(reviews)
         self.verify = list(verify or [])
         self.rec = []
+        self.hold = FakeHold()
+        self.push_error = None   # an exception the push raises (an ambiguous publication)
+        self.reviewed = []       # one entry per post-fix re-review
+        self.claims = []   # ("claim"|"release", lock id)
         self.pr = _PR()
         self.parse_kw = []   # kwargs each parse_and_apply call received
         self.error_contexts = []   # the feedback handed to each apply_ai_fix call
@@ -150,6 +182,13 @@ class Harness:
 
         return parse_and_apply
 
+    def _push(self, remote, refspec, force=False):
+        """Push like the real helper. A configured push error is raised AFTER the remote
+        accepts the ref, which is the ambiguous case: the publication happened."""
+        remote.push(refspec)
+        if self.push_error:
+            raise self.push_error
+
     def review_fix(self, *a, **kw):
         i = len(self.error_contexts) - 1
         return self.reviews[min(i, len(self.reviews) - 1)]
@@ -168,7 +207,8 @@ class Harness:
         so a fake left in sys.modules would be imported by later tests.
         Subclasses call this rather than _namespace(), so they restore too:
         extra_config is added to fix_one_pr's config, kw is passed to it."""
-        saved = {name: sys.modules.get(name) for name in ("fix_engine", "git", "github")}
+        saved = {name: sys.modules.get(name)
+                 for name in ("fix_engine", "git", "github", "pr_local_hold")}
         try:
             ns = self._namespace()
             config = {"qa_enabled": self.qa, "pr_fix_max_attempts": self.max_attempts,
@@ -187,10 +227,10 @@ class Harness:
         import re as _re
 
         fix_engine = types.ModuleType("fix_engine")
-        fix_engine._claim_issue = lambda i: True
-        fix_engine._release_issue = lambda i: None
+        fix_engine._claim_issue = lambda i: self.claims.append(("claim", i)) or True
+        fix_engine._release_issue = lambda i: self.claims.append(("release", i))
         fix_engine._authenticated_remote = lambda *a, **kw: contextlib.nullcontext()
-        fix_engine.push_or_raise = lambda remote, refspec, force=False: remote.push(refspec)
+        fix_engine.push_or_raise = self._push
         fix_engine.apply_ai_fix = self.apply_ai_fix
         fix_engine.parse_and_apply = self._make_parse_and_apply()
         fix_engine.review_fix = self.review_fix
@@ -212,14 +252,14 @@ class Harness:
 
         git_mod = types.ModuleType("git")
         git_mod.Repo = types.SimpleNamespace(
-            clone_from=lambda url, path: _RepoGit(self.rec))
+            clone_from=lambda url, path: _RepoGit(self.rec, getattr(self, "checkout_head", self.pr.head.sha)))
 
         gh_mod = types.ModuleType("github")
         gh_mod.Github = lambda tok: types.SimpleNamespace(
             get_repo=lambda name: _Repo(self.pr))
 
         for name, mod in (("fix_engine", fix_engine), ("git", git_mod),
-                          ("github", gh_mod)):
+                          ("github", gh_mod), ("pr_local_hold", self.hold.module())):
             sys.modules[name] = mod
 
         ns = {
@@ -236,18 +276,19 @@ class Harness:
             "find_missing_tooltips_in_files": lambda f: [],
             "check_undefined_names": lambda r, f, s: [],
             "_fleet_findings": lambda *a, **kw: [],
-            "_review_one": lambda *a, **kw: None,
+            "_review_one": lambda *a, **kw: self.reviewed.append(a),
             # fix_one_pr now short-circuits to the description-repair path when
             # the panel's objection is about the PR body. These cases all carry
             # an empty critique, so the REAL detector below returns False and
             # the code-fix path under test runs exactly as before.
-            "fix_pr_description": self._fix_pr_description,
+            "_fix_pr_description_locked": self._fix_pr_description,
         }
         exec(_extract_assigns("pr_review.py",
                               {"_DESC_NOUN_RE", "_DESC_COMPLAINT_RE",
-                               "_DESC_OBJECTION_WINDOW"}), ns)
+                               "_DESC_OBJECTION_WINDOW", "_LOCAL_OUTCOME_STATUSES"}), ns)
         exec(_extract("pr_review.py",
-                      {"fix_one_pr", "_panel_objects_to_description"}), ns)
+                      {"fix_one_pr", "_panel_objects_to_description", "_FixMarker",
+                       "_pool_status"}), ns)
         return ns
 
 
@@ -452,3 +493,50 @@ def test_pr_fix_passes_function_edit_guards():
     h.run()
     assert h.parse_kw and "function_edits" in h.parse_kw[0]
     assert isinstance(h.parse_kw[0]["shown_text"], dict)
+
+
+# --------------------------------------------------------------------------
+# The in-flight marker is cleared only after the push is confirmed
+# --------------------------------------------------------------------------
+
+def _order(h):
+    """Marker and push events in the order they happened (begin, push, finish)."""
+    return [r for r in h.rec if r[0] in ("begin", "finish", "push")]
+
+
+def test_marker_clears_only_after_the_push_lands():
+    """The marker must cover the commit and push: it is cleared after the push, not before."""
+    h = Harness(parse_results=[True], reviews=[APPROVE])
+    h.hold.calls = h.rec  # one ordered log for marker calls and pushes
+    ok, _msg = h.run()
+    assert ok is True
+    events = _order(h)
+    assert [e[0] for e in events] == ["begin", "push", "finish"]
+    assert events[-1] == ("finish", None)
+    assert h.reviewed, "the re-review runs after the clear"
+
+
+def test_ambiguous_push_keeps_the_marker_and_does_not_report_success():
+    """The remote accepts the push, then the call raises: publication happened, so the marker stays."""
+    h = Harness(parse_results=[True], reviews=[APPROVE])
+    h.hold.calls = h.rec
+    h.push_error = RuntimeError("connection reset after the remote accepted the push")
+    with pytest.raises(RuntimeError):
+        h.run()
+    assert [r for r in h.rec if r[0] == "push"] == [("push", "HEAD:feature/x")], \
+        "the fake remote accepted the ref before the error"
+    assert not [e for e in _order(h) if e[0] == "finish"], "the marker must survive an unknown push"
+    assert h.reviewed == []
+
+
+def test_failed_clear_after_a_confirmed_push_reports_applied_but_held():
+    """A confirmed push whose marker clear fails is reported as applied, held, and not re-reviewed."""
+    h = Harness(parse_results=[True], reviews=[APPROVE])
+    h.hold.calls = h.rec
+    h.hold.finish_error = OSError("disk full")
+    ok, msg = h.run()
+    assert ok is False
+    assert "applied" in msg and "held" in msg
+    assert "not pushed" not in msg
+    assert [r for r in h.rec if r[0] == "push"], "the push really happened"
+    assert h.reviewed == [], "no re-review while the PR is held"

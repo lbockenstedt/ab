@@ -296,11 +296,12 @@ def run_agentic_fix(call_llm_fn: Callable[[List[Dict[str, Any]], Optional[List[D
             return str(result or "")
         tool_calls = result.get("tool_calls") or []
         text = result.get("text") or ""
-        # No tool calls: accept the answer if it has JSON (or nudges are used up) ...
+        # No tool calls: accept JSON or nudge a prose-only reply.
         if not tool_calls:
-            if "{" in text or prose_nudges_left <= 0:
+            if "{" in text:
                 return text
-            # ... otherwise ask once more for the JSON answer.
+            if prose_nudges_left <= 0:
+                break
             prose_nudges_left -= 1
             if logger:
                 logger.info("agentic fix loop: reply had no tool call and no JSON object; "
@@ -325,8 +326,8 @@ def run_agentic_fix(call_llm_fn: Callable[[List[Dict[str, Any]], Optional[List[D
 
     # Out of steps: ask for the final answer with tools disabled.
     if logger:
-        logger.warning("agentic fix loop reached iteration cap; forcing final edit response")
-    forced = loop_messages + [{"role": "user", "content": "Tool iteration limit reached. Return ONLY the final JSON edits object now."}]
+        logger.warning("agentic fix loop stopped without edits; forcing final edit response")
+    forced = loop_messages + [{"role": "user", "content": "Tool use has ended. Return ONLY the final JSON edits object now."}]
     return _result_text(call_llm_fn(forced, None))
 
 

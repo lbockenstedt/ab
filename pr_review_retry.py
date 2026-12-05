@@ -46,6 +46,9 @@ def is_queued_for_retry_stale(prior_review, head_sha):
     a human must Approve or Reprocess to try again."""
     # Treat a missing prior review as an empty record so the .get() calls below are safe.
     prior = prior_review or {}
+    if prior.get("head") == head_sha and "awaiting_local" in (
+            prior.get("panel_status"), prior.get("panel2_status")):
+        return True
     # The PR counts as "queued" only if either panel seat recorded queue_for_retry AND that
     # review was made against the exact commit (head SHA) we are looking at now.
     queued = bool(
