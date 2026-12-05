@@ -288,7 +288,8 @@ def _run_guardrails(checkout_path, repo_git, repo_name, issue, issue_id, config,
         issue_text = f"{issue.title or ''}\n\n{issue.body or ''}"
         review = review_fix(checkout_path, issue_text, {}, task_id=issue_id, builder_key=builder_key) or {}
         # Reviewers could not run: not the code's fault, retry later.
-        if review.get("status") == "queue_for_retry":
+        if review.get("status") in ("queue_for_retry", "awaiting_local",
+                                    "dispatch_outcome_unknown", "local_unavailable"):
             return False, "review_unavailable", str(review.get("reason") or "reviewers unavailable"), None
         # Anything other than an approval is a rejection the agent can try to fix.
         review_conf = review.get("confidence")

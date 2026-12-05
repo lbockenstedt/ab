@@ -55,6 +55,10 @@ def _extract(path, funcs, assigns=()):
 class _FakeLlmClient:
     """Default llm_client stub: no candidates configured. Tests that need
     _cloud_frontier_fallback to see specific candidates replace fe["llm_client"]."""
+    LmPoolUnavailable = type("LmPoolUnavailable", (Exception,), {})
+    LmPoolDeferred = type("LmPoolDeferred", (LmPoolUnavailable,), {})
+    LmPoolDispatchUnknown = type("LmPoolDispatchUnknown", (LmPoolUnavailable,), {})
+
     def __init__(self, candidates=()):
         self._c = list(candidates)
 

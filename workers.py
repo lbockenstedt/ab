@@ -1227,24 +1227,34 @@ def sync_github_issue_state(gh_current, limit=GITHUB_SYNC_PER_CYCLE, shared=None
 # skipped forever while its error kept recurring (lm#1931, netbox#290).
 FAILED_RETRY_STATUSES = ("failed", "non-actionable")
 NEEDS_HUMAN_LABEL = "ab-needs-human"
+NONRECURRING_FIX_FAILURES = frozenset({
+    "no_json", "no_edits", "edit_anchor_miss", "review_rejected", "held_no_model",
+})
 
 
 def failed_retry_decision(rec, config, now=None):
     """"retry", "needs_human" or "wait" for a failed/non-actionable record.
-    Only an error that recurred after the last run counts; the wait runs from
-    that run (``timestamp``, rewritten by every fix attempt)."""
+    A known failed fix may retry without recurrence; other failures must recur.
+    The wait runs from the last run's timestamp."""
     # Retries switched off.
     cap = int(float(config.get("failed_retry_max", 2) or 0))
     hours = float(config.get("failed_retry_hours", 24) or 0)
     if cap <= 0:
         return "wait"
-    # The error must have come back since the last run.
+    # Known model/fix failures are retryable even when the report has not recurred.
     try:
         failed_at = datetime.fromisoformat(str(rec.get("timestamp")))
-        recurred_at = datetime.fromisoformat(str(rec.get("last_recurrence_at")))
     except ValueError:
         return "wait"
-    if recurred_at <= failed_at:
+    if rec.get("needs_human_at"):
+        return "wait"
+    try:
+        recurred_at = datetime.fromisoformat(str(rec.get("last_recurrence_at")))
+    except ValueError:
+        recurred_at = None
+    recurred = recurred_at is not None and recurred_at > failed_at
+    recoverable = rec.get("status") == "failed" and rec.get("failure_kind") in NONRECURRING_FIX_FAILURES
+    if not recurred and not recoverable:
         return "wait"
     # Budget spent: hand it to a person once.
     if int(rec.get("auto_retries") or 0) >= cap:
@@ -1256,18 +1266,20 @@ def failed_retry_decision(rec, config, now=None):
 
 
 def _hand_to_human(issue, rec):
-    """Label a failed issue ab-needs-human with a short summary of why.
-    True when both the label and the comment were posted."""
+    """Comment on a failed issue with a short summary of why, then label it ab-needs-human.
+    True when both the comment and the label were posted.
+    The comment goes first: if it fails, the label is never applied, so the next scan
+    does not skip the issue and can retry the handoff."""
     runs = 1 + int(rec.get("auto_retries") or 0)
     why = main.redact_identity(str(rec.get("error") or rec.get("reason") or "unknown")[:600])
     try:
         main._ensure_label(issue.repository, NEEDS_HUMAN_LABEL)
-        issue.add_to_labels(NEEDS_HUMAN_LABEL)
         issue.create_comment(
-            f"🧑‍⚖️ **AppBuilder — needs a human**\n\nThis error came back after AppBuilder "
-            f"failed to fix it in {runs} run(s) ({rec.get('failure_kind') or rec.get('status')}).\n\n"
-            f"**Last result:** {why}\n\nAdd guidance here and press Retry in AppBuilder, "
-            f"or close the issue if the error is expected.")
+            f"🧑‍⚖️ **AppBuilder — needs a human**\n\nAppBuilder could not fix this issue "
+            f"in {runs} run(s) ({rec.get('failure_kind') or rec.get('status')}).\n\n"
+            f"**Last result:** {why}\n\nAdd guidance here. Then remove the ab-needs-human label "
+            f"and press Retry in AppBuilder, or close the issue if the error is expected.")
+        issue.add_to_labels(NEEDS_HUMAN_LABEL)
         return True
     except Exception as e:  # noqa: BLE001
         logger.warning(f"Could not hand #{issue.number} to a human: {e}")
@@ -1400,6 +1412,7 @@ def _count_retry(issue_id, processed, config):
         if not rec or rec.get("status") not in FAILED_RETRY_STATUSES:
             return None
         rec["auto_retries"] = int(rec.get("auto_retries") or 0) + 1
+        rec["_auto_retry_in_flight"] = True
         return dict(rec)
 
     rec = update_processed(charge)
@@ -1408,7 +1421,7 @@ def _count_retry(issue_id, processed, config):
         return False
     processed[issue_id] = rec
     n = rec["auto_retries"]
-    logger.info(f"{issue_id}: error still recurring — automatic retry "
+    logger.info(f"{issue_id}: automatic retry "
                 f"{n}/{config.get('failed_retry_max', 2)} with the previous feedback.")
     return True
 
@@ -1486,6 +1499,15 @@ def close_shipped_features(gh_current, config, limit=SHIPPED_CHECK_PER_CYCLE, sh
     return sorted(changed)
 
 
+def _can_attempt_local_issue(config):
+    """Local hub tasks are independent of the cloud-provider cooldown gate."""
+    from llm_client import DEFAULT_LM_TASKS, lm_pool_only
+    mapping = config.get("lm_llm_tasks")
+    if not isinstance(mapping, dict):
+        mapping = DEFAULT_LM_TASKS
+    return lm_pool_only(config) and any(mapping.get(key) for key in ("triage", "identify_files", "fix"))
+
+
 def scan_repo_issues(gh_current, config, processed):
     """Phase: Scan monitored repos for issues and attempt fixes concurrently."""
     global state
@@ -1555,6 +1577,8 @@ def scan_repo_issues(gh_current, config, processed):
                         # Operational faults (log_scan.OPS_ALERT_LABEL) need a person or a
                         # device fixed, not a code edit; the fixer only failed on them.
                         if any(lbl.name == "ops-alert" for lbl in issue.labels):
+                            continue
+                        if any(lbl.name == NEEDS_HUMAN_LABEL for lbl in issue.labels):
                             continue
 
                         # Skip LM-filed feature requests — feature_drive.py owns these via its
@@ -1628,6 +1652,8 @@ def scan_repo_issues(gh_current, config, processed):
                 # Fix them if any LLM provider is free.
                 if all_to_fix:
                     available, soonest_s = _any_provider_available(config)
+                    if not available and _can_attempt_local_issue(config):
+                        available = True
                     if not available:
                         eta_min = round(soonest_s / 60, 1)
                         logger.warning(
