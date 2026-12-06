@@ -5786,7 +5786,8 @@ def parse_and_apply(content, repo_path, *, feedback_out=None, repo_full_name=Non
             if brace == -1:
                 # LLM returned prose / "None" / refusal — no JSON object present.
                 # This is a non-error transient failure; caller will retry.
-                logger.debug(f"parse_and_apply: no JSON object in response (first 120 chars: {content[:120]!r})")
+                logger.debug("parse_and_apply: no JSON object in response (%d chars, thread=%s)",
+                             len(content), threading.get_ident())
                 feedback["last_reason"] = "no_json"
                 return False, {}, 0.0
             raw = content[brace:]
@@ -5838,7 +5839,7 @@ def parse_and_apply(content, repo_path, *, feedback_out=None, repo_full_name=Non
                             if not isinstance(parsed, dict):
                                 raise ValueError(f"Expected dict, got {type(parsed).__name__}")
                             data = parsed
-                        except Exception as ast_err:
+                        except Exception:
                             # Close the unfinished JSON and parse it.
                             # Fallback 4: the response simply STOPPED early, so
                             # everything before the cut is valid JSON. Close the
@@ -5866,27 +5867,15 @@ def parse_and_apply(content, repo_path, *, feedback_out=None, repo_full_name=Non
                             if data is not None:
                                 logger.warning(
                                     "Recovered a truncated fix response by closing "
-                                    "%d unterminated char(s) — %d edit(s) salvaged.",
+                                    "%d unterminated char(s) — %d edit(s) salvaged (thread=%s).",
                                     len(repaired) - len(content),
-                                    len(data.get("edits") or []))
+                                    len(data.get("edits") or []), threading.get_ident())
                             else:
-                                # Nothing worked: log the raw reply and say whether it looked cut
-                                # off.
-                                # Content embedded IN the ERROR line (not a separate DEBUG
-                                # line): the self-log scanner captures single ERROR/CRITICAL
-                                # lines verbatim with no surrounding context, so a DEBUG-only
-                                # dump here is invisible to it — this exact gap is why this
-                                # failure kept recurring as a "non-actionable, please provide
-                                # the full log snippet" issue instead of ever being fixed.
-                                # A response that simply STOPPED early is reported as its own
-                                # reason, so the retry asks for smaller edits instead of
-                                # telling the model to fix syntax that was never wrong.
+                                # This is a syntax heuristic, not evidence of a token limit.
                                 truncated = _looks_truncated_json(content)
-                                logger.error(
-                                    f"Error parsing or applying JSON fix: "
-                                    f"{'response truncated mid-object' if truncated else ast_err} — "
-                                    f"raw content ({len(content)} chars): {content[:1500]!r}"
-                                )
+                                logger.error("Error parsing or applying JSON fix: %s (%d chars, thread=%s)",
+                                             "unclosed JSON" if truncated else "invalid JSON",
+                                             len(content), threading.get_ident())
                                 feedback["last_reason"] = (
                                     "truncated_json" if truncated else "invalid_json")
                                 return False, {}, 0.0
@@ -6185,12 +6174,10 @@ def parse_and_apply(content, repo_path, *, feedback_out=None, repo_full_name=Non
         # Success: clear the failure reason.
         feedback["last_reason"] = None
         return True, applied, confidence
-    # Any unexpected error: log the raw reply and fail.
+    # Any unexpected error: report its type without logging generated code.
     except Exception as e:
-        logger.error(
-            f"Error parsing or applying JSON fix: {e} — "
-            f"raw content ({len(content)} chars): {content[:1500]!r}"
-        )
+        logger.error("Error parsing or applying JSON fix: %s (%d chars, thread=%s)",
+                     type(e).__name__, len(content), threading.get_ident())
         feedback["last_reason"] = "exception"
         return False, {}, 0.0
 
@@ -6966,15 +6953,12 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                         else:
                             failure_msg = "AI generated invalid JSON format"
                             _kind = "invalid_json"
-                        # Log the start of the raw reply and which model produced it.
                         _raw_prefix = parse_feedback.get("last_raw_prefix") or ""
                         _model = _fix_model_label(built_key, used_model_out)
-                        # The only evidence of WHY an unusable reply happened —
-                        # it was captured but never logged, leaving "invalid JSON"
-                        # with no trail (cs#184).
                         logger.warning(
                             f"Unusable fix response for {issue_id} (attempt {attempt}/{max_attempts}, "
-                            f"model {_model}): {_kind} — raw prefix: {_raw_prefix!r}")
+                            f"model {_model}): {_kind} ({parse_feedback.get('last_raw_len', 0)} chars, "
+                            f"thread={threading.get_ident()})")
                         _n = _log_fix_failure(config, issue_id, attempt, max_attempts, _kind, _model,
                                               parse_feedback, used_model_out,
                                               "; ".join(parse_feedback.get("last_failures") or []),

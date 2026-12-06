@@ -1,6 +1,7 @@
 """lm_complete tries the LM hub only for mapped, prompt-only work and falls through on any miss."""
 import ast
 import sys
+import threading
 import time as _time
 import types
 from pathlib import Path
@@ -18,6 +19,7 @@ def _load(client):
     workers = types.ModuleType("workers")
     workers._get_hub_agent_client = lambda: client
     ns = {"logger": types.SimpleNamespace(info=lambda *a, **k: None),
+          "threading": threading,
           "time": types.SimpleNamespace(monotonic=_time.monotonic, sleep=lambda s: None)}
     exec("\n".join(segs), ns)
 
@@ -43,6 +45,30 @@ def test_success_uses_mapped_task_and_joins_system_prompt():
     client = _Client({"status": "SUCCESS", "text": " [] "})
     assert _load(client)[0]("identify_files", "p", "sys", {}) == " [] "
     assert client.sent == [("LLM_COMPLETE", {"task": "scout", "prompt": "sys\n\np"})]
+
+
+def test_completion_diagnostics_are_safe_and_handle_old_peers():
+    """Log stop, length and unknown without echoing untrusted output or metadata."""
+    for reply, expected in (
+        ({"status": "SUCCESS", "text": "private output",
+          "metrics": {"done_reason": "stop", "eval_count": 12, "num_predict": 512}},
+         ("outcome=success", "done_reason=stop", "'eval_count': 12")),
+        ({"status": "ERROR", "code": "truncated_response",
+          "metrics": {"done_reason": "length", "eval_count": 512, "num_predict": 512}},
+         ("outcome=truncated_response", "done_reason=length", "'eval_count': 512")),
+        ({"status": "SUCCESS", "text": "private output",
+          "metrics": {"done_reason": "private secret", "eval_count": True, "extra": "private secret"}},
+         ("done_reason=unknown", "metrics={}")),
+        ({"status": "SUCCESS", "text": "private output"}, ("done_reason=unknown", "metrics={}")),
+    ):
+        client = _Client(reply)
+        run, ns = _load(client)
+        logs = []
+        ns["logger"].info = lambda fmt, *args, logs=logs: logs.append(fmt % args)
+        run("fix", "private prompt", "", {"lm_pool_only": False})
+        line = next(line for line in logs if line.startswith("LM completion diagnostics"))
+        assert all(value in line for value in expected)
+        assert "private" not in line
 
 
 def test_unmapped_disabled_and_failed_calls_fall_through_when_pool_only_is_off():
