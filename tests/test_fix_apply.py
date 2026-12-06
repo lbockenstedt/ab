@@ -19,6 +19,7 @@ import ast
 import base64
 import hashlib
 import json
+import logging
 import os
 import re
 import sys
@@ -73,6 +74,24 @@ def _load_funcs():
 def _check(label, cond):
     print(f"  [{'PASS' if cond else 'FAIL'}] {label}")
     return cond
+
+
+def test_unclosed_json_logs_thread_and_length_not_generated_code(tmp_path, caplog):
+    """Malformed model output can be correlated with completion metadata without echoing it."""
+    from test_self_scan_noise import _load_filter
+
+    ns = _load_funcs()
+    ns["logger"] = logging.getLogger("test.fix.diagnostics")
+    ns["_close_truncated_json"] = lambda raw: None
+    content = '{"edits":[{"search":"private generated code'
+    feedback = {}
+    with caplog.at_level(logging.ERROR, logger="test.fix.diagnostics"):
+        result = ns["parse_and_apply"](content, str(tmp_path), feedback_out=feedback)
+    assert not result[0] and feedback["last_reason"] == "truncated_json"
+    assert f"{len(content)} chars" in caplog.text
+    assert f"thread={threading.get_ident()}" in caplog.text
+    assert "private generated code" not in caplog.text
+    assert _load_filter()([{"module": "ab-core", "log": caplog.text}]) == []
 
 
 def main():
