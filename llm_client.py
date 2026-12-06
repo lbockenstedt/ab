@@ -3609,8 +3609,25 @@ def _lm_hub_request(task, prompt):
     client = _get_hub_agent_client()
     if not client:
         return {"status": "ERROR", "code": "no_hub"}
-    return client.request_sync("LLM_COMPLETE", {"task": task, "prompt": _fit_lm_prompt(prompt)},
-                               timeout=LM_COMPLETE_TIMEOUT_S, report_failure=True)
+    reply = client.request_sync("LLM_COMPLETE", {"task": task, "prompt": _fit_lm_prompt(prompt)},
+                                timeout=LM_COMPLETE_TIMEOUT_S, report_failure=True)
+    if isinstance(reply, dict) and (reply.get("status") == "SUCCESS"
+                                    or reply.get("code") in ("truncated_response", "invalid_response", "invalid_python")):
+        metrics = reply.get("metrics")
+        metrics = metrics if isinstance(metrics, dict) else {}
+        numbers = {key: metrics[key] for key in ("num_predict", "eval_count", "prompt_eval_count", "response_chars")
+                   if type(metrics.get(key)) is int and 0 <= metrics[key] < 2**53}
+        reason = metrics.get("done_reason")
+        reason = reason if reason in ("stop", "length") else "unknown"
+        outcome = reply.get("code") if reply.get("code") in (
+            "truncated_response", "invalid_response", "invalid_python") else "success"
+        safe_task = task if task in ("scout", "summary", "pr_summary", "coding", "reasoning",
+                                     "review", "review_deep", "docs") else "other"
+        text = reply.get("text")
+        logger.info("LM completion diagnostics thread=%s task=%s outcome=%s done_reason=%s metrics=%s received_chars=%s",
+                    threading.get_ident(), safe_task, outcome, reason, numbers,
+                    len(text) if isinstance(text, str) else "unknown")
+    return reply
 
 
 def _request_lm_pool(model, messages):
