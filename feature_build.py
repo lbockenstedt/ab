@@ -20,6 +20,7 @@ body, not something anything here trusts for a decision.
 """
 # Standard library: paths, temp checkouts, the build lock, and timestamps.
 import os
+import json
 import tempfile
 import threading
 from datetime import datetime
@@ -32,6 +33,7 @@ from github import GithubException
 from main import (
     logger,
     update_processed,
+    load_processed,
     ProcessedStoreError,
     call_llm,
 )
@@ -204,6 +206,11 @@ def _build_mode(config):
     "tool_agent"     — a function-calling API model (e.g. Copilot) driving
                        repo_tools.BUILD_TOOLS;
     None             — neither is configured."""
+    mapping = config.get("lm_llm_tasks", {"fix": "coding"})
+    if (config.get("LM_REPO_TOOLS", True)
+            and callable(getattr(llm_client, "lm_complete", None))
+            and isinstance(mapping, dict) and isinstance(mapping.get("fix"), str) and mapping["fix"]):
+        return "local_agent"
     # Available models and their measured performance.
     candidates = llm_client._enumerate_candidates(config)
     perf = llm_client.get_llm_perf_snapshot()
@@ -219,7 +226,7 @@ def _build_mode(config):
 
 
 def _run_build_agent(prompt, config, checkout_path, extra_add_dirs, timeout_s,
-                     mode="mutating_agent", used_model_out=None):
+                     mode="mutating_agent", used_model_out=None, checkpoint=None, resume_state=None):
     """One call_llm invocation on the build profile.
 
     mode="mutating_agent": needs_mutating_agent=True is a HARD capability
@@ -229,6 +236,19 @@ def _run_build_agent(prompt, config, checkout_path, extra_add_dirs, timeout_s,
     # Copy the config so the longer build timeout does not leak to other callers.
     build_config = dict(config)
     build_config["LLM_TIMEOUT"] = timeout_s
+    if mode == "local_agent":
+        if isinstance(used_model_out, dict):
+            target = config.get("lm_llm_tasks", {"fix": "coding"})["fix"]
+            used_model_out.update(provider="lm", model="lm:" + target,
+                                  key=llm_client._model_key("lm_pool", "", target))
+        raw = llm_client.lm_complete(
+            "fix", prompt, _BUILD_SYSTEM_TOOLS, {**build_config, "lm_pool_only": True},
+            defer_local=True, repo_checkout_path=checkout_path, profile="build",
+            checkpoint=checkpoint, resume_state=resume_state,
+            request_scope=config.get("_feature_issue_id"))
+        if raw is None:
+            raise llm_client.LmPoolUnavailable("Local feature-build task is not configured")
+        return raw
     # Choose model requirements and system prompt for the selected build mode.
     if mode == "tool_agent":
         reqs = LlmRequirements(complexity="large", needs_tools=True, needs_structured_output=True,
@@ -288,8 +308,9 @@ def _run_guardrails(checkout_path, repo_git, repo_name, issue, issue_id, config,
         issue_text = f"{issue.title or ''}\n\n{issue.body or ''}"
         review = review_fix(checkout_path, issue_text, {}, task_id=issue_id, builder_key=builder_key) or {}
         # Reviewers could not run: not the code's fault, retry later.
-        if review.get("status") in ("queue_for_retry", "awaiting_local",
-                                    "dispatch_outcome_unknown", "local_unavailable"):
+        if review.get("status") in ("awaiting_local", "dispatch_outcome_unknown"):
+            return False, review["status"], str(review.get("reason") or "local review pending"), None
+        if review.get("status") in ("queue_for_retry", "local_unavailable"):
             return False, "review_unavailable", str(review.get("reason") or "reviewers unavailable"), None
         # Anything other than an approval is a rejection the agent can try to fix.
         review_conf = review.get("confidence")
@@ -332,7 +353,10 @@ def _mark_failed(issue_id, reason, extra=None):
 
     def replace(processed):
         """Carry identity from the current record, deliberately replace other fields."""
-        processed[issue_id] = {**_identity(processed.get(issue_id)), **record}
+        prior = processed.get(issue_id) or {}
+        processed[issue_id] = {**_identity(prior),
+                               **({"feature_checkpoint": prior["feature_checkpoint"], "pipeline": "feature_build"}
+                                  if prior.get("feature_checkpoint") else {}), **record}
 
     update_processed(replace)
 
@@ -384,7 +408,10 @@ def _flag_incomplete(gh_repo, issue, reason, flag_kind="build_incomplete", extra
 
     def replace(processed):
         """Intentionally replace the flagged outcome, not the global store."""
-        processed[issue_id] = {**_identity(processed.get(issue_id)), **record}
+        prior = processed.get(issue_id) or {}
+        retained = {"feature_checkpoint": prior["feature_checkpoint"],
+                    "pipeline": "feature_build"} if prior.get("feature_checkpoint") else {}
+        processed[issue_id] = {**_identity(prior), **retained, **record}
 
     update_processed(replace)
 
@@ -566,7 +593,19 @@ def _build_feature(gh, repo_obj, issue, classify_result, config):
     """
     # Issue identifiers and the skill chosen by the classifier.
     repo_name = repo_obj.full_name
-    issue_id = f"{repo_name}:{issue.number}"
+    import local_requests
+    issue_id = local_requests.ReceiptScope(f"{repo_name}:{issue.number}")
+    config = {**config, "_feature_issue_id": issue_id}
+    from local_repo_agent import LocalAgentResponseError
+    if local_requests.pending(issue_id):
+        outcome = local_requests.status(issue_id)
+        if outcome in ("running", "unavailable"):
+            return False, "Waiting for tracked local build inference (" + outcome + ")"
+        if outcome != "done":
+            _flag_incomplete(repo_obj, issue, "Tracked local build dispatch outcome remains unknown",
+                             flag_kind="dispatch_outcome_unknown",
+                             extra={"feature_checkpoint": load_processed().get(issue_id, {}).get("feature_checkpoint")})
+            return False, "dispatch_outcome_unknown"
     skill_name = classify_result.get("skill")
     if not skill_name:
         # A "build" verdict with no resolvable skill is exactly the
@@ -597,6 +636,7 @@ def _build_feature(gh, repo_obj, issue, classify_result, config):
         return False, "build lock busy"
 
     publication = {}
+    build_state = None
     try:
         # Everything below runs while holding the build lock (released in finally).
         token = config.get("GITHUB_TOKEN") or os.getenv("GITHUB_TOKEN", "")
@@ -649,6 +689,16 @@ def _build_feature(gh, repo_obj, issue, classify_result, config):
                 _mark_failed(issue_id, f"Could not create build branch: {e}")
                 return False, f"branch creation failed: {e}"
 
+            if mode == "local_agent" or load_processed().get(issue_id, {}).get("feature_checkpoint"):
+                from feature_checkpoint import FeatureCheckpoint
+                build_state = FeatureCheckpoint(
+                    issue_id, repo_git,
+                    {"repo": repo_name, "title": issue.title, "body": issue.body,
+                     "skill": skill_text, "boundaries": config.get("feature_boundaries"),
+                     "base_branch": base_branch},
+                    classify_result, load_processed, update_processed)
+                mode = build_state.data.get("mode", mode)
+
             # Write the skill files where the agent can read them.
             skill_dir = _materialize_skill(skills_root, skill_name)
             extra_add_dirs = [skill_dir] if skill_dir else None
@@ -656,9 +706,27 @@ def _build_feature(gh, repo_obj, issue, classify_result, config):
             # Build the prompt and run the agent; used_model records which model ran.
             prompt = _build_prompt(issue.title or "", issue.body or "", skill_name, skill_text, boundaries_block)
             used_model = {}
+            if build_state:
+                used_model.update(build_state.data.get("used_model", {}))
+            agent_kwargs = ({"checkpoint": build_state.save_turn,
+                             "resume_state": build_state.data.get("agent_state")} if build_state else {})
             try:
-                raw = _run_build_agent(prompt, config, checkout_path, extra_add_dirs, timeout_s,
-                                       mode=mode, used_model_out=used_model)
+                if build_state and build_state.data["stage"] != "build":
+                    raw = json.dumps(build_state.data["summary"])
+                else:
+                    if build_state:
+                        build_state.save(mode=mode)
+                    raw = _run_build_agent(prompt, config, checkout_path, extra_add_dirs, timeout_s,
+                                           mode=mode, used_model_out=used_model, **agent_kwargs)
+                    if build_state:
+                        repo_git.git.add(A=True)
+                        if mode == "local_agent" and not _changed_files(repo_git):
+                            raise LocalAgentResponseError("Local build made no file changes")
+                        build_state.save("docs", summary=_loads_llm_json_object(raw) or {},
+                                         used_model=used_model, agent_state=None)
+            except (llm_client.LmPoolDeferred, llm_client.LmPoolDispatchUnknown,
+                    LocalAgentResponseError, ProcessedStoreError):
+                raise
             except Exception as e:
                 logger.error(f"feature_build: build agent call failed for {issue_id}: {e}")
                 _mark_failed(issue_id, f"Build agent call failed: {e}")
@@ -676,6 +744,8 @@ def _build_feature(gh, repo_obj, issue, classify_result, config):
             repo_git.git.add(A=True)
             changed = _changed_files(repo_git)
             if not changed:
+                if mode == "local_agent":
+                    raise LocalAgentResponseError("Local build made no file changes")
                 logger.info(f"feature_build: agent made no changes for {issue_id}")
                 _mark_failed(issue_id, "The build agent ran but made no file changes.")
                 return False, "no changes made"
@@ -683,16 +753,27 @@ def _build_feature(gh, repo_obj, issue, classify_result, config):
             # Deterministic docs-completeness gate — one corrective turn,
             # then give up and flag rather than ship an undocumented feature
             # silently. The syntax/review/test guardrails follow below.
-            if config.get("feature_require_docs", True) and not _docs_touched(changed):
+            if ((config.get("feature_require_docs", True) and not _docs_touched(changed))
+                    or (build_state and build_state.data["stage"] == "docs"
+                        and build_state.data.get("agent_state"))):
                 # Ask the agent once more to add docs, keeping its new summary if it returns one.
                 nudge = _DOCS_NUDGE_TMPL.format(files=", ".join(_non_doc_files(changed)))
                 try:
+                    if build_state:
+                        build_state.save("docs")
                     raw2 = _run_build_agent(prompt + "\n\n" + nudge, config, checkout_path,
                                             extra_add_dirs, timeout_s, mode=mode,
-                                            used_model_out=used_model)
+                                            used_model_out=used_model,
+                                            **({"checkpoint": build_state.save_turn,
+                                                "resume_state": build_state.data.get("agent_state")} if build_state else {}))
                     agent_summary2 = _loads_llm_json_object(raw2) or {}
                     if isinstance(agent_summary2, dict):
                         agent_summary = agent_summary2
+                    if build_state:
+                        build_state.save("guard", summary=agent_summary, agent_state=None)
+                except (llm_client.LmPoolDeferred, llm_client.LmPoolDispatchUnknown,
+                        LocalAgentResponseError, ProcessedStoreError):
+                    raise
                 except Exception as e:
                     logger.warning(f"feature_build: docs corrective turn failed for {issue_id}: {e}")
                 # Re-check the real diff; still no docs means flag for a human.
@@ -710,19 +791,49 @@ def _build_feature(gh, repo_obj, issue, classify_result, config):
             # failure goes back to the agent in this same checkout (its work
             # so far is kept) for up to feature_build_correction_rounds turns.
             rounds = max(0, int(config.get("feature_build_correction_rounds", 3) or 0))
-            guard_history = []
+            guard_history = list(build_state.data.get("guard_history", [])) if build_state else []
             review_conf = None
+            if build_state and build_state.data.get("round", 0) > rounds:
+                raise ValueError("Saved build correction budget exceeds the current setting")
             # Each round runs the checks; on failure, record it and either give up or ask for a fix.
-            for rnd in range(rounds + 1):
+            for rnd in range(build_state.data.get("round", 0) if build_state else 0, rounds + 1):
+                if build_state and build_state.data["stage"] == "correct":
+                    raw_fix = _run_build_agent(
+                        prompt + "\n\n" + build_state.data["feedback"], config, checkout_path,
+                        extra_add_dirs, timeout_s, mode=mode, used_model_out=used_model,
+                        checkpoint=build_state.save_turn, resume_state=build_state.data.get("agent_state"))
+                    agent_summary = _loads_llm_json_object(raw_fix) or agent_summary
+                    build_state.save("guard", summary=agent_summary, agent_state=None)
+                if build_state:
+                    build_state.save("guard", round=rnd, summary=agent_summary,
+                                     used_model=used_model, guard_history=guard_history, agent_state=None)
                 ok, kind, detail, review_conf = _run_guardrails(
                     checkout_path, repo_git, repo_name, issue, issue_id, config, used_model.get("key"))
-                guard_history.append({"round": rnd, "gate": kind, "model": used_model.get("model"),
-                                      "detail": detail[:1500]})
+                if kind not in ("awaiting_local", "dispatch_outcome_unknown"):
+                    guard_history.append({"round": rnd, "gate": kind, "model": used_model.get("model"),
+                                          "detail": detail[:1500]})
                 logger.info(f"feature_build: {issue_id} guardrails round {rnd}: {kind}"
                             + (f" — {detail[:300]}" if detail else ""))
                 # All checks passed: stop looping.
                 if ok:
+                    if build_state:
+                        build_state.save(guard_history=guard_history, review_confidence=review_conf)
                     break
+                if kind in ("awaiting_local", "dispatch_outcome_unknown"):
+                    if build_state is None:
+                        from feature_checkpoint import FeatureCheckpoint
+                        build_state = FeatureCheckpoint(
+                            issue_id, repo_git,
+                            {"repo": repo_name, "title": issue.title, "body": issue.body,
+                             "skill": skill_text, "boundaries": config.get("feature_boundaries"),
+                             "base_branch": base_branch},
+                            classify_result, load_processed, update_processed)
+                    build_state.save("guard", round=rnd, summary=agent_summary, used_model=used_model,
+                                     mode=mode, guard_history=guard_history, agent_state=None,
+                                     consume_receipts=False)
+                    build_state.pause(detail, uncertain=kind == "dispatch_outcome_unknown"
+                                      and not local_requests.pending(issue_id))
+                    return False, kind
                 # Details saved on the issue record if this build is flagged.
                 record = {"build_mode": mode, "build_model": used_model.get("model"),
                           "guardrail_rounds": guard_history, "failure_gate": kind,
@@ -742,9 +853,24 @@ def _build_feature(gh, repo_obj, issue, classify_result, config):
                                      flag_kind="guardrails_failed", extra=record)
                     return False, f"guardrails failed: {kind}"
                 # Send the failure back to the agent and let it fix things in place.
+                if build_state:
+                    from fix_progress import FixProgress
+                    progress = FixProgress(build_state.data["identity"], build_state.data.get("progress"))
+                    progress.record({"kind": kind, "detail": detail,
+                                     "receipt_ids": local_requests.evidence(issue_id)},
+                                    "lm" if mode == "local_agent" else "cloud")
+                    if mode == "local_agent" and progress.cloud_allowed(config):
+                        alternate = _build_mode({**config, "LM_REPO_TOOLS": False})
+                        if alternate:
+                            mode = alternate
                 feedback = _GUARDRAIL_FEEDBACK_TMPL.format(
                     round=rnd + 1, rounds=rounds, gate=_GATE_LABELS.get(kind, kind),
                     detail=detail[:6000])
+                if build_state:
+                    build_state.save("correct", round=rnd + 1, feedback=feedback, agent_state=None,
+                                     summary=agent_summary, used_model=used_model,
+                                     guard_history=guard_history, progress=progress.data, mode=mode)
+                    continue
                 try:
                     raw_fix = _run_build_agent(prompt + "\n\n" + feedback, config, checkout_path,
                                                extra_add_dirs, timeout_s, mode=mode,
@@ -878,6 +1004,34 @@ def _build_feature(gh, repo_obj, issue, classify_result, config):
             logger.info(f"feature_build: {issue_id} built -> {pr_url}")
             return True, pr_url
     # Any unexpected error is logged and recorded instead of raised.
+    except (llm_client.LmPoolDeferred, llm_client.LmPoolDispatchUnknown) as e:
+        if build_state is None:
+            raise
+        build_state.pause(str(e), uncertain=isinstance(e, llm_client.LmPoolDispatchUnknown)
+                          and not local_requests.pending(issue_id))
+        return False, str(e)
+    except LocalAgentResponseError as e:
+        if build_state is None:
+            raise
+        from fix_progress import FixProgress
+        progress = FixProgress(build_state.data["identity"], build_state.data.get("progress"))
+        recorded = progress.record({"kind": "invalid_json", "detail": str(e),
+                                    "receipt_ids": local_requests.evidence(issue_id)}, "lm")
+        count = build_state.data.get("generation_failures", 0) + int(recorded)
+        build_state.data.update(progress=progress.data, generation_failures=count)
+        build_state.data["consumed_requests"] = sorted(
+            set(build_state.data.get("consumed_requests", [])) | set(local_requests.evidence(issue_id)))
+        if progress.cloud_allowed(config):
+            alternate = _build_mode({**config, "LM_REPO_TOOLS": False})
+            if alternate:
+                build_state.data.update(mode=alternate, agent_state=None)
+        # Retain the pre-inference snapshot: the failed executor may have rolled back live edits.
+        if count >= max(2, int(config.get("feature_build_correction_rounds", 3)) + 1):
+            build_state.pause("Local build repeatedly returned unusable output", uncertain=True)
+        else:
+            build_state.pause(str(e))
+        local_requests.consume(issue_id, build_state.data["consumed_requests"])
+        return False, str(e)
     except ProcessedStoreError:
         raise
     except Exception as e:
@@ -901,4 +1055,9 @@ def _build_feature(gh, repo_obj, issue, classify_result, config):
         return False, message
     # Always release the build lock.
     finally:
-        _BUILD_LOCK.release()
+        try:
+            if load_processed().get(issue_id, {}).get("status") in (
+                    "feature_built", "feature_failed", "feature_flagged"):
+                local_requests.retire_completed(issue_id)
+        finally:
+            _BUILD_LOCK.release()

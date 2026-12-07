@@ -497,6 +497,21 @@ def scan_feature_requests(gh, config):
                         continue
                 except Exception as e:
                     logger.warning(f"feature_drive: could not reconcile published feature for {issue_id}: {e}")
+                if prior.get("pipeline") == "feature_build" and prior.get("status") in (
+                        "awaiting_local", "feature_building"):
+                    try:
+                        stamp = datetime.fromisoformat(prior["timestamp"])
+                        if (datetime.now() - stamp).total_seconds() < max(1, float(config.get("lm_pool_poll_s", 15))):
+                            continue
+                    except (KeyError, ValueError, TypeError):
+                        logger.warning("feature_drive: invalid local resume timestamp or poll interval for %s", issue_id)
+                    saved = prior.get("feature_checkpoint") or {}
+                    if saved.get("classify_result"):
+                        from feature_build import build_feature
+                        build_feature(gh, repo_obj, issue, saved["classify_result"], config)
+                        handled += 1
+                        processed = load_processed()
+                        continue
                 if prior.get("pipeline") == "fix_engine" or (
                         prior.get("status") and not retrying
                         and prior.get("status") not in _RECLASSIFY_STATUSES):
@@ -504,7 +519,7 @@ def scan_feature_requests(gh, config):
                     # no-mutating-agent fallback) — that pipeline owns it now.
                     # scan_repo_issues skips feature-marker issues, so resume
                     # an awaiting_review here; its own 1h timer still applies.
-                    if prior.get("status") == "awaiting_review":
+                    if prior.get("status") in ("awaiting_review", "awaiting_local"):
                         handled += 1
                         try:
                             from fix_engine import process_single_issue

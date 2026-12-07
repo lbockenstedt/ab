@@ -1114,7 +1114,12 @@ async def pr_review_acknowledge_local_hold(request: Request):
         if not _claim_issue(lock_id):
             return False
         try:
+            import local_requests
+            if (local_requests.pending(lock_id)
+                    and local_requests.status(lock_id) in ("running", "unavailable")):
+                return False
             acknowledge_pr_hold(repo_name, number, marker_id)
+            local_requests.acknowledge_stopped(lock_id)
             return True
         finally:
             _release_issue(lock_id)
@@ -3903,6 +3908,8 @@ async def save_settings(request: Request):
     config_data["FIX_MODEL_LADDER"] = data.get("FIX_MODEL_LADDER") == "on"
     # Review model ladder on or off (fix_engine._review_ladder).
     config_data["REVIEW_MODEL_LADDER"] = data.get("REVIEW_MODEL_LADDER") == "on"
+    if "LM_REPO_TOOLS_present" in data:
+        config_data["LM_REPO_TOOLS"] = data.get("LM_REPO_TOOLS") == "on"
     # Model-policy overrides (blank = use .github/model-policy.json): who reviews, who
     # writes, and the bar. A bad confidence is dropped, never saved.
     for _k in ("REVIEW_LADDER_MODELS", "REVIEW_FRONTIER_FOR_CLAUDE", "REVIEW_FRONTIER_FOR_OTHER",
@@ -5106,12 +5113,38 @@ async def retry_issue(request: Request):
     # It must look like "repo:number".
     if not issue_id or ":" not in issue_id:
         return JSONResponse(status_code=400, content={"message": "Invalid issue_id format. Expected 'repo:num'"})
+    if data.get("local_stopped_confirmed") is True:
+        return await asyncio.to_thread(_retry_issue_when_idle, issue_id, True)
     return await asyncio.to_thread(_retry_issue_when_idle, issue_id)
 
 
-def _retry_issue_when_idle(issue_id):
+def _retry_issue_when_idle(issue_id, local_stopped_confirmed=False):
     """Reject an active retry explicitly, then queue only after releasing admission."""
-    result = _run_issue_action(issue_id, lambda: None)
+    def reconcile_retry():
+        """An explicit stopped acknowledgement is required before discarding an unknown dispatch."""
+        import local_requests
+        # Status is read-only; only an explicit operator acknowledgement may discard unknown work.
+        if not local_requests.pending(issue_id):
+            return None
+        outcome = local_requests.status(issue_id)
+        if outcome in ("running", "unavailable"):
+            return JSONResponse(status_code=409, content={"message": "Local inference is still running or "
+                                "its status is unavailable; Retry has not started new work."})
+        if outcome == "unknown":
+            if not local_stopped_confirmed:
+                return JSONResponse(status_code=409, content={
+                    "requires_local_ack": True,
+                    "message": "The previous local dispatch cannot be reconciled. Confirm independently "
+                               "that it has stopped before retrying; otherwise work may run twice."})
+            local_requests.acknowledge_stopped(issue_id)
+            def acknowledge(current):
+                """The operator, not a poller, has approved recovery from this interruption."""
+                if issue_id in current:
+                    current[issue_id].pop("_processing_unfinished", None)
+            update_processed(acknowledge)
+            logger.warning("Operator acknowledged previous local dispatch stopped for %s", issue_id)
+
+    result = _run_issue_action(issue_id, reconcile_retry)
     if isinstance(result, JSONResponse):
         return result
     # Split it.
@@ -5121,7 +5154,16 @@ def _retry_issue_when_idle(issue_id):
 
     def run_fix():
         """Fix the issue and log the result."""
-        success, msg = process_single_issue(repo_name, int(issue_num))
+        record = load_processed().get(issue_id, {})
+        saved = record.get("feature_checkpoint") or {}
+        if record.get("pipeline") == "feature_build" and saved.get("classify_result"):
+            from feature_build import build_feature
+            config = load_config()
+            gh = Github(config.get("GITHUB_TOKEN") or os.getenv("GITHUB_TOKEN"))
+            repo = gh.get_repo(repo_name)
+            success, msg = build_feature(gh, repo, repo.get_issue(int(issue_num)), saved["classify_result"], config)
+        else:
+            success, msg = process_single_issue(repo_name, int(issue_num))
         if success:
             logger.info(f"Manual retry successful for {issue_id}")
         else:
