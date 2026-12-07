@@ -170,7 +170,7 @@ class DeletedCommentRecovery(unittest.TestCase):
         self.src = SRC.read_text(encoding="utf-8")
 
     def _block(self):
-        m = re.search(r"\n        if existing:\n(.+?)\n            action = \"created\"\n",
+        m = re.search(r"\n            if existing:\n(.+?)\n                action = \"created\"\n",
                       self.src, re.S)
         self.assertIsNotNone(m, "could not locate the comment upsert block")
         return m.group(0)
