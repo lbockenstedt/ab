@@ -1,0 +1,214 @@
+"""Persist local request identities so a lost AB process never implies permission to replay."""
+import hashlib
+import json
+import os
+import logging
+import re
+import threading
+import time
+import uuid
+
+from config_store import CONFIG_DIR, ProcessedStoreError, _atomic_write_json
+
+PATH = os.path.join(CONFIG_DIR, "local_requests.json")
+_LOCK = threading.RLock()
+
+
+class ReceiptScope(str):
+    """Carry request-specific deliveries across an owner's worker threads, not between runs."""
+
+    def __new__(cls, value):
+        """Retain string scope compatibility with history, logging and existing callers."""
+        instance = super().__new__(cls, value)
+        instance.delivered = set()
+        return instance
+
+
+def _read():
+    """Unreadable receipts fail closed; they are not an empty queue."""
+    try:
+        with open(PATH, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        raise ProcessedStoreError("Local request journal is unreadable") from exc
+    if not isinstance(data, dict):
+        raise ProcessedStoreError("Local request journal is not an object")
+    # Validate all scopes: corruption must never make an old dispatch disappear.
+    for key, row in data.items():
+        if (not re.fullmatch(r"[a-f0-9]{64}", key) or not isinstance(row, dict)
+                or not isinstance(row.get("scope"), str) or not isinstance(row.get("task"), str)
+                or not isinstance(row.get("request_id"), str)
+                or not re.fullmatch(r"[0-9]{10}-[a-f0-9]{32}", row["request_id"])
+                or ("result" in row and not isinstance(row["result"], dict))):
+            raise ProcessedStoreError("Invalid local request journal row")
+    return data
+
+
+def _change(edit):
+    """Serialize strict atomic updates independently of mutable issue history."""
+    with _LOCK:
+        rows = _read()
+        result = edit(rows)
+        try:
+            _atomic_write_json(PATH, rows)
+        except OSError as exc:
+            raise ProcessedStoreError("Could not persist local request identity") from exc
+        return result
+
+
+def pending(scope):
+    """Return only this operation's unresolved requests; never infer completion from age."""
+    with _LOCK:
+        return {key: row for key, row in _read().items() if row.get("scope") == str(scope)}
+
+
+def evidence(scope):
+    """Identify completed inference observations so a crash cannot count one failure twice."""
+    with _LOCK:
+        return sorted(scope.delivered) if isinstance(scope, ReceiptScope) else []
+
+
+def consume(scope, request_ids=None):
+    """Remove only results delivered to this owner stage, after its safe host boundary."""
+    # Hold the lock from selecting exact IDs through the durable removal.
+    with _LOCK:
+        ids = set(evidence(scope) if request_ids is None else request_ids)
+        if not ids:
+            return
+        keys = {key for key, row in pending(scope).items()
+                if row["request_id"] in ids and "result" in row}
+        if not keys:
+            return
+
+        def remove(rows):
+            """Parallel or recovered results not yet handed to the owner remain durable."""
+            for key in keys:
+                row = rows.get(key)
+                if (row and row["scope"] == str(scope)
+                        and row["request_id"] in ids and "result" in row):
+                    del rows[key]
+
+        _change(remove)
+        if isinstance(scope, ReceiptScope):
+            scope.delivered.difference_update(ids)
+
+
+def retire_completed(scope):
+    """Retire an owner's completed phase; its durable host marker must still protect restart."""
+    with _LOCK:
+        consume(scope, [row["request_id"] for row in pending(scope).values() if "result" in row])
+
+
+def _status(client, row):
+    """A status lookup cannot start inference, even on an older hub."""
+    return client.request_sync("LLM_COMPLETE", {
+        "operation": "status", "task": row["task"], "request_id": row["request_id"],
+    }, timeout=30, report_failure=True)
+
+
+def complete(client, payload, scope, timeout):
+    """Save identity before dispatch; an unresolved identical turn is queried, never resubmitted."""
+    key = hashlib.sha256(json.dumps([str(scope), payload], sort_keys=True).encode()).hexdigest()
+
+    def claim(rows):
+        """Allocate once per unresolved logical turn, before touching the network."""
+        if key in rows:
+            return rows[key], False
+        if any(old["scope"] == str(scope) and "result" not in old for old in rows.values()):
+            return None, False
+        if len(rows) >= 4096:
+            raise ProcessedStoreError("Local request journal is full of unresolved work")
+        row = {"scope": str(scope), "task": payload["task"],
+               "request_id": f"{int(time.time())}-{uuid.uuid4().hex}"}
+        rows[key] = row
+        return row, True
+
+    for _ in range(2):
+        row, fresh = _change(claim)
+        if row is not None:
+            break
+        outcome = reconcile(scope, client)
+        if outcome != "done":
+            code = {"running": "request_running", "unavailable": "request_status_unavailable"}
+            return {"status": "ERROR", "code": code.get(outcome, "dispatch_outcome_unknown")}
+    else:
+        return {"status": "ERROR", "code": "dispatch_outcome_unknown"}
+    reply = row.get("result") if "result" in row else (
+        client.request_sync("LLM_COMPLETE", {**payload, "request_id": row["request_id"]},
+                            timeout=timeout, report_failure=True) if fresh else _status(client, row))
+    if not isinstance(reply, dict):
+        return {"status": "ERROR", "code": "dispatch_outcome_unknown"}
+    state = reply.get("request_state")
+    if state == "running":
+        return {"status": "ERROR", "code": "request_running"}
+    if state == "unknown" or (not fresh and "result" not in row and state != "done"):
+        return {"status": "ERROR", "code": "dispatch_outcome_unknown"}
+    # Legacy hubs can finish a new request, but cannot reconcile a lost one.
+    terminal = state == "done" or reply.get("status") == "SUCCESS" or reply.get("code") in (
+        "no_capacity", "no_hub", "not_configured", "invalid_request",
+        "truncated_response", "invalid_response", "invalid_python", "inference_failed", "inference_timeout")
+    if terminal:
+        def cache(rows):
+            """The result is durable before returning it; only its owner can consume it."""
+            if key in rows:
+                if reply.get("code") in ("no_capacity", "no_hub", "not_configured", "invalid_request"):
+                    # Admission refusal ran no model and has no output for a host to consume.
+                    del rows[key]
+                else:
+                    rows[key]["result"] = reply
+        _change(cache)
+        with _LOCK:
+            if isinstance(scope, ReceiptScope) and key in pending(scope):
+                scope.delivered.add(row["request_id"])
+    return reply
+
+
+def reconcile(scope, client):
+    """Only explicit terminal receipts permit recovery; a hub restart remains unknown."""
+    rows = pending(scope)
+    if not rows:
+        return "untracked"
+    if client is None and any("result" not in row for row in rows.values()):
+        return "unavailable"
+    states = []
+    for key, row in rows.items():
+        if "result" in row:
+            states.append("done")
+            continue
+        try:
+            reply = _status(client, row)
+        except Exception as exc:
+            # Status is read-only. Transport failures are not evidence of model failure.
+            logging.getLogger("AppBuilder").warning("Local request status unavailable (%s)", type(exc).__name__)
+            return "unavailable"
+        state = reply.get("request_state") if isinstance(reply, dict) else None
+        if state == "done":
+            def cache(current, key=key, reply=reply):
+                """Retain proof and result until the original turn consumes it or its inputs change."""
+                if key in current:
+                    current[key]["result"] = reply
+            _change(cache)
+        states.append(state)
+    if any(state not in ("running", "done") for state in states):
+        return "unknown"
+    return "running" if "running" in states else "done"
+
+
+def status(scope):
+    """Query through the existing authenticated hub connection, never a new endpoint."""
+    from workers import _get_hub_agent_client
+    return reconcile(scope, _get_hub_agent_client())
+
+
+def acknowledge_stopped(scope):
+    """Discard only an operator-confirmed stopped operation, never from an automatic retry."""
+    def remove(rows):
+        """Other operations' identities and results remain untouched."""
+        for key, row in list(rows.items()):
+            if row["scope"] == str(scope):
+                del rows[key]
+    with _LOCK:
+        if pending(scope):
+            _change(remove)
