@@ -2890,9 +2890,7 @@ def _rework_brief(rounds):
 
 def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_model_out=None, rework=False,
                automatic=False):
-    """Entry point for the UI's per-PR "Fix" button (routes.py
-    /api/pr-review/fix) — the ONLY way this ever runs; AppBuilder never applies a
-    PR fix on its own. A human clicks Fix, and this:
+    """Run a PR fix from the UI's Fix button or automatic remediation:
 
       0. If the persisted panel critique objects to the PR's DESCRIPTION
          rather than its code, repairs the description instead (see
