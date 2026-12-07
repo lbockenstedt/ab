@@ -2663,7 +2663,7 @@ def _diff_context_paths(prompt, limit):
     return paths[:limit]
 
 
-def _full_file_context(repo, head_sha, prompt, can_fetch_itself):
+def _full_file_context(repo, head_sha, prompt, can_fetch_itself, checkout_path=None):
     """Full text of the files this diff touches, as a prompt addendum ("" if none).
 
     Reviewers overwhelmingly reject on one question: "does this symbol exist /
@@ -2673,15 +2673,15 @@ def _full_file_context(repo, head_sha, prompt, can_fetch_itself):
 
     Best-effort by construction — a file that can't be fetched is skipped, never
     raised, because a review must not fail over missing context."""
-    # No repo/commit: nothing can be fetched.
-    if repo is None or head_sha is None:
+    # Issue reviews use the proposed working tree even without a GitHub ref.
+    if not checkout_path and (repo is None or head_sha is None):
         return ""
     # Fetch each touched file (up to the file limit); failures are skipped.
     paths = _diff_context_paths(prompt, _REVIEW_TOOL_MAX_FILES)
     blocks = []
     for p in paths:
         try:
-            out = _fetch_repo_file_for_review(repo, head_sha, p)
+            out = _fetch_repo_file_for_review(repo, head_sha, p, checkout_path=checkout_path)
         except Exception:  # noqa: BLE001 — context is optional; skip this file
             continue
         if "content" in out:
@@ -2704,7 +2704,9 @@ def _full_file_context(repo, head_sha, prompt, can_fetch_itself):
 
 def _run_reviewer_turn(prompt, system_prompt, reviewer_candidate, task_id, repo, head_sha,
                        repo_checkout_path=None):
-    """One reviewer's turn. With repo+head_sha AND a provider that can actually
+    """One reviewer's turn. Local seats use bounded JSON tool requests on the
+    same host-side review loop; no source is executed on an inference worker.
+    With repo+head_sha AND a provider that can actually
     receive `tools=`, runs a bounded tool-calling loop (fetch_repo_file, up to
     _REVIEW_TOOL_MAX_ITER turns / _REVIEW_TOOL_MAX_FILES files) before
     producing final text.
@@ -2761,6 +2763,21 @@ def _run_reviewer_turn(prompt, system_prompt, reviewer_candidate, task_id, repo,
     model = (reviewer_candidate or {}).get("model")
     is_claude_cli = (provider or "").lower().strip() == "claude_cli"
     config = load_config()
+    local_adapter = None
+    # Local inference drives the same review loop; it cannot execute code on a worker.
+    if (provider == "lm" and config.get("LM_REPO_TOOLS", True)
+            and (repo_checkout_path or (repo is not None and head_sha is not None))):
+        from local_repo_agent import POOL_TOOL_SYSTEM, PoolToolAdapter
+
+        def complete_turn(serialized):
+            """Use the pinned local role without retrying completed or unknown jobs."""
+            task = reviewer_candidate["lm_task"]
+            return llm_client.lm_complete(
+                task, serialized, POOL_TOOL_SYSTEM,
+                {**config, "lm_llm_tasks": {task: task}, "lm_pool_only": True, "lm_pool_wait_s": 0},
+                defer_local=True, response_format="json", request_scope=task_id)
+
+        local_adapter = PoolToolAdapter(complete_turn)
 
     def _dispatch(messages, tools=None, **kwargs):
         """Run this exact turn: against reviewer_candidate directly (no
@@ -2769,6 +2786,8 @@ def _run_reviewer_turn(prompt, system_prompt, reviewer_candidate, task_id, repo,
         requirements-based call_llm (the picker chooses a strong, large-capable
         reviewer at the lowest available cost) for the no-candidates Default
         Reviewer case."""
+        if local_adapter is not None:
+            return local_adapter(messages, tools)
         # No pinned candidate: let the picker choose a strong reviewer.
         if reviewer_candidate is None:
             from model_selection import LlmRequirements
@@ -2782,11 +2801,13 @@ def _run_reviewer_turn(prompt, system_prompt, reviewer_candidate, task_id, repo,
             raise err if isinstance(err, Exception) else Exception(str(err))
         return result
 
-    # LM seats are prompt-only: no tools, and a miss raises so the seat counts as failed.
-    if provider == "lm":
-        text = llm_client.lm_complete(reviewer_candidate["lm_task"], prompt, system_prompt,
+    # With tools disabled/unavailable, retain bounded inline context and local routing.
+    if provider == "lm" and local_adapter is None:
+        file_ctx = _full_file_context(repo, head_sha, prompt, can_fetch_itself=False,
+                                      checkout_path=repo_checkout_path)
+        text = llm_client.lm_complete(reviewer_candidate["lm_task"], prompt + file_ctx, system_prompt,
                                       {**config, "lm_llm_tasks": {reviewer_candidate["lm_task"]: reviewer_candidate["lm_task"]}},
-                                      defer_local=True)
+                                      defer_local=True, request_scope=task_id)
         if text is None:
             raise RuntimeError("LM review pass %s unavailable" % reviewer_candidate["lm_task"])
         return text
@@ -2808,9 +2829,10 @@ def _run_reviewer_turn(prompt, system_prompt, reviewer_candidate, task_id, repo,
         return _dispatch(messages, repo_checkout_path=repo_checkout_path, enable_native_tools=True,
                          json_schema=_REVIEWER_JSON_SCHEMA)
     # Providers that cannot use tools here get the touched files inline instead.
-    supports_tools = not (repo is None or head_sha is None or is_claude_cli)
+    supports_tools = local_adapter is not None or not (repo is None or head_sha is None or is_claude_cli)
     if not supports_tools:
-        extra = _full_file_context(repo, head_sha, prompt, can_fetch_itself=False)
+        extra = _full_file_context(repo, head_sha, prompt, can_fetch_itself=False,
+                                    checkout_path=repo_checkout_path)
         messages = [{"role": "system", "content": system_prompt},
                    {"role": "user", "content": prompt + extra}]
         return _dispatch(messages)
@@ -2824,7 +2846,8 @@ def _run_reviewer_turn(prompt, system_prompt, reviewer_candidate, task_id, repo,
     # in fact confirmed fine by the OTHER reviewer on the same panel. Hand them
     # the same files up front; the tool then covers only genuinely out-of-diff
     # questions.
-    file_ctx = _full_file_context(repo, head_sha, prompt, can_fetch_itself=True)
+    file_ctx = _full_file_context(repo, head_sha, prompt, can_fetch_itself=True,
+                                  checkout_path=repo_checkout_path)
     prompt = prompt + (
         "\n\nThe diff above may be TRUNCATED (large files/diffs are capped). "
         "You have a fetch_repo_file tool that reads the ACTUAL file at this "
@@ -2911,6 +2934,8 @@ def _run_reviewer_turn(prompt, system_prompt, reviewer_candidate, task_id, repo,
     try:
         final = _dispatch(messages)
     except Exception as e:  # noqa: BLE001 — fall back to the old behaviour on any failure
+        if local_adapter is not None:
+            raise
         logger.info(f"reviewer wrap-up turn failed ({e}) — falling back to last tool-turn text")
         return last_text
     # Return the final answer, or the last text if the answer is empty.
@@ -5239,8 +5264,7 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
             requirements = LlmRequirements(complexity="large", needs_structured_output=True)
         # A fresh fix (no earlier-attempt exclusions, no pin) goes to the LM pool
         # first; the checkout path below bypasses call_llm's lm_task routing.
-        # cloud_ok (the run's last attempt, fix_frontier_last_attempt) lets pool-only mode fall through
-        # to the next untried cloud rung of the coding ladder after the pool has failed.
+        # cloud_ok requires measured local stagnation, never an attempt number or busy worker.
         local_first = (local_first or (llm_client.lm_pool_only(config) and not cloud_ok)
                        or not (requirements.exclude_models or requirements.pin_key or requirements.restrict))
         if requirements.pin_key or requirements.restrict in ("cloud", "claude"):
@@ -5289,8 +5313,16 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
         # Frontier findings go to the local coder first; a miss (or an unusable
         # reply, which the caller's retry handles) falls through to the cloud.
         if local_first:
+            if isinstance(used_model_out, dict):
+                mapping = config.get("lm_llm_tasks")
+                target = (mapping if isinstance(mapping, dict) else llm_client.DEFAULT_LM_TASKS).get("fix")
+                if target:
+                    used_model_out.update(provider="lm", model="lm:" + target,
+                                          key=llm_client._model_key("lm_pool", "", target))
             _local = llm_client.lm_complete("fix", prompt, "You are a master coder. Only return a JSON object.",
-                                            config, defer_local=True)
+                                            config, defer_local=True,
+                                            repo_checkout_path=repo_path if _native else None,
+                                            request_scope=task_id)
             if _local is not None:
                 if isinstance(used_model_out, dict):
                     mapping = config.get("lm_llm_tasks")
@@ -5308,13 +5340,15 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
         if isinstance(used_model_out, dict):
             logger.info("Fix generated by %s / %s.", used_model_out.get("provider"), used_model_out.get("model"))
         return _reply
+    except ProcessedStoreError:
+        raise
     except (llm_client.LlmHumanEscalationNeeded, llm_client.LLMCreditExhausted,
             llm_client.LmPoolDeferred, llm_client.LmPoolDispatchUnknown):
         # Typed control-flow signals from the picker must reach the fix loop's
         # dedicated handlers with their type intact. A plain LmPoolUnavailable
         # (not_configured, error, empty pool) is an ordinary failure of this
-        # attempt, so it is wrapped below and the loop's bounded retry and
-        # cloud_ok final attempt can run. Wrapping them in a bare
+        # attempt, so it is wrapped below and the bounded local retry can run.
+        # Infrastructure misses never authorize cloud. Wrapping them in a bare
         # Exception here erased LlmHumanEscalationNeeded's type, so the loop's
         # `except LlmHumanEscalationNeeded` (which posts the clean "held for
         # human review" note and stops) never fired — the escalation fell to the
@@ -5324,6 +5358,9 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
         raise
     # Any other error becomes a generic fix-generation failure.
     except Exception as e:
+        from local_repo_agent import LocalAgentResponseError
+        if isinstance(e, LocalAgentResponseError):
+            raise
         raise Exception(f"Fix generation failed: {e}")
 
 
@@ -6485,7 +6522,8 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
     """Core logic to fix a single issue. Used by poller and manual triggers."""
     global state
     # Claim the issue so no other worker processes it at the same time.
-    issue_id = f"{repo_name}:{issue_num}"
+    import local_requests
+    issue_id = local_requests.ReceiptScope(f"{repo_name}:{issue_num}")
     if not _claim_issue(issue_id):
         logger.info(f"{issue_id}: already being processed by another worker — skipping duplicate.")
         return False, "Already being processed"
@@ -6519,6 +6557,19 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
         processed = load_processed()
         issue_info = processed.get(issue_id, {})
         if issue_info.get("status") == "processing" and issue_info.get("_processing_unfinished"):
+            import local_requests
+            if local_requests.pending(issue_id):
+                outcome = local_requests.status(issue_id)
+                if outcome in ("running", "done", "unavailable"):
+                    def recover_local(current):
+                        """Only a tracked inference wait, not arbitrary host work, is resumable."""
+                        rec = current.get(issue_id)
+                        if rec and rec.get("status") == "processing" and rec.get("_processing_unfinished"):
+                            rec.update(status="awaiting_local", reason="Reconciling tracked local inference",
+                                       timestamp=datetime.now().isoformat())
+                            rec.pop("_processing_unfinished", None)
+                    update_processed(recover_local)
+                    return False, "Tracked local inference is " + outcome + "; queued for safe resume"
             def hold_interrupted(current):
                 """Do not automatically replay work whose previous process disappeared."""
                 rec = current.get(issue_id)
@@ -6539,6 +6590,20 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
         # is carried into the terminal processed entry.
         was_reopened = bool(issue_info.get("reopened"))
         if issue_info.get("status") == "awaiting_local":
+            import local_requests
+            if local_requests.pending(issue_id):
+                outcome = local_requests.status(issue_id)
+                if outcome in ("running", "unavailable"):
+                    return False, "Waiting for tracked local inference (" + outcome + ")"
+                if outcome != "done":
+                    def hold_unknown(current):
+                        """An absent/expired receipt is not evidence that a worker stopped."""
+                        if issue_id in current:
+                            current[issue_id].update(status="awaiting_human",
+                                                    reason="Tracked local dispatch outcome remains unknown")
+                    update_processed(hold_unknown)
+                    _notify_human_hold(repo_obj, issue, issue_id)
+                    return False, "Tracked local dispatch outcome remains unknown"
             last_attempt = issue_info.get("timestamp")
             if last_attempt:
                 try:
@@ -6818,8 +6883,13 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                     logger.debug("landed-fix pre-check skipped for %s: %s", issue_id, _pe)
 
             # Fix attempts: generate, apply, review and test, escalating between attempts.
+            from fix_progress import FixProgress
+            progress = FixProgress([issue.body or "", repo_git.head.commit.hexsha],
+                                   issue_info.get("fix_progress"))
             previous_model_out = {}
             for attempt in range(1, max_attempts + 1):
+                failure_before = last_failure
+                attempt_receipts = []
                 try:
                     # Show progress for this attempt.
                     update_task_state(task_id=issue_id, task_name=f"Fix Attempt {attempt}/{max_attempts} for {issue_id}", action="start", stage="fix")
@@ -6858,13 +6928,16 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                                                 retarget=(last_failure.get("kind") == "review_rejected"),
                                                 avoid_paths=sorted(modified_paths),
                                                 local_first=_frontier_rework_local(last_failure, previous_model_out),
-                                                cloud_ok=bool(attempt == max_attempts and max_attempts > 1
-                                                              and config.get("fix_frontier_last_attempt", True)))
+                                                cloud_ok=progress.cloud_allowed(config))
                         success_applied, fixes, confidence = parse_and_apply(
                             fix_code, path, feedback_out=parse_feedback, repo_full_name=_fleet_guard_repo,
                             function_edits=_func_edits,
                             shown_text=used_model_out.get("shown_text"))
                     # Remember which model built this fix.
+                    if success_applied:
+                        # The durable unfinished-host marker now protects the parsed proposal.
+                        attempt_receipts = local_requests.evidence(issue_id)
+                        local_requests.retire_completed(issue_id)
                     built_key = used_model_out.get("key")
                     previous_model_out = dict(used_model_out)
                     # Every attempt's reply hash, so the failure log can flag a repeated reply.
@@ -6988,7 +7061,7 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                         if _fleet:
                             logger.warning(f"Fleet rules failed for {issue_id}: {_fleet[:400]}")
                             error_context = FLEET_FEEDBACK % _fleet
-                            last_failure = {"kind": "review_rejected", "detail": _fleet,
+                            last_failure = {"kind": "fleet_rules", "detail": _fleet,
                                             "confidence": 0.0}
                             try:
                                 repo_git.git.reset("--hard", "HEAD")
@@ -7036,6 +7109,7 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                                     }
 
                                 update_processed(queue_review)
+                                local_requests.retire_completed(issue_id)
                                 update_task_state(task_id=issue_id, action="end")
                                 return False, f"Review queued for retry in 1 hour ({_q_reason})."
 
@@ -7083,7 +7157,8 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                                 except Exception: pass
                                 reqs = next_attempt_requirements(reqs, last_failure["kind"], built_key, config)
                                 continue
-
+                        attempt_receipts += local_requests.evidence(issue_id)
+                        local_requests.retire_completed(issue_id)
                         # Run the tests (after preparing the environment), unless QA is turned off.
                         if config.get("qa_enabled", True):
                             before_verify = _worktree_state(path)
@@ -7228,7 +7303,11 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                     # provider (e.g. a pinned P1 that's unreachable → try P2/P3).
                     logger.warning(f"Attempt {attempt} errored ({inner_e}); escalating to the next provider/attempt.")
                     error_context = f"Previous attempt failed with: {str(inner_e)[:300]}"
-                    last_failure = {"kind": "error", "detail": str(inner_e)[:300]}
+                    from local_repo_agent import LocalAgentResponseError
+                    _kind = "error"
+                    if isinstance(inner_e, LocalAgentResponseError):
+                        _kind = "invalid_json"
+                    last_failure = {"kind": _kind, "detail": str(inner_e)[:300]}
                     try:
                         repo_git.git.reset("--hard", "HEAD")
                         repo_git.git.clean("-fd")
@@ -7240,6 +7319,18 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                         reqs = next_attempt_requirements(reqs, "error", _fk, config)
                     reqs = next_attempt_requirements(reqs, last_failure["kind"], built_key, config)
                     continue
+
+                finally:
+                    if last_failure is not failure_before:
+                        last_failure["receipt_ids"] = sorted(set(
+                            attempt_receipts + local_requests.evidence(issue_id)))
+                        progress.record(last_failure, (used_model_out or {}).get("provider", "lm"))
+                        def save_progress(current):
+                            """Carry stall evidence across capacity waits and later scans."""
+                            if issue_id in current:
+                                current[issue_id]["fix_progress"] = progress.data
+                        update_processed(save_progress)
+                        local_requests.retire_completed(issue_id)
 
             # All attempts failed.
             if not success:
@@ -7284,7 +7375,7 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                     _prior = current.get(issue_id) or {}
                     current[issue_id] = {
                         # Keep a hand-off's context so the row says how it got here.
-                        **{k: _prior[k] for k in ("pipeline", "handoff_reason", "feature_skill",
+                        **{k: _prior[k] for k in ("pipeline", "handoff_reason", "feature_skill", "fix_progress",
                                                  "classifier_reason") if k in _prior},
                         **_retry_budget(_prior),
                         "status": "failed",
@@ -7613,6 +7704,8 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
 
     except llm_client.LmPoolUnavailable as e:
         deferred = isinstance(e, llm_client.LmPoolDeferred)
+        import local_requests
+        reconcilable = isinstance(e, llm_client.LmPoolDispatchUnknown) and bool(local_requests.pending(issue_id))
         stamp = datetime.now().isoformat()
         reason = str(e)
 
@@ -7625,7 +7718,7 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                 rec["auto_retries"] = max(0, int(rec.get("auto_retries") or 0) - 1)
             rec.pop("_auto_retry_in_flight", None)
             rec.pop("_processing_unfinished", None)
-            rec.update(status="awaiting_local" if deferred else "awaiting_human",
+            rec.update(status="awaiting_local" if deferred or reconcilable else "awaiting_human",
                        reason=reason, timestamp=stamp)
             if pending_review_fix is not None:
                 rec["pending_fix"] = pending_review_fix
@@ -7640,7 +7733,7 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
         if not saved:
             logger.warning("%s: local wait not saved because the issue record was removed", issue_id)
             return False, "Issue record removed while processing"
-        if isinstance(e, llm_client.LmPoolDispatchUnknown):
+        if isinstance(e, llm_client.LmPoolDispatchUnknown) and not reconcilable:
             _notify_human_hold(repo_obj, issue, issue_id)
         logger.warning("%s: %s", issue_id, e)
         return False, str(e)

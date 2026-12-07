@@ -3603,14 +3603,21 @@ def _fit_lm_prompt(prompt):
             + raw[-half:].decode("utf-8", errors="ignore"))
 
 
-def _lm_hub_request(task, prompt):
+def _lm_hub_request(task, prompt, response_format=None, request_scope=None):
     """Send one LLM_COMPLETE job, distinguishing no hub from an unknown dispatch outcome."""
     from workers import _get_hub_agent_client
     client = _get_hub_agent_client()
     if not client:
         return {"status": "ERROR", "code": "no_hub"}
-    reply = client.request_sync("LLM_COMPLETE", {"task": task, "prompt": _fit_lm_prompt(prompt)},
-                                timeout=LM_COMPLETE_TIMEOUT_S, report_failure=True)
+    payload = {"task": task, "prompt": prompt if response_format else _fit_lm_prompt(prompt)}
+    if response_format:
+        payload["format"] = response_format
+    if request_scope:
+        import local_requests
+        reply = local_requests.complete(client, payload, request_scope, LM_COMPLETE_TIMEOUT_S)
+    else:
+        reply = client.request_sync("LLM_COMPLETE", payload,
+                                    timeout=LM_COMPLETE_TIMEOUT_S, report_failure=True)
     if isinstance(reply, dict) and (reply.get("status") == "SUCCESS"
                                     or reply.get("code") in ("truncated_response", "invalid_response", "invalid_python")):
         metrics = reply.get("metrics")
@@ -3669,10 +3676,17 @@ def lm_pool_only(config):
     return (config or {}).get("lm_pool_only", True) is not False
 
 
-def _lm_try(target, prompt):
+def _lm_try(target, prompt, response_format=None, request_scope=None):
     """One hub attempt: (text, code); text is None on any miss."""
     try:
-        reply = _lm_hub_request(target, prompt)
+        options = {}
+        if response_format:
+            options["response_format"] = response_format
+        if request_scope:
+            options["request_scope"] = request_scope
+        reply = _lm_hub_request(target, prompt, **options)
+    except config_store.ProcessedStoreError:
+        raise
     except Exception as e:  # noqa: BLE001
         logger.info("LM %s request failed with unknown outcome: %s", target, e)
         return None, "dispatch_outcome_unknown"
@@ -3681,11 +3695,15 @@ def _lm_try(target, prompt):
         if isinstance(text, str) and text.strip():
             return text, None
         return None, "empty"
+    if isinstance(reply, dict) and reply.get("request_state") == "unknown":
+        return None, "dispatch_outcome_unknown"
     return None, (reply.get("code") or "error") if isinstance(reply, dict) else "dispatch_outcome_unknown"
 
 
-def lm_complete(lm_task, prompt, system_prompt, config, defer_local=False):
-    """Run one prompt-only job on the LM-hosted local models.
+def lm_complete(lm_task, prompt, system_prompt, config, defer_local=False,
+                *, response_format=None, repo_checkout_path=None, profile="readonly",
+                checkpoint=None, resume_state=None, request_scope=None):
+    """Run a local job, optionally using guarded read-only checkout tools.
 
     The AB task maps through config["lm_llm_tasks"] ({ab_task: lm_task}); the hub
     decides the tenant and the allowed tasks from the AppBuilder client certificate.
@@ -3698,6 +3716,9 @@ def lm_complete(lm_task, prompt, system_prompt, config, defer_local=False):
     an unknown dispatch outcome raises rather than replaying within this call.
     When defer_local is true, a known capacity or disconnected-hub miss raises
     LmPoolDeferred instead of holding the caller in the polling loop.
+    A checkout enables the existing bounded repository loop (LM_REPO_TOOLS
+    defaults on). Its JSON turns never trim structured input, retry a failed
+    completion, or fall back to cloud. Busy turns defer the whole read-only job.
     """
     mapping = (config or {}).get("lm_llm_tasks")
     if not isinstance(mapping, dict):
@@ -3705,16 +3726,42 @@ def lm_complete(lm_task, prompt, system_prompt, config, defer_local=False):
     target = mapping.get(lm_task)
     if not isinstance(target, str) or not target:
         return None
+    if response_format not in (None, "json"):
+        raise ValueError("Unsupported local completion format")
+    # Tools execute only on AB, inside the existing checkout-confined executor.
+    if repo_checkout_path and (config or {}).get("LM_REPO_TOOLS", True):
+        from local_repo_agent import POOL_TOOL_SYSTEM, run_pool_repo_agent
+
+        def complete_turn(serialized):
+            """Keep every tool turn local and propagate queue/unknown outcomes."""
+            return lm_complete(lm_task, serialized, POOL_TOOL_SYSTEM,
+                               {**(config or {}), "lm_pool_only": True, "lm_pool_wait_s": 0},
+                               defer_local=True, response_format="json", request_scope=request_scope)
+
+        messages = [{"role": "system", "content": system_prompt or ""},
+                    {"role": "user", "content": prompt}]
+        return run_pool_repo_agent(
+            complete_turn, messages, repo_checkout_path, logger=logger, profile=profile,
+            max_iterations=40 if profile == "build" else 8,
+            checkpoint=checkpoint, resume_state=resume_state)
     full = ("%s\n\n%s" % (system_prompt, prompt)) if system_prompt else prompt
+    if response_format and len(full.encode("utf-8")) > LM_PROMPT_MAX_BYTES:
+        raise ValueError("Local JSON conversation exceeds the pool prompt budget")
     only = lm_pool_only(config)
     deadline = time.monotonic() + float((config or {}).get("lm_pool_wait_s", 3600))
     while True:
-        text, code = _lm_try(target, full)
+        options = {}
+        if response_format:
+            options["response_format"] = response_format
+        if request_scope:
+            options["request_scope"] = request_scope
+        text, code = _lm_try(target, full, **options)
         if text is not None:
             return text
         if code == "dispatch_outcome_unknown":
             raise LmPoolDispatchUnknown("LM pool %s dispatch outcome unknown" % target)
-        if defer_local and only and code in ("no_capacity", "no_hub"):
+        if defer_local and only and code in (
+                "no_capacity", "no_hub", "request_running", "request_status_unavailable"):
             raise LmPoolDeferred("Waiting for eligible local capacity for %s (%s)" % (target, code))
         if not only:
             return None

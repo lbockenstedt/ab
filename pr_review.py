@@ -2874,7 +2874,8 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
 
     # Only one fix per PR at a time. The claim is taken first and shared with the
     # description fix, so neither can overlap the other, manual or automatic.
-    lock_id = "pr-fix:%s#%s" % (repo_full_name, number)
+    import local_requests
+    lock_id = local_requests.ReceiptScope("pr-fix:%s#%s" % (repo_full_name, number))
     if not _claim_issue(lock_id):
         return False, fix_failures.CONTENDED_LOCK
     # The marker for the code fix, set before its first LLM call; the finally block ends it.
@@ -3156,6 +3157,8 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
             # Try up to the attempt limit, feeding each failure back to the model.
             attempt = 0
             last_stage = None  # ladder stage that rejected the last fix (fix_engine._ladder_result)
+            from fix_progress import FixProgress
+            progress = FixProgress([repo_full_name, number, head_sha, fix_body])
             while attempt < max_attempts:
                 attempt += 1
                 is_last = attempt == max_attempts
@@ -3187,13 +3190,20 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
                     fix_code = apply_ai_fix(path, fix_body, error_context, files_override=changed,
                                             task_id=lock_id, requirements=requirements,
                                             used_model_out=used_model_out,
-                                            local_first=_local_first)
+                                            local_first=_local_first,
+                                            cloud_ok=progress.cloud_allowed(config))
                 except Exception as e:
                     # No model may run it: the caller forbade the picker's safety
                     # floor (must_escalate_to_human) and the picker found none, so
                     # a retry would find none either. Nothing was generated; the
                     # caller decides (pr_remediate gives a rework back for it).
                     import llm_client   # lazy, like this function's other imports
+                    from config_store import ProcessedStoreError
+                    from local_repo_agent import LocalAgentResponseError
+                    if isinstance(e, ProcessedStoreError):
+                        raise
+                    if isinstance(e, LocalAgentResponseError):
+                        progress.record({"kind": "invalid_json", "detail": str(e)}, "lm")
                     if isinstance(e, llm_client.LmPoolUnavailable):
                         used_model_out["local_dispatch_status"] = (
                             "awaiting_local" if isinstance(e, llm_client.LmPoolDeferred)
@@ -3227,11 +3237,15 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
                     fix_code, path, feedback_out=parse_feedback,
                     function_edits=bool(config.get("fix_function_edits", True)),
                     shown_text=used_model_out.get("shown_text", {}))
+                # The durable in-flight marker holds any interruption after parsing.
+                local_requests.retire_completed(lock_id)
                 if not success_applied:
                     # Classify WHY, exactly as the issue loop does. Telling a
                     # model to "fix its JSON" when the JSON was valid but the
                     # search anchors missed is what stops retries converging.
                     _reason = parse_feedback.get("last_reason") or "invalid_json"
+                    progress.record({"kind": "empty_response" if _reason == "empty" else _reason},
+                                    used_model_out.get("provider", "lm"))
                     _misses = parse_feedback.get("last_failures") or []
                     if _reason == "edit_anchor_miss":
                         last_failure = (
@@ -3277,6 +3291,8 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
                 from fix_engine import fleet_gate, FLEET_FEEDBACK
                 _fleet = fleet_gate(path, repo_full_name, config)
                 if _fleet:
+                    progress.record({"kind": "fleet_rules", "detail": _fleet},
+                                    used_model_out.get("provider", "lm"))
                     logger.warning("fix_one_pr: fleet rules failed for %s#%s (attempt %s/%s): %s",
                                    repo_full_name, number, attempt, max_attempts, _fleet[:400])
                     last_failure = "Generated fix broke fleet code rules: %s" % _fleet
@@ -3304,8 +3320,11 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
                 review_conf = review.get("confidence", 0.0) if isinstance(review, dict) else 0.0
                 review_verdict = review.get("verdict", "Reject") if isinstance(review, dict) else "Reject"
                 critique = review.get("critique", "") if isinstance(review, dict) else ""
+                local_requests.retire_completed(lock_id)
                 # Rejected: feed the critique back; on the last attempt comment on the PR and stop.
                 if review_verdict != "Approve":
+                    progress.record({"kind": "review_rejected", "detail": critique},
+                                    used_model_out.get("provider", "lm"))
                     logger.warning("fix_one_pr: panel REJECTED fix for %s#%s (attempt %s/%s): %s",
                                    repo_full_name, number, attempt, max_attempts, critique)
                     last_stage = review.get("ladder_stage") if isinstance(review, dict) else None
@@ -3352,6 +3371,8 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
                         return False, "Fix not pushed: %s" % failure_msg
                     # Tests failed: feed that back; on the last attempt comment on the PR and stop.
                     if not verified:
+                        progress.record({"kind": "qa_failed", "detail": failure_msg},
+                                        used_model_out.get("provider", "lm"))
                         last_failure = "Fix failed verification: %s" % failure_msg
                         error_context = ("Your previous fix was approved by review but FAILED "
                                          "verification:\n%s" % (failure_msg or "unknown failure"))
@@ -3422,6 +3443,7 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
     finally:
         try:
             if not marker.failed:
+                local_requests.retire_completed(lock_id)
                 marker.finish_from_out()
         except Exception as e:  # noqa: BLE001
             logger.error("fix_one_pr: could not end the fix marker for %s#%s (%s); "

@@ -1,0 +1,103 @@
+"""Local JSON turns use AB's guarded executor, not model-side tool execution."""
+import json
+
+import pytest
+
+import repo_tools
+from local_repo_agent import PoolToolAdapter, run_pool_repo_agent
+
+
+def _call(name="read_file", arguments=None):
+    """Make a local protocol tool request."""
+    return {"tool_calls": [{"function": {
+        "name": name, "arguments": arguments if arguments is not None else {"path": "app.py"},
+    }}]}
+
+
+def test_local_fix_reads_hidden_source_without_mutating_checkout(tmp_path):
+    """The second model turn receives a real bounded file result."""
+    source = "VALUE = 'only-in-the-file'\n"
+    (tmp_path / "app.py").write_text(source)
+    calls = []
+    final = {"edits": [{"file": "app.py", "search": source, "replace": "VALUE = 'fixed'\n"}]}
+
+    def complete(prompt):
+        """Request the hidden file, then return the task's ordinary edits JSON."""
+        request = json.loads(prompt)
+        calls.append(request)
+        if len(calls) == 1:
+            assert request["tools"] == repo_tools.REPO_TOOLS
+            assert "only-in-the-file" not in prompt
+            return json.dumps(_call())
+        result = request["conversation"][-1]
+        assert result["role"] == "tool"
+        assert "only-in-the-file" in result["content"]
+        return json.dumps(final)
+
+    out = run_pool_repo_agent(complete, [{"role": "user", "content": "Fix app.py"}], str(tmp_path))
+    assert json.loads(out) == final
+    assert (tmp_path / "app.py").read_text() == source
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("reply,tools", [
+    ("not JSON", repo_tools.REPO_TOOLS),
+    ("[]", repo_tools.REPO_TOOLS),
+    (json.dumps(_call("edit_file")), repo_tools.REPO_TOOLS),
+    (json.dumps(_call(arguments=[])), repo_tools.REPO_TOOLS),
+    (json.dumps(_call(name=[])), repo_tools.REPO_TOOLS),
+    (json.dumps(_call()), None),
+    (json.dumps({"tool_calls": []}), repo_tools.REPO_TOOLS),
+    (json.dumps({"tool_calls": [None]}), repo_tools.REPO_TOOLS),
+    (json.dumps({"tool_calls": _call()["tool_calls"] * 17}), repo_tools.REPO_TOOLS),
+    (json.dumps({**_call(), "edits": []}), repo_tools.REPO_TOOLS),
+])
+def test_bad_tool_requests_never_reach_an_executor(reply, tools):
+    """Untrusted JSON must not invent tools or combine calls with a final answer."""
+    with pytest.raises(ValueError):
+        PoolToolAdapter(lambda _: reply)([], tools)
+
+
+def test_serialized_budget_is_checked_before_dispatch():
+    """Escaped JSON, not just raw message text, counts against the pool limit."""
+    dispatched = []
+    adapter = PoolToolAdapter(dispatched.append, max_prompt_bytes=300)
+    with pytest.raises(ValueError, match="input budget"):
+        adapter([{"role": "user", "content": "\u1234" * 100}], None)
+    assert dispatched == []
+
+
+def test_iteration_limit_disables_tools_on_final_turn(tmp_path):
+    """A local model cannot request an unlimited sequence of source reads."""
+    turns = []
+
+    def complete(prompt):
+        """Keep requesting tools until the host removes them."""
+        request = json.loads(prompt)
+        turns.append(request)
+        return json.dumps(_call() if request["tools"] else {"edits": []})
+
+    assert json.loads(run_pool_repo_agent(complete, [], str(tmp_path), max_iterations=2)) == {"edits": []}
+    assert len(turns) == 3
+    assert turns[-1]["tools"] == []
+
+
+def test_tool_failure_and_path_escape_are_returned_as_data(tmp_path):
+    """The local adapter still goes through the checkout's existing path guard."""
+    outside = tmp_path / "outside.txt"
+    outside.write_text("must-not-be-read")
+    root = tmp_path / "repo"
+    root.mkdir()
+    turns = []
+
+    def complete(prompt):
+        """Ask for an outside file, then inspect the guarded error."""
+        turns.append(json.loads(prompt))
+        if len(turns) == 1:
+            return json.dumps(_call(arguments={"path": "../outside.txt"}))
+        assert "must-not-be-read" not in prompt
+        assert "escapes" in turns[-1]["conversation"][-1]["content"]
+        return '{"edits":[]}'
+
+    run_pool_repo_agent(complete, [], str(root))
+    assert len(turns) == 2

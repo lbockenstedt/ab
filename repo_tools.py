@@ -599,28 +599,51 @@ def _compact_history(messages: List[Dict[str, Any]], budget_chars: int, keep_rec
 def run_mutating_agent(call_llm_fn: Callable[[List[Dict[str, Any]], Optional[List[Dict[str, Any]]]], Any],
                        messages: List[Dict[str, Any]], repo_checkout_path: str, *, max_iterations: int = 40,
                        max_result_chars: int = 12000, context_budget_chars: int = 160000,
-                       logger: Any = None) -> str:
+                       logger: Any = None, checkpoint=None, resume_state=None) -> str:
     """Bounded build loop for a function-calling model: the model edits the
     checkout through BUILD_TOOLS and finishes with a JSON summary. On an
     exception (provider error mid-run) every file it touched is restored, so
     the next candidate starts from the same tree this one did."""
     # Set up the executor and a copy of the conversation.
     executor = MutatingRepoToolExecutor(repo_checkout_path, max_output_chars=max_result_chars)
-    loop_messages = [dict(m) for m in messages]
+    saved = resume_state or {}
+    if not isinstance(saved, dict):
+        raise ValueError("Invalid saved build state")
+    if saved and (not isinstance(saved.get("messages"), list) or not saved["messages"]
+                  or any(not isinstance(m, dict) or m.get("role") not in
+                         ("system", "user", "assistant", "tool") for m in saved["messages"])):
+        raise ValueError("Invalid saved build conversation")
+    loop_messages = [dict(m) for m in saved.get("messages", messages)]
     # Add the build instructions to the system message, or insert one if missing.
-    for msg in loop_messages:
-        if msg.get("role") == "system":
-            msg["content"] = (msg.get("content") or "") + "\n\n" + _BUILD_AGENT_INSTRUCTIONS
-            break
-    else:
-        loop_messages.insert(0, {"role": "system", "content": _BUILD_AGENT_INSTRUCTIONS})
+    if not saved:
+        for msg in loop_messages:
+            if msg.get("role") == "system":
+                msg["content"] = (msg.get("content") or "") + "\n\n" + _BUILD_AGENT_INSTRUCTIONS
+                break
+        else:
+            loop_messages.insert(0, {"role": "system", "content": _BUILD_AGENT_INSTRUCTIONS})
     # Step limit and how many prose replies we will nudge.
     max_iterations = max(1, int(max_iterations or 40))
-    prose_nudges_left = 3
+    step = saved.get("step", 0)
+    if type(step) is not int or not 0 <= step <= max_iterations:
+        raise ValueError("Invalid saved build iteration")
+    prose_nudges_left = saved.get("prose_nudges_left", 3)
+    executor.edits = saved.get("edits", 0)
+    if (type(prose_nudges_left) is not int or not 0 <= prose_nudges_left <= 3
+            or type(executor.edits) is not int or executor.edits < 0):
+        raise ValueError("Invalid saved build counters")
+
+    def save_turn(index):
+        """Persist the conversation and host edits before inference can be interrupted."""
+        if checkpoint:
+            checkpoint({"messages": loop_messages, "step": index,
+                        "prose_nudges_left": prose_nudges_left, "edits": executor.edits})
+
     try:
         # Each step: trim old history, ask the model and handle its reply.
-        for _ in range(max_iterations):
+        for step in range(step, max_iterations):
             _compact_history(loop_messages, context_budget_chars)
+            save_turn(step)
             result = call_llm_fn(loop_messages, BUILD_TOOLS)
             # A plain (non-dict) reply is final.
             if not isinstance(result, dict):
@@ -660,6 +683,7 @@ def run_mutating_agent(call_llm_fn: Callable[[List[Dict[str, Any]], Optional[Lis
             logger.warning("build agent loop reached its %d-step cap after %d edit(s); "
                            "asking for the final summary", max_iterations, executor.edits)
         _compact_history(loop_messages, context_budget_chars)
+        save_turn(max_iterations)
         forced = loop_messages + [{"role": "user", "content": (
             "Tool step limit reached. Reply with ONLY the JSON summary now, listing any "
             "unfinished touch-point under touchpoints_skipped.")}]

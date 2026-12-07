@@ -1,0 +1,46 @@
+"""Cloud escalation depends on completed local coding evidence, never queue pressure."""
+from fix_progress import FixProgress
+
+
+def test_stagnation_and_advancing_gates():
+    """Two non-improving outcomes permit escalation; an advancing gate resets the counter."""
+    progress = FixProgress("request")
+    progress.record({"kind": "no_json"})
+    assert not progress.cloud_allowed({})
+    progress.record({"kind": "no_json"})
+    assert progress.cloud_allowed({})
+    progress.record({"kind": "qa_failed", "detail": "7 failed"})
+    assert not progress.cloud_allowed({})
+    progress.record({"kind": "qa_failed", "detail": "2 failed"})
+    assert progress.data["stagnant"] == 0
+    progress.record({"kind": "qa_failed", "detail": "2 failed"})
+    progress.record({"kind": "qa_failed", "detail": "2 failed"})
+    assert progress.cloud_allowed({})
+    assert not progress.cloud_allowed({"fix_frontier_last_attempt": False})
+
+
+def test_infrastructure_and_identity_do_not_authorize_cloud():
+    """Infrastructure is unscored and stale input cannot inherit escalation permission."""
+    progress = FixProgress("request")
+    for kind in ("awaiting_local", "dispatch_outcome_unknown", "error", "sandbox_unavailable"):
+        progress.record({"kind": kind})
+    assert not progress.data["events"]
+    for _ in range(12):
+        progress.record({"kind": "no_edits"})
+    assert len(progress.data["events"]) == 8
+    assert progress.cloud_allowed({})
+    assert not FixProgress("changed request", progress.data).cloud_allowed({})
+    progress.record({"kind": "no_edits"}, "copilot")
+    assert not progress.cloud_allowed({})
+
+
+def test_recovered_receipt_cannot_count_as_a_second_local_failure():
+    """A crash between progress persistence and receipt cleanup is not fresh stagnation."""
+    progress = FixProgress("request")
+    failure = {"kind": "invalid_json", "receipt_ids": ["one-completed-request"]}
+    assert progress.record(failure)
+    restored = FixProgress("request", progress.data)
+    assert not restored.record(failure)
+    assert not restored.cloud_allowed({})
+    assert restored.record({**failure, "receipt_ids": ["a-different-completed-request"]})
+    assert restored.cloud_allowed({})
