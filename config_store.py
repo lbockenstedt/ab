@@ -184,16 +184,20 @@ _last_good_config = None
 _unreadable_logged = None
 
 
-def _read_persistent_config():
-    """Return the parsed CONFIG_FILE, or None when it is missing or empty.
+def _read_config_file(path, strict=False):
+    """Return the parsed config at `path`, or None when it is missing.
 
-    An empty file holds nothing to lose (the old non-atomic writer left them
-    after a crash), so it counts as missing. Anything else AB cannot read or
-    parse raises ConfigUnreadableError rather than looking like an empty config.
+    By default an empty file counts as missing: the old non-atomic writer left
+    them after a crash, and they hold nothing to lose. With strict=True an empty
+    file is unreadable instead, so a caller that must not fall back (the pause
+    gate) fails closed. Anything else AB cannot read or parse raises
+    ConfigUnreadableError rather than looking like an empty config.
     """
     try:
-        with open(CONFIG_FILE, "r") as f:
+        with open(path, "r") as f:
             if not f.read(1):
+                if strict:
+                    raise ValueError("file is empty")
                 return None
             f.seek(0)
             data = json.load(f)
@@ -203,7 +207,59 @@ def _read_persistent_config():
     except FileNotFoundError:
         return None
     except (OSError, ValueError) as e:
-        raise ConfigUnreadableError(f"{CONFIG_FILE}: {e}") from e
+        raise ConfigUnreadableError(f"{path}: {e}") from e
+
+
+def _read_persistent_config():
+    """Return the parsed CONFIG_FILE, or None when it is missing or empty."""
+    return _read_config_file(CONFIG_FILE)
+
+
+# Saved Stop/Resume state: true keeps automatic scans and promotion reviews paused across restarts.
+AUTONOMOUS_PAUSED_KEY = "autonomous_paused"
+
+
+def read_autonomous_paused_at_startup():
+    """Return whether automatic work must start paused, read before any worker thread starts.
+
+    The primary CONFIG_FILE is authoritative. The cwd config.json is read only when
+    CONFIG_FILE is missing (no file at all). An empty primary is unreadable, not
+    missing, so it does not fall through to the fallback: it fails closed. A missing
+    key in a readable or missing config is the legacy default (unpaused). A
+    non-boolean flag, or an unreadable or empty existing config, logs an error and
+    starts paused. The file is never rewritten here, so an unreadable config is left
+    for an operator to fix.
+    """
+    try:
+        config = _read_config_file(CONFIG_FILE, strict=True)
+        if config is None:
+            config = _read_config_file("config.json", strict=True)
+    except ConfigUnreadableError as e:
+        logger.error(f"Config is unreadable; starting autonomous work paused until it is fixed: {e}")
+        return True
+    if config is None or AUTONOMOUS_PAUSED_KEY not in config:
+        return False
+    value = config[AUTONOMOUS_PAUSED_KEY]
+    if isinstance(value, bool):
+        return value
+    logger.error(f"{AUTONOMOUS_PAUSED_KEY} in the config is not a boolean; starting autonomous work paused")
+    return True
+
+
+def set_autonomous_paused(paused):
+    """Commit the Stop/Resume flag through a strict config transaction.
+
+    The transaction reads the existing config once and raises ConfigUnreadableError,
+    writing nothing, if CONFIG_FILE is empty or unparseable, or if the cwd fallback
+    is unreadable when there is no primary. Defaults never replace such a file. Raises
+    the save error when the config cannot be written, so the caller leaves its
+    in-memory state unchanged and reports the failure.
+    """
+    def mutate(edited):
+        """Set the flag on the transaction's copy of the config."""
+        edited[AUTONOMOUS_PAUSED_KEY] = bool(paused)
+
+    update_config(mutate, strict=True)
 
 
 def _apply_config_defaults(config):
@@ -283,21 +339,34 @@ def _save_config(config, existing):
         logger.info(f"Config saved to persistent storage: {CONFIG_FILE}")
 
 
-def update_config(mutator, *, expected=None):
+def update_config(mutator, *, expected=None, strict=False):
     """Apply a synchronous, in-memory edit to the latest config and return its result.
 
     The settings form can supply its original defaulted view as ``expected`` to
     reject stale whole-form edits. A callback runs once, only after validation,
     and must not perform I/O or suspend. Unchanged config is not written.
+
+    strict=True reads the authoritative config exactly once: CONFIG_FILE, or the
+    cwd config.json only when CONFIG_FILE is missing. An existing file that is
+    unreadable or empty raises ConfigUnreadableError with nothing written, and
+    defaults are never substituted for it. The edit then runs on that snapshot.
     """
     with _config_lock:
-        current, _ = _config_view(_read_persistent_config())
+        if strict:
+            existing = _read_config_file(CONFIG_FILE, strict=True)
+            source = existing if existing is not None else _read_config_file("config.json", strict=True)
+            current, _ = _config_view(source, read_fallback=False)
+        else:
+            current, _ = _config_view(_read_persistent_config())
         if expected is not None and current != expected:
             raise ConfigConflictError("Settings changed while saving. Reload the Settings page and retry.")
         edited = copy.deepcopy(current)
         result = mutator(edited)
         if edited != current:
-            save_config(edited)
+            if strict:
+                _save_config(edited, existing)
+            else:
+                save_config(edited)
         return result
 
 
@@ -336,10 +405,14 @@ def load_config():
     return config
 
 
-def _config_view(config):
-    """Default the primary, or use the cwd file and then built-in defaults."""
+def _config_view(config, read_fallback=True):
+    """Default the primary, or use the cwd file and then built-in defaults.
+
+    read_fallback=False skips the cwd file, so a caller that already read the
+    authoritative config once never reads it again.
+    """
     from_file = config is not None
-    if config is None:
+    if config is None and read_fallback:
         try:
             with open("config.json", "r") as f:
                 config = json.load(f)
@@ -347,18 +420,20 @@ def _config_view(config):
                     config["enabled_models"] = []
             from_file = True
         except Exception:
-            config = {
-                "monitored_repos": [],
-                "trusted_repos": [],
-                "default_branch": "main",
-                "direct_push_enabled": False,
-                "dev_branch": "dev",
-                "repo_tests": {},
-                "GITHUB_TOKEN": "",
-                "monitored_labels": ["automated-fix"],
-                "enabled_models": [],
-                "self_diagnosis_repo": ""
-            }
+            config = None
+    if config is None:
+        config = {
+            "monitored_repos": [],
+            "trusted_repos": [],
+            "default_branch": "main",
+            "direct_push_enabled": False,
+            "dev_branch": "dev",
+            "repo_tests": {},
+            "GITHUB_TOKEN": "",
+            "monitored_labels": ["automated-fix"],
+            "enabled_models": [],
+            "self_diagnosis_repo": ""
+        }
     return _apply_config_defaults(config), from_file
 
 class ProcessedStoreError(RuntimeError):
