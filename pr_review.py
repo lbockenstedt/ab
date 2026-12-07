@@ -80,6 +80,7 @@ from app_state import (ReviewPersistenceError, update_task_state, set_task_step,
 import feature_boundary
 import feature_allowlist
 import fix_failures
+import pr_panel_receipts
 from branch_policy import AUTO_BRANCH_PREFIXES_BY_KIND, DEFAULT_AUTO_PREFIXES, DEFAULT_PROTECTED, is_release_locked, parse_names
 from pr_actions import approve_pr, merge_pr
 from secrets_scan import check_secrets
@@ -826,7 +827,7 @@ def skeptical_issue_body(pr):
 
 
 def _skeptical_review(pr, files, config, repo=None, head_sha=None, gh=None,
-                      undefined_verified=None):
+                      undefined_verified=None, scope=None):
     """Run the cross-provider skeptical reviewer panel on the PR diff — the SAME
     panel (``fix_engine.review_fix``, ≥0.80 confidence gate) the bug/feature fix
     pipeline uses, now unified so a human PR and a bot fix are judged by one
@@ -860,8 +861,7 @@ def _skeptical_review(pr, files, config, repo=None, head_sha=None, gh=None,
     except Exception as e:  # noqa: BLE001
         logger.warning("pr_review: panel skipped (fix_engine import failed: %s)", e)
         return None
-    issue_body = skeptical_issue_body(pr)
-    # Add where getattr'd names are really defined in the repo.
+    issue_body = pr_panel_receipts.identity_line(pr, head_sha) + skeptical_issue_body(pr)
     try:
         attr_names = extract_getattr_names(files)
         wiring_defs = find_attr_definitions(
@@ -891,7 +891,8 @@ def _skeptical_review(pr, files, config, repo=None, head_sha=None, gh=None,
         # (when available) let each reviewer fetch_repo_file instead of rejecting
         # on a truncated/incomplete diff view.
         review = review_fix(None, issue_body, {}, builder_n=0, diff_override=diff,
-                            repo=repo, head_sha=head_sha, progress=("PRReview", "Panel 1"))
+                            repo=repo, head_sha=head_sha, progress=("PRReview", "Panel 1"),
+                            task_id=scope)
     except Exception as e:  # noqa: BLE001
         logger.warning("pr_review: panel skipped (review_fix error: %s)", e, exc_info=True)
         return None
@@ -948,7 +949,7 @@ def state_logic_issue_body(pr):
         "something to report.")
 
 
-def _state_panel_after(review, pr, files, config, repo=None, head_sha=None):
+def _state_panel_after(review, pr, files, config, repo=None, head_sha=None, runner=None):
     """Panel 2 runs only once panel 1 Approves, to save its tokens: a PR panel 1
     did not approve cannot merge anyway, and its fix moves the head, which
     re-runs both panels. The skipped panel carries a status, so the merge gate
@@ -956,17 +957,20 @@ def _state_panel_after(review, pr, files, config, repo=None, head_sha=None):
     panel 1 switched off (pr_review_llm_enabled) or giving no review, panel 2
     runs on its own as before; with panel 2 switched off it stays off (None),
     never "skipped". pr_review_state_panel_waits (default on) switched off runs
-    both panels on every pass, as before."""
+    both panels on every pass, as before. ``runner`` (a zero-argument callable)
+    runs the panel under its durable receipt scope; default runs it directly."""
     approved = (isinstance(review, dict) and not review.get("status")
                 and str(review.get("verdict") or "").lower() == "approve")
     if (config.get("pr_review_state_panel_waits", True)
             and config.get("pr_review_llm_enabled", False) and config.get("pr_review_state_logic_enabled", False)
             and isinstance(review, dict) and not approved):
         return {"status": "skipped", "reason": "runs once panel 1 Approves"}
+    if runner is not None:
+        return runner()
     return _state_logic_review(pr, files, config, repo=repo, head_sha=head_sha)
 
 
-def _state_logic_review(pr, files, config, repo=None, head_sha=None):
+def _state_logic_review(pr, files, config, repo=None, head_sha=None, scope=None):
     """Second, narrower skeptical-panel pass focused specifically on the bug
     SHAPE that hit lm#135 twice in one review cycle: a status/enum value that
     conflates two distinct states (e.g. "any warning" silently treated as
@@ -995,11 +999,12 @@ def _state_logic_review(pr, files, config, repo=None, head_sha=None):
     except Exception as e:  # noqa: BLE001
         logger.warning("pr_review: state-logic panel skipped (fix_engine import failed: %s)", e)
         return None
-    issue_body = state_logic_issue_body(pr)
+    issue_body = pr_panel_receipts.identity_line(pr, head_sha) + state_logic_issue_body(pr)
     # Run the panel; any error skips the review.
     try:
         review = review_fix(None, issue_body, {}, builder_n=0, diff_override=diff,
-                            repo=repo, head_sha=head_sha, progress=("PRReview", "Panel 2"))
+                            repo=repo, head_sha=head_sha, progress=("PRReview", "Panel 2"),
+                            task_id=scope)
     except Exception as e:  # noqa: BLE001
         logger.warning("pr_review: state-logic panel skipped (review_fix error: %s)", e, exc_info=True)
         return None
@@ -2371,156 +2376,213 @@ def _review_one(gh, repo, pr, config, force=False):
     findings += check_unattended_mutation(files)
     _step("checking fleet code rules (vault, storage, deps, docstrings, JS syntax)")
     findings += _fleet_findings(repo, files, head_sha, _head_ref, config)
-    # Find our comment and decide whether it is already up to date.
-    existing = _find_marker_comment(pr)
-    _desc = _desc_digest(pr)
-    _prior_review = (state.get("pr_reviews") or {}).get("%s#%s" % (repo.full_name, pr.number)) or {}
-    _prior_queued = is_queued_for_retry_stale(_prior_review, head_sha)
-    if (not force and _prior_review.get("head") == head_sha
-            and any(s in ("dispatch_outcome_unknown", "local_unavailable")
-                    for s in (_prior_review.get("panel_status"), _prior_review.get("panel2_status")))):
-        logger.warning("pr_review: %s PR #%s held: local review requires human attention",
-                       repo.full_name, pr.number)
-        return
-    already_current = ((not force) and not _prior_queued and bool(existing)
-                       and ("<!-- head: %s -->" % head_sha) in (existing.body or "")
-                       and _desc_is_current(existing.body if existing else "", _desc)
-                       # An attested result is reused only while its attestation still holds.
-                       and _attestation_still_holds(_prior_review, pr, head_sha, config, repo))
-    if (not force) and existing and not _prior_queued and not already_current \
-            and ("<!-- head: %s -->" % head_sha) in (existing.body or ""):
-        logger.info("pr_review: %s PR #%s re-reviewing — head unchanged but the PR "
-                    "description was edited (the panel judges description vs diff)",
-                    repo.full_name, pr.number)
-    # Log why we are retrying, or that retries are used up.
-    if _prior_queued and not force:
-        logger.info("pr_review: %s PR #%s retrying — prior scan queued for retry (panel unavailable)",
-                    repo.full_name, pr.number)
-    elif not force and not _prior_queued and (
-        _prior_review.get("head") == head_sha
-        and (_prior_review.get("panel_status") == "queue_for_retry"
-             or _prior_review.get("panel2_status") == "queue_for_retry")
-    ):
-        # Automatic retry budget (MAX_AUTO_QUEUE_RETRIES) is exhausted for this
-        # head — stop re-running the LLM panel every poll cycle. Waits for a
-        # human to Approve (accept the single-reviewer result) or click
-        # Reprocess (bypasses this via force=True) before trying again.
-        logger.info(
-            "pr_review: %s PR #%s — automatic retries exhausted after 'panel "
-            "unavailable' (%s/%s); awaiting human Approve or Reprocess.",
-            repo.full_name, pr.number,
-            _prior_review.get("queue_retry_count") or 0, MAX_AUTO_QUEUE_RETRIES)
-    # Up to date: reuse the summary and panel results from last time.
-    if already_current:
-        # Recover the previously-generated summary from the comment — no LLM call
-        # on a cached re-scan / post-restart.
-        # Triage, review and the comment were done on an earlier scan of this head.
-        _step("unchanged since last review — reusing cached panel results", stage="review")
-        _step("unchanged since last review — reusing cached result", stage="pr")
-        summary = _extract_summary(existing.body if existing else "")
-        # Mark it as a cache hit.
-        action = "cached"
-        # Recover the last persisted panel result(s) rather than leaving `review`/
-        # `state_review` unset. NOTE: `review` used to be referenced UNCONDITIONALLY
-        # below (in the record_pr_review call) but was only ever assigned in the
-        # `else` branch — every cached re-scan (i.e. most polls, since a PR's head
-        # rarely changes between cycles) raised NameError here, silently swallowed
-        # by scan_open_prs' broad except. That meant record_pr_review never
-        # actually ran on a cache hit despite the comment below claiming it always
-        # persists — this recovery is the fix, not just a null-init, so a cache hit
-        # re-persists the SAME panel verdict instead of erasing it to blank.
-        _prior = (state.get("pr_reviews") or {}).get("%s#%s" % (repo.full_name, pr.number)) or {}
-        review = ({"status": _prior["panel_status"]} if _prior.get("panel_status") else
-                  {"verdict": _prior.get("panel_verdict"), "confidence": _prior.get("panel_confidence"),
-                   "critique": _prior.get("panel_critique"),
-                   "attested": _prior.get("panel_attested") is True}) if _prior.get("panel_verdict") or _prior.get("panel_status") else None
-        # Same recovery for the second (state-logic) panel — without this, a
-        # cached re-scan would call record_pr_review with review2=None and
-        # silently wipe the panel2_* fields a real scan had just persisted.
-        state_review = ({"status": _prior["panel2_status"]} if _prior.get("panel2_status") else
-                        {"verdict": _prior.get("panel2_verdict"), "confidence": _prior.get("panel2_confidence"),
-                         "critique": _prior.get("panel2_critique")}) if _prior.get("panel2_verdict") or _prior.get("panel2_status") else None
-    else:
-        # New/changed head: generate the plain-language change summary (LLM,
-        # best-effort) and run the skeptical reviewer panel(s) (the unified
-        # bug/feature confidence engine, advisory-only) — then (re)post the
-        # comment + status. All per-head, not per-cycle, to bound LLM cost.
-        #
-        # Test-regression check goes here too (not in the unconditional block
-        # above with the cheap static checks) — it actually clones + runs the
-        # test suite, so it must only fire on a genuine head change, never on
-        # every poll of an unchanged PR. OFF by default
-        # (pr_test_regression_enabled); see check_test_regressions.py.
-        token = config.get("GITHUB_TOKEN") or os.environ.get("GITHUB_TOKEN", "")
-        # The Tests step only when the (default-off) regression check really runs.
-        _step("running test-regression check",
-              stage="tests" if config.get("pr_test_regression_enabled", False) else None)
-        findings += check_test_regressions(repo, pr, config, token)
-        # LLM change summary and both review panels.
-        _step("summarising the change (LLM)", stage="review")
-        summary = _summarize_changes(pr, files, config, repo=repo)
-        _step("running the skeptical reviewer panel (LLM)")
-        attested = _local_review(pr, head_sha, config, repo, force=force)
-        if attested:
-            review, state_review = attested
+    # The whole review transaction (preflight, panels, comment, final strict record) runs under
+    # the per-PR review claim, so another scan or Reprocess cannot change this PR's checkpoint,
+    # head or receipts meanwhile. The claim is released before remediation and merge, which
+    # take their own claims.
+    with pr_panel_receipts.review_claim(repo.full_name, pr.number):
+        # Reconcile BOTH ordinary panel scopes by status, on every scan (force, head or
+        # body changes included). A running, unreachable or unknown panel blocks dispatch.
+        if pr_panel_receipts.preflight(repo.full_name, pr.number, head_sha):
+            logger.warning("pr_review: %s PR #%s held: a panel receipt is unresolved (no dispatch)",
+                           repo.full_name, pr.number)
+            return
+        # Identity of every input this review judges (head, title, body, base sha/ref). A stored
+        # result is reused only if it was produced from these same inputs (see already_current).
+        _review_identity = pr_panel_receipts.identity(pr, head_sha)
+        # Find our comment and decide whether it is already up to date.
+        existing = _find_marker_comment(pr)
+        _desc = _desc_digest(pr)
+        _prior_review = (state.get("pr_reviews") or {}).get("%s#%s" % (repo.full_name, pr.number)) or {}
+        _prior_queued = is_queued_for_retry_stale(_prior_review, head_sha)
+        # Journal rows of both panels: none means nothing is staged; all done means a reconciled result.
+        _receipt_rows = pr_panel_receipts.pending_rows(repo.full_name, pr.number)
+        # True when this head's automatic panel retries are used up (MAX_AUTO_QUEUE_RETRIES).
+        # Only then may the cache reuse staged results, so an exhausted head stops re-running.
+        _retry_exhausted = (bool(_prior_review.get("head") == head_sha
+                                 and "queue_for_retry" in (_prior_review.get("panel_status"),
+                                                           _prior_review.get("panel2_status"))
+                                 and int(_prior_review.get("queue_retry_count") or 0)
+                                 >= MAX_AUTO_QUEUE_RETRIES))
+        if (not force and _prior_review.get("head") == head_sha
+                and any(s in ("dispatch_outcome_unknown", "local_unavailable")
+                        for s in (_prior_review.get("panel_status"), _prior_review.get("panel2_status")))
+                # A tracked request that status reconciled to done is not "needs human attention".
+                and not (_receipt_rows and all("result" in row for row in _receipt_rows))):
+            logger.warning("pr_review: %s PR #%s held: local review requires human attention",
+                           repo.full_name, pr.number)
+            return
+        already_current = ((not force) and not _prior_queued and bool(existing)
+                           and ("<!-- head: %s -->" % head_sha) in (existing.body or "")
+                           and _desc_is_current(existing.body if existing else "", _desc)
+                           # An attested result is reused only while its attestation still holds.
+                           and _attestation_still_holds(_prior_review, pr, head_sha, config, repo)
+                           # A comment alone never authorises reuse: the durable record must match this
+                           # head, with no staged aggregate and no pending journal rows. Exhausted
+                           # retries are the one exception, and only for identical input (below).
+                           and _prior_review.get("head") == head_sha
+                           # Always: the stored verdict must have judged these same inputs (title, body and
+                           # base changes included). A legacy record with no identity is re-reviewed once.
+                           and _prior_review.get("review_identity") == _review_identity
+                           # Staged aggregates (not journal rows) may be cached only when every
+                           # entry was staged for this exact input.
+                           and (not _prior_review.get("panel_receipts")
+                                or (_retry_exhausted
+                                    and all(entry.get("identity") == _review_identity
+                                            for entry in _prior_review["panel_receipts"].values())))
+                           # Pending journal rows may be cached only when all are terminal.
+                           and (_receipt_rows == []
+                                or (_retry_exhausted
+                                    and _receipt_rows is not None
+                                    and all("result" in row for row in _receipt_rows))))
+        if (not force) and existing and not _prior_queued and not already_current \
+                and ("<!-- head: %s -->" % head_sha) in (existing.body or ""):
+            logger.info("pr_review: %s PR #%s re-reviewing — head unchanged but the PR "
+                        "description was edited (the panel judges description vs diff)",
+                        repo.full_name, pr.number)
+        # Log why we are retrying, or that retries are used up.
+        if _prior_queued and not force:
+            logger.info("pr_review: %s PR #%s retrying — prior scan queued for retry (panel unavailable)",
+                        repo.full_name, pr.number)
+        elif not force and not _prior_queued and (
+            _prior_review.get("head") == head_sha
+            and (_prior_review.get("panel_status") == "queue_for_retry"
+                 or _prior_review.get("panel2_status") == "queue_for_retry")
+        ):
+            # Automatic retry budget (MAX_AUTO_QUEUE_RETRIES) is exhausted for this
+            # head — stop re-running the LLM panel every poll cycle. Waits for a
+            # human to Approve (accept the single-reviewer result) or click
+            # Reprocess (bypasses this via force=True) before trying again.
+            logger.info(
+                "pr_review: %s PR #%s — automatic retries exhausted after 'panel "
+                "unavailable' (%s/%s); awaiting human Approve or Reprocess.",
+                repo.full_name, pr.number,
+                _prior_review.get("queue_retry_count") or 0, MAX_AUTO_QUEUE_RETRIES)
+        # Up to date: reuse the summary and panel results from last time.
+        if already_current:
+            # Recover the previously-generated summary from the comment — no LLM call
+            # on a cached re-scan / post-restart.
+            # Triage, review and the comment were done on an earlier scan of this head.
+            _step("unchanged since last review — reusing cached panel results", stage="review")
+            _step("unchanged since last review — reusing cached result", stage="pr")
+            summary = _extract_summary(existing.body if existing else "")
+            # Mark it as a cache hit.
+            action = "cached"
+            # Recover the last persisted panel result(s) rather than leaving `review`/
+            # `state_review` unset. NOTE: `review` used to be referenced UNCONDITIONALLY
+            # below (in the record_pr_review call) but was only ever assigned in the
+            # `else` branch — every cached re-scan (i.e. most polls, since a PR's head
+            # rarely changes between cycles) raised NameError here, silently swallowed
+            # by scan_open_prs' broad except. That meant record_pr_review never
+            # actually ran on a cache hit despite the comment below claiming it always
+            # persists — this recovery is the fix, not just a null-init, so a cache hit
+            # re-persists the SAME panel verdict instead of erasing it to blank.
+            _prior = (state.get("pr_reviews") or {}).get("%s#%s" % (repo.full_name, pr.number)) or {}
+            review = ({"status": _prior["panel_status"]} if _prior.get("panel_status") else
+                      {"verdict": _prior.get("panel_verdict"), "confidence": _prior.get("panel_confidence"),
+                       "critique": _prior.get("panel_critique"),
+                       "attested": _prior.get("panel_attested") is True}) if _prior.get("panel_verdict") or _prior.get("panel_status") else None
+            # Same recovery for the second (state-logic) panel — without this, a
+            # cached re-scan would call record_pr_review with review2=None and
+            # silently wipe the panel2_* fields a real scan had just persisted.
+            state_review = ({"status": _prior["panel2_status"]} if _prior.get("panel2_status") else
+                            {"verdict": _prior.get("panel2_verdict"), "confidence": _prior.get("panel2_confidence"),
+                             "critique": _prior.get("panel2_critique")}) if _prior.get("panel2_verdict") or _prior.get("panel2_status") else None
         else:
-            review = _skeptical_review(pr, files, config, repo=repo, head_sha=head_sha, gh=gh,
-                                       undefined_verified=_undef_verified)
-            _step("running the state-logic reviewer panel (LLM) if panel 1 approved")
-            state_review = _state_panel_after(review, pr, files, config, repo=repo, head_sha=head_sha)
-        # Build the comment text.
-        _step("rendering and posting the review comment", stage="pr")
-        body = _render(findings, head_sha, summary, review=review, state_review=state_review,
-                       base_ref=getattr(getattr(pr, "base", None), "ref", "") or "",
-                       head_ref=_head_ref,
-                       default_branch=getattr(repo, "default_branch", "") or "",
-                       desc_digest=_desc)
-        # Update our comment, or post a new one.
-        if existing:
-            try:
-                existing.edit(body)
-                action = "updated"
-            except Exception as e:  # noqa: BLE001
-                # The comment was deleted between _find_marker_comment() and
-                # here (a human tidying the PR, or an operator busting the
-                # review cache). A 404 from edit() used to propagate and abort
-                # this PR's whole review — including record_pr_review — so the
-                # PR fell out of the queue entirely and looked "stuck" with no
-                # comment and no state. Re-post instead.
-                if "404" not in str(e):
-                    raise
-                logger.info("pr_review: %s PR #%s — review comment vanished; re-posting",
-                            repo.full_name, pr.number)
+            # New/changed head: generate the plain-language change summary (LLM,
+            # best-effort) and run the skeptical reviewer panel(s) (the unified
+            # bug/feature confidence engine, advisory-only) — then (re)post the
+            # comment + status. All per-head, not per-cycle, to bound LLM cost.
+            #
+            # Test-regression check goes here too (not in the unconditional block
+            # above with the cheap static checks) — it actually clones + runs the
+            # test suite, so it must only fire on a genuine head change, never on
+            # every poll of an unchanged PR. OFF by default
+            # (pr_test_regression_enabled); see check_test_regressions.py.
+            token = config.get("GITHUB_TOKEN") or os.environ.get("GITHUB_TOKEN", "")
+            # The Tests step only when the (default-off) regression check really runs.
+            _step("running test-regression check",
+                  stage="tests" if config.get("pr_test_regression_enabled", False) else None)
+            findings += check_test_regressions(repo, pr, config, token)
+            # LLM change summary and both review panels.
+            _step("summarising the change (LLM)", stage="review")
+            summary = _summarize_changes(pr, files, config, repo=repo)
+            _step("running the skeptical reviewer panel (LLM)")
+            attested = _local_review(pr, head_sha, config, repo, force=force)
+            if attested:
+                review, state_review = attested
+            else:
+                # Each terminal panel result is durably checkpointed before its receipts are
+                # consumed; a staged checkpoint is reused even on force. The claim is already held.
+                ident = _review_identity
+                review = pr_panel_receipts.run_panel(
+                    repo.full_name, pr.number, 1, ident,
+                    lambda scope: _skeptical_review(pr, files, config, repo=repo, head_sha=head_sha, gh=gh,
+                                                    undefined_verified=_undef_verified, scope=scope),
+                    force=force)
+                _step("running the state-logic reviewer panel (LLM) if panel 1 approved")
+                state_review = _state_panel_after(
+                    review, pr, files, config, repo=repo, head_sha=head_sha,
+                    runner=lambda: pr_panel_receipts.run_panel(
+                        repo.full_name, pr.number, 2, ident,
+                        lambda scope: _state_logic_review(pr, files, config, repo=repo, head_sha=head_sha,
+                                                          scope=scope),
+                        force=force))
+            # Build the comment text.
+            _step("rendering and posting the review comment", stage="pr")
+            body = _render(findings, head_sha, summary, review=review, state_review=state_review,
+                           base_ref=getattr(getattr(pr, "base", None), "ref", "") or "",
+                           head_ref=_head_ref,
+                           default_branch=getattr(repo, "default_branch", "") or "",
+                           desc_digest=_desc)
+            # Update our comment, or post a new one.
+            if existing:
+                try:
+                    existing.edit(body)
+                    action = "updated"
+                except Exception as e:  # noqa: BLE001
+                    # The comment was deleted between _find_marker_comment() and
+                    # here (a human tidying the PR, or an operator busting the
+                    # review cache). A 404 from edit() used to propagate and abort
+                    # this PR's whole review — including record_pr_review — so the
+                    # PR fell out of the queue entirely and looked "stuck" with no
+                    # comment and no state. Re-post instead.
+                    if "404" not in str(e):
+                        raise
+                    logger.info("pr_review: %s PR #%s — review comment vanished; re-posting",
+                                repo.full_name, pr.number)
+                    pr.create_issue_comment(body)
+                    action = "re-created"
+            else:
                 pr.create_issue_comment(body)
-                action = "re-created"
-        else:
-            pr.create_issue_comment(body)
-            action = "created"
-        # Informational, NON-blocking status. Always 'success' so it can never block
-        # a merge (the human is the gate); the count rides the description.
-        # Best-effort: needs statuses:write — if absent, the comment still posts.
-        try:
-            n = len(findings)
-            desc = "no parity issues" if n == 0 else "%d parity finding(s) — see review comment" % n
-            repo.get_commit(head_sha).create_status(
-                state="success", context=STATUS_CONTEXT, description=desc[:140])
-        except Exception as e:  # noqa: BLE001
-            logger.info("pr_review: status check skipped (%s) — token likely lacks statuses:write", e)
-    # Always persist for the UI 'PRs Reviewed' filter (survives restarts). The
-    # panel result rides along so the advisory verdict/confidence shows in
-    # AppBuilder's own PR list, not only in the GitHub comment. state_review (the
-    # state-logic panel) is ALSO persisted now (panel2_* fields, app_state.py) —
-    # feature auto-drive's auto-merge gate requires BOTH panels to clear, and
-    # this fixes the pre-existing gap where that panel's verdict was invisible
-    # in AppBuilder's own UI for every PR, not just feature-built ones.
-    record_pr_review(repo.full_name, pr.number, pr.title, pr.html_url, findings, head_sha,
-                     summary=summary, review=review, review2=state_review,
-                     base_ref=getattr(getattr(pr, "base", None), "ref", "") or "",
-                     head_ref=_head_ref, config=config)
-    # Log the outcome unless it was a cache hit.
-    if action != "cached":
-        logger.info("pr_review: %s PR #%s reviewed (%d findings, comment %s)",
-                    repo.full_name, pr.number, len(findings), action)
+                action = "created"
+            # Informational, NON-blocking status. Always 'success' so it can never block
+            # a merge (the human is the gate); the count rides the description.
+            # Best-effort: needs statuses:write — if absent, the comment still posts.
+            try:
+                n = len(findings)
+                desc = "no parity issues" if n == 0 else "%d parity finding(s) — see review comment" % n
+                repo.get_commit(head_sha).create_status(
+                    state="success", context=STATUS_CONTEXT, description=desc[:140])
+            except Exception as e:  # noqa: BLE001
+                logger.info("pr_review: status check skipped (%s) — token likely lacks statuses:write", e)
+        # Always persist for the UI 'PRs Reviewed' filter (survives restarts). The
+        # panel result rides along so the advisory verdict/confidence shows in
+        # AppBuilder's own PR list, not only in the GitHub comment. state_review (the
+        # state-logic panel) is ALSO persisted now (panel2_* fields, app_state.py) —
+        # feature auto-drive's auto-merge gate requires BOTH panels to clear, and
+        # this fixes the pre-existing gap where that panel's verdict was invisible
+        # in AppBuilder's own UI for every PR, not just feature-built ones.
+        record_pr_review(repo.full_name, pr.number, pr.title, pr.html_url, findings, head_sha,
+                         summary=summary, review=review, review2=state_review,
+                         base_ref=getattr(getattr(pr, "base", None), "ref", "") or "",
+                         head_ref=_head_ref, config=config, strict=True,
+                         review_identity=_review_identity)
+        # Log the outcome unless it was a cache hit.
+        if action != "cached":
+            logger.info("pr_review: %s PR #%s reviewed (%d findings, comment %s)",
+                        repo.full_name, pr.number, len(findings), action)
+    # The review claim is released here: remediation and merge take their own claims.
     # Runs on EVERY scan (not just non-cached ones) — a PR whose panels only
     # just cleared the confidence bar via the LAST scan's record shouldn't
     # have to wait for its head to move again before being picked up. Inert

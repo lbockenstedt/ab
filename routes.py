@@ -1115,6 +1115,9 @@ async def pr_review_acknowledge_local_hold(request: Request):
             return False
         try:
             import local_requests
+            from pr_panel_receipts import acknowledge_panel_hold
+            if acknowledge_panel_hold(repo_name, number, marker_id):
+                return True
             if (local_requests.pending(lock_id)
                     and local_requests.status(lock_id) in ("running", "unavailable")):
                 return False

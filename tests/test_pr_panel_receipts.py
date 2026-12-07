@@ -1,0 +1,1091 @@
+"""ab#735: durable ordinary-panel receipts and the strict review record.
+
+Real local_requests journal rows, real app_state records and real
+pr_panel_receipts helpers. Only the external edges are replaced: the hub client
+(a counting fake), the save function (a failing fake when a test needs it) and
+fix_engine.review_fix (a fake that still journals through the real complete()).
+"""
+import copy
+
+import pytest
+
+import main  # noqa: F401  (imported first to break the main <-> llm_client cycle, as sibling tests do)
+import app_state
+import fix_engine
+import local_requests
+import pr_panel_receipts as pp
+import pr_review
+import workers
+from pr_review_retry import MAX_AUTO_QUEUE_RETRIES
+from app_state import ReviewPersistenceError
+
+REPO, NUM, KEY = "o/r", 7, "o/r#7"
+HEAD = "a" * 40
+VERDICT = {"verdict": "Approve", "confidence": 0.9, "critique": "ok"}
+
+
+class FakePR:
+    """The few PR attributes the review helpers read."""
+
+    def __init__(self, title="Fix the thing", body="Describes the change."):
+        self.title = title
+        self.body = body
+
+
+class FakeHub:
+    """Counts dispatches and status queries; a lost dispatch raises after it is sent.
+
+    ``lose`` loses every dispatch; ``lose_at`` loses only the listed dispatch numbers (1-based).
+    ``replies`` is consumed one per dispatch before falling back to ``reply``. A ``done`` status
+    answers with the real terminal reply envelope, as the hub does, not a bare request_state."""
+
+    def __init__(self, status="done", reply=None, lose=False, lose_at=()):
+        self.status = status
+        self.reply = reply or {"status": "SUCCESS", "request_state": "done", "text": "ok"}
+        self.replies = []
+        self.lose = lose
+        self.lose_at = set(lose_at)
+        self.on_dispatch = None
+        self.dispatches = 0
+        self.status_calls = 0
+
+    def request_sync(self, kind, payload, timeout=None, report_failure=None):
+        """Answer status queries; a fresh dispatch is sent, then lost when configured."""
+        if payload.get("operation") == "status":
+            self.status_calls += 1
+            if self.status == "done":
+                return dict(self.reply, request_state="done")
+            return {"request_state": self.status}
+        self.dispatches += 1
+        if self.on_dispatch:
+            self.on_dispatch(self.dispatches)
+        if self.lose or self.dispatches in self.lose_at:
+            raise RuntimeError("connection lost after send")
+        return dict(self.replies.pop(0) if self.replies else self.reply)
+
+
+class Saves:
+    """Fake save_pr_reviews: keeps a deep copy per successful save; raises when ``fail`` is set."""
+
+    def __init__(self):
+        self.fail = False
+        self.saved = []
+
+    def __call__(self, reviews):
+        """Record the on-disk image, or fail like a full disk."""
+        if self.fail:
+            raise OSError("disk full")
+        self.saved.append(copy.deepcopy(reviews))
+
+
+@pytest.fixture
+def journal(tmp_path, monkeypatch):
+    """Isolate the request journal to a temp file."""
+    monkeypatch.setattr(local_requests, "PATH", str(tmp_path / "requests.json"))
+    return local_requests
+
+
+@pytest.fixture
+def store(monkeypatch):
+    """Isolate pr_reviews in memory and replace the disk save with a recording fake."""
+    reviews = {}
+    monkeypatch.setitem(app_state.state, "pr_reviews", reviews)
+    saves = Saves()
+    monkeypatch.setattr(app_state, "save_pr_reviews", saves)
+    return saves
+
+
+@pytest.fixture
+def panel_review(monkeypatch):
+    """Route fix_engine.review_fix through the real journal; record each call's scope and brief."""
+    calls = []
+    monkeypatch.setattr(pr_review, "_pr_diff_text", lambda files: "+changed line\n")
+
+    def install(hub, verdict=VERDICT):
+        """Install the fake panel for this hub; ERROR replies map to transient panel statuses."""
+        def fake_review_fix(repo_path, issue_body, proposed_fixes, task_id=None, **kwargs):
+            """Journal the turn exactly as the real panel does, then map the reply."""
+            calls.append({"scope": task_id, "brief": issue_body})
+            try:
+                reply = local_requests.complete(hub, {"task": "review", "prompt": issue_body}, task_id, 30)
+            except Exception:  # a lost response: the real panel maps it to an unknown outcome
+                return {"status": "dispatch_outcome_unknown"}
+            if reply.get("status") == "ERROR":
+                transient = {"request_running": "awaiting_local",
+                             "request_status_unavailable": "awaiting_local",
+                             "no_capacity": "awaiting_local", "no_hub": "awaiting_local"}
+                return {"status": transient.get(reply.get("code"), "dispatch_outcome_unknown")}
+            if reply.get("status") != "SUCCESS" or not reply.get("text"):
+                # A bare request_state=done is not a verdict; only a real terminal reply is.
+                return {"status": "dispatch_outcome_unknown"}
+            return dict(verdict)
+        monkeypatch.setattr(fix_engine, "review_fix", fake_review_fix)
+        return calls
+    return install
+
+
+def _use_hub(monkeypatch, hub):
+    """Make the status and dispatch path reach this fake hub (None means no hub)."""
+    monkeypatch.setattr(workers, "_get_hub_agent_client", lambda: hub)
+
+
+def _skeptical(pr):
+    """Runner for panel 1 under the given scope."""
+    return lambda scope: pr_review._skeptical_review(pr, [], {"pr_review_llm_enabled": True},
+                                                     repo=REPO, head_sha=HEAD, scope=scope)
+
+
+def _state_logic(pr):
+    """Runner for panel 2 under the given scope."""
+    return lambda scope: pr_review._state_logic_review(pr, [], {"pr_review_state_logic_enabled": True},
+                                                       repo=REPO, head_sha=HEAD, scope=scope)
+
+
+def _rec():
+    """The in-memory pr_reviews record for the test PR."""
+    return app_state.state["pr_reviews"].get(KEY) or {}
+
+
+def _record(review, review2=None, strict=True):
+    """Persist a review result for the test PR through the real record_pr_review."""
+    app_state.record_pr_review(REPO, NUM, "Fix the thing", "https://x/7", [], HEAD,
+                               review=review, review2=review2, strict=strict)
+
+
+def test_both_panels_receive_a_scope_and_the_identity_prompt_line(store, journal, panel_review, monkeypatch):
+    """Each advisory panel runs under its fixed scope, and its brief opens with the exact identity."""
+    calls = panel_review(FakeHub())
+    _use_hub(monkeypatch, FakeHub())
+    pr = FakePR()
+    pp.run_panel(REPO, NUM, 1, pp.identity(pr, HEAD), _skeptical(pr))
+    pp.run_panel(REPO, NUM, 2, pp.identity(pr, HEAD), _state_logic(pr))
+    assert [str(c["scope"]) for c in calls] == [
+        "pr-review:o/r#7:panel1", "pr-review:o/r#7:panel2"]
+    assert all(isinstance(c["scope"], local_requests.ReceiptScope) for c in calls)
+    for call in calls:
+        assert call["brief"].startswith("REVIEW INPUT IDENTITY: head %s, sha256 %s" % (HEAD, pp.identity(pr, HEAD)))
+
+
+def test_identity_changes_beyond_the_prompt_cap_and_invalidates_the_checkpoint(store, journal, panel_review, monkeypatch):
+    """A tail-only body edit past any truncation point changes the identity and forces a fresh panel."""
+    hub = FakeHub()
+    calls = panel_review(hub)
+    _use_hub(monkeypatch, hub)
+    long_body = "x" * 200000
+    before = FakePR(body=long_body)
+    after = FakePR(body=long_body[:-1] + "y")
+    assert pp.identity(before, HEAD) != pp.identity(after, HEAD)
+    pp.run_panel(REPO, NUM, 1, pp.identity(before, HEAD), _skeptical(before))
+    pp.run_panel(REPO, NUM, 1, pp.identity(after, HEAD), _skeptical(after))
+    assert len(calls) == 2
+    assert calls[0]["brief"] != calls[1]["brief"]
+    assert pp.identity(before, HEAD) in calls[0]["brief"]
+    assert pp.identity(after, HEAD) in calls[1]["brief"]
+
+
+def test_crash_after_network_before_owner_save_recovers_from_status_only(store, journal, panel_review, monkeypatch):
+    """A result that reached the journal but not the owner is reused by status, with no new dispatch."""
+    hub = FakeHub()
+    panel_review(hub)
+    _use_hub(monkeypatch, hub)
+    pr = FakePR()
+    ident = pp.identity(pr, HEAD)
+    store.fail = True
+    with pytest.raises(ReviewPersistenceError):
+        pp.run_panel(REPO, NUM, 1, ident, _skeptical(pr))
+    assert hub.dispatches == 1
+    store.fail = False
+    # Restart: the journal holds the terminal reply; status answers done without a new dispatch.
+    assert pp.preflight(REPO, NUM, HEAD) is False
+    assert hub.dispatches == 1 and hub.status_calls == 0
+    review = pp.run_panel(REPO, NUM, 1, ident, _skeptical(pr))
+    assert review == VERDICT
+    assert hub.dispatches == 1
+
+
+def test_crash_after_owner_save_before_consume_reuses_the_aggregate(store, journal, panel_review, monkeypatch):
+    """The checkpoint is saved first; a crash before consume leaves it reusable and consumable."""
+    hub = FakeHub()
+    calls = panel_review(hub)
+    _use_hub(monkeypatch, hub)
+    pr = FakePR()
+    ident = pp.identity(pr, HEAD)
+    # An earlier input can have completed before the new aggregate superseded it.
+    journal.complete(hub, {"task": "review", "prompt": "older inputs"},
+                     str(pp.panel_scope(REPO, NUM, 1)), 30)
+    real_consume = local_requests.consume
+    crashes = []
+
+    def crash_once(scope, request_ids=None):
+        """The first consume crashes, as a restart between save and consume would."""
+        if not crashes:
+            crashes.append(True)
+            raise RuntimeError("crash")
+        return real_consume(scope, request_ids)
+    monkeypatch.setattr(local_requests, "consume", crash_once)
+    with pytest.raises(RuntimeError):
+        pp.run_panel(REPO, NUM, 1, ident, _skeptical(pr))
+    assert _rec()["panel_receipts"]["1"]["identity"] == ident
+    # Restart: the checkpoint answers for the same identity; no panel inference runs again.
+    review = pp.run_panel(REPO, NUM, 1, ident, _skeptical(pr))
+    assert review == VERDICT
+    assert len(calls) == 1
+    assert journal.pending(pp.panel_scope(REPO, NUM, 1)) == {}
+
+
+def test_cached_terminal_response_is_served_with_the_hub_gone(store, journal, panel_review, monkeypatch):
+    """A checkpointed panel answers without the hub, and its receipts are consumed."""
+    hub = FakeHub()
+    calls = panel_review(hub)
+    _use_hub(monkeypatch, hub)
+    pr = FakePR()
+    ident = pp.identity(pr, HEAD)
+    pp.run_panel(REPO, NUM, 1, ident, _skeptical(pr))
+    _use_hub(monkeypatch, None)
+    assert pp.preflight(REPO, NUM, HEAD) is False
+    assert pp.run_panel(REPO, NUM, 1, ident, _skeptical(pr)) == VERDICT
+    assert len(calls) == 1
+
+
+def test_disk_failure_does_not_consume_publish_or_approve(store, journal, panel_review, monkeypatch):
+    """A failed checkpoint consumes nothing; a failed strict record publishes no approval."""
+    hub = FakeHub()
+    panel_review(hub)
+    _use_hub(monkeypatch, hub)
+    pr = FakePR()
+    consumed = []
+    monkeypatch.setattr(local_requests, "consume", lambda scope, ids=None: consumed.append(ids))
+    store.fail = True
+    with pytest.raises(ReviewPersistenceError):
+        pp.run_panel(REPO, NUM, 1, pp.identity(pr, HEAD), _skeptical(pr))
+    assert consumed == []
+    assert journal.pending(pp.panel_scope(REPO, NUM, 1)) != {}
+    # A strict record that cannot be saved restores memory and raises, so nothing approves.
+    app_state.state["pr_reviews"][KEY] = {"repo": REPO, "number": NUM, "head": "old", "approved": False}
+    before = copy.deepcopy(app_state.state["pr_reviews"])
+    with pytest.raises(ReviewPersistenceError):
+        _record({"verdict": "Approve", "confidence": 0.99, "critique": "x"})
+    assert app_state.state["pr_reviews"] == before
+    assert _rec().get("approved") is False
+
+
+def test_partial_panel1_complete_and_panel2_capacity_resumes_without_panel1_inference(store, journal, panel_review, monkeypatch):
+    """Panel 1 is checkpointed; panel 2 queues on capacity; the next pass runs only panel 2."""
+    hub = FakeHub()
+    calls = panel_review(hub)
+    _use_hub(monkeypatch, hub)
+    pr = FakePR()
+    ident = pp.identity(pr, HEAD)
+    review = pp.run_panel(REPO, NUM, 1, ident, _skeptical(pr))
+    # Panel 2 finds no capacity on the hub; panel 1 has already completed.
+    hub.reply = {"status": "ERROR", "code": "no_capacity"}
+    state_review = pp.run_panel(REPO, NUM, 2, ident, _state_logic(pr))
+    assert review == VERDICT and state_review == {"status": "awaiting_local"}
+    _record(review, state_review)
+    assert "1" in _rec()["panel_receipts"] and "2" not in _rec()["panel_receipts"]
+    # Capacity returns: panel 2 runs; panel 1 is reused from its checkpoint.
+    hub.reply = {"status": "SUCCESS", "request_state": "done", "text": "ok"}
+    assert pp.run_panel(REPO, NUM, 1, ident, _skeptical(pr)) == VERDICT
+    assert pp.run_panel(REPO, NUM, 2, ident, _state_logic(pr)) == VERDICT
+    assert [str(c["scope"]) for c in calls] == [
+        "pr-review:o/r#7:panel1", "pr-review:o/r#7:panel2", "pr-review:o/r#7:panel2"]
+
+
+def test_unknown_hold_never_replays_and_force_does_not_bypass_it(store, journal, panel_review, monkeypatch):
+    """An unknown panel persists the exact hold and blocks, whatever head or panel is asked for."""
+    hub = FakeHub(lose=True)
+    panel_review(hub)
+    _use_hub(monkeypatch, hub)
+    pr = FakePR()
+    pp.run_panel(REPO, NUM, 1, pp.identity(pr, HEAD), _skeptical(pr))
+    assert hub.dispatches == 1
+    hub.status = "unknown"
+    assert pp.preflight(REPO, NUM, HEAD) is True
+    hold = _rec()["local_hold"]
+    assert hold["scope"] == "pr-review:o/r#7:panel1" and hold["panel"] == 1 and hold["id"]
+    assert pp.preflight(REPO, NUM, "b" * 40) is True
+    assert hub.dispatches == 1
+
+
+@pytest.mark.parametrize("status", ["running", "unavailable"])
+def test_running_or_unavailable_blocks_without_writing_a_hold(store, journal, panel_review, monkeypatch, status):
+    """A running or unreachable panel blocks dispatch and writes no hold."""
+    hub = FakeHub(lose=True)
+    panel_review(hub)
+    _use_hub(monkeypatch, hub)
+    pr = FakePR()
+    pp.run_panel(REPO, NUM, 1, pp.identity(pr, HEAD), _skeptical(pr))
+    _use_hub(monkeypatch, None if status == "unavailable" else FakeHub(status="running"))
+    assert pp.preflight(REPO, NUM, HEAD) is True
+    assert "local_hold" not in _rec()
+    assert hub.dispatches == 1
+
+
+def test_comment_failure_after_checkpoint_keeps_the_result(store, journal, panel_review, monkeypatch):
+    """A comment failure after the checkpoint leaves the result recoverable, with no replay."""
+    hub = FakeHub()
+    calls = panel_review(hub)
+    _use_hub(monkeypatch, hub)
+    pr = FakePR()
+    ident = pp.identity(pr, HEAD)
+    pp.run_panel(REPO, NUM, 1, ident, _skeptical(pr))
+    # The comment edit fails here in production; the checkpoint must already be durable.
+    assert _rec()["panel_receipts"]["1"]["result"] == VERDICT
+    assert pp.run_panel(REPO, NUM, 1, ident, _skeptical(pr)) == VERDICT
+    assert len(calls) == 1
+
+
+def test_review_claim_is_released_on_error_and_refuses_a_second_holder(journal, monkeypatch):
+    """The review claim is released even when the body raises, and a busy claim is refused."""
+    claim = pp.review_claim_id(REPO, NUM)
+    with pytest.raises(RuntimeError):
+        with pp.review_claim(REPO, NUM):
+            raise RuntimeError("review failed")
+    assert fix_engine._claim_issue(claim) is True
+    with pytest.raises(ReviewPersistenceError):
+        with pp.review_claim(REPO, NUM):
+            pass
+    fix_engine._release_issue(claim)
+
+
+def test_ordinary_hold_is_acknowledged_by_exact_request_id_and_keeps_fix_holds(store, journal, panel_review, monkeypatch):
+    """The UI's marker is the exact request ID; acknowledgement clears only that scope, and a fix hold is refused."""
+    hub = FakeHub(lose=True)
+    panel_review(hub)
+    _use_hub(monkeypatch, hub)
+    pr = FakePR()
+    pp.run_panel(REPO, NUM, 1, pp.identity(pr, HEAD), _skeptical(pr))
+    hub.status = "unknown"
+    assert pp.preflight(REPO, NUM, HEAD) is True
+    marker = _rec()["local_hold"]["id"]
+    # A wrong marker is not an ordinary hold: the fix path handles it, and nothing changes.
+    assert pp.acknowledge_panel_hold(REPO, NUM, "not-the-id") is False
+    assert "local_hold" in _rec()
+    # Running is refused and keeps the hold.
+    hub.status = "running"
+    with pytest.raises(ReviewPersistenceError):
+        pp.acknowledge_panel_hold(REPO, NUM, marker)
+    assert _rec()["local_hold"]["id"] == marker
+    # Confirmed unknown: the hold and its journal rows go.
+    hub.status = "unknown"
+    assert pp.acknowledge_panel_hold(REPO, NUM, marker) is True
+    assert "local_hold" not in _rec()
+    assert journal.pending(pp.panel_scope(REPO, NUM, 1)) == {}
+
+
+def test_fix_hold_is_never_overwritten_by_an_ordinary_hold(store, journal, panel_review, monkeypatch):
+    """A fix's own hold stays put; an ordinary unknown still blocks dispatch without replacing it."""
+    hub = FakeHub(lose=True)
+    panel_review(hub)
+    _use_hub(monkeypatch, hub)
+    pr = FakePR()
+    pp.run_panel(REPO, NUM, 1, pp.identity(pr, HEAD), _skeptical(pr))
+    app_state.state["pr_reviews"][KEY] = {"repo": REPO, "number": NUM}
+    fix_hold = {"id": "fix-marker", "head": HEAD, "at": "t", "status": "dispatch_outcome_unknown"}
+    app_state.state["pr_reviews"][KEY]["local_hold"] = fix_hold
+    hub.status = "unknown"
+    assert pp.preflight(REPO, NUM, HEAD) is True
+    assert _rec()["local_hold"] == fix_hold
+    assert pp.acknowledge_panel_hold(REPO, NUM, "fix-marker") is False
+
+
+def test_ack_failure_keeps_hold_and_retry_succeeds(store, journal, panel_review, monkeypatch):
+    """A failed save during acknowledgement restores the hold; the retry clears it."""
+    hub = FakeHub(lose=True)
+    panel_review(hub)
+    _use_hub(monkeypatch, hub)
+    pr = FakePR()
+    pp.run_panel(REPO, NUM, 1, pp.identity(pr, HEAD), _skeptical(pr))
+    hub.status = "unknown"
+    pp.preflight(REPO, NUM, HEAD)
+    marker = _rec()["local_hold"]["id"]
+    store.fail = True
+    with pytest.raises(ReviewPersistenceError):
+        pp.acknowledge_panel_hold(REPO, NUM, marker)
+    assert _rec()["local_hold"]["id"] == marker
+    store.fail = False
+    assert pp.acknowledge_panel_hold(REPO, NUM, marker) is True
+    assert "local_hold" not in _rec()
+
+
+def test_acknowledging_one_panel_leaves_the_other_panel_blocking(store, journal, panel_review, monkeypatch):
+    """After panel 1 is acknowledged, a still-unknown panel 2 is held again by the next preflight."""
+    hub = FakeHub(lose=True)
+    panel_review(hub)
+    _use_hub(monkeypatch, hub)
+    pr = FakePR()
+    pp.run_panel(REPO, NUM, 1, pp.identity(pr, HEAD), _skeptical(pr))
+    pp.run_panel(REPO, NUM, 2, pp.identity(pr, HEAD), _state_logic(pr))
+    hub.status = "unknown"
+    pp.preflight(REPO, NUM, HEAD)
+    first = _rec()["local_hold"]
+    assert first["panel"] == 1
+    assert pp.acknowledge_panel_hold(REPO, NUM, first["id"]) is True
+    assert pp.preflight(REPO, NUM, HEAD) is True
+    assert _rec()["local_hold"]["panel"] == 2
+    assert journal.pending(pp.panel_scope(REPO, NUM, 2)) != {}
+
+
+def test_strict_record_failure_restores_memory_and_legacy_record_stays_best_effort(store, journal, monkeypatch):
+    """A strict record restores the prior state and raises; the legacy call still logs and returns."""
+    app_state.state["pr_reviews"][KEY] = {"repo": REPO, "number": NUM, "head": "old", "approved": True}
+    before = copy.deepcopy(app_state.state["pr_reviews"])
+    store.fail = True
+    with pytest.raises(ReviewPersistenceError):
+        _record({"verdict": "Reject", "confidence": 0.1, "critique": "x"})
+    assert app_state.state["pr_reviews"] == before
+    assert app_state.record_pr_review(REPO, NUM, "t", "u", [], HEAD, review={"verdict": "Approve"}) is None
+    assert _rec()["head"] == HEAD
+
+
+def test_panel_checkpoints_survive_partial_records_and_drop_when_both_panels_are_final(store, journal, monkeypatch):
+    """A partial record keeps the completed panel's checkpoint; a final record drops checkpoints."""
+    app_state.state["pr_reviews"][KEY] = {
+        "repo": REPO, "number": NUM,
+        "panel_receipts": {"1": {"identity": "i", "result": VERDICT, "request_ids": []}},
+    }
+    _record(VERDICT, {"status": "awaiting_local"})
+    assert "1" in _rec()["panel_receipts"]
+    _record(VERDICT, {"verdict": "Approve", "confidence": 0.9, "critique": "ok"})
+    assert "panel_receipts" not in _rec()
+
+
+# --------------------------------------------------------------------------------------
+# Integration: the real _review_one, a lightweight PR, the real record and receipt helpers.
+# --------------------------------------------------------------------------------------
+
+CONFIG = {"pr_review_llm_enabled": True, "pr_review_state_logic_enabled": True}
+
+
+class FakeComment:
+    """A review comment whose edit can be made to fail."""
+
+    def __init__(self, body, fail_edit=False):
+        self.body = body
+        self.fail_edit = fail_edit
+
+    def edit(self, body):
+        """Replace the body, or fail like a GitHub error."""
+        if self.fail_edit:
+            raise RuntimeError("500 edit failed")
+        self.body = body
+
+
+class ReviewPR:
+    """The PR attributes _review_one reads, with a comment that can fail to post."""
+
+    def __init__(self, title="Fix the thing", body="Describes the change.", sha=HEAD):
+        self.title, self.body, self.number = title, body, NUM
+        self.html_url, self.draft, self.created_at = "https://x/7", False, None
+        self.head = type("H", (), {"sha": sha, "ref": "feature/x"})()
+        self.base = type("B", (), {"ref": "main"})()
+        self.comment = None
+        self.fail_create = False
+        self.on_create = None
+
+    def get_files(self):
+        """No changed files; the checks are stubbed."""
+        return []
+
+    def create_issue_comment(self, body):
+        """Post the comment, after the test's hook, unless told to fail."""
+        if self.on_create:
+            self.on_create()
+        if self.fail_create:
+            raise RuntimeError("500 create failed")
+        self.comment = FakeComment(body)
+
+
+class FakeRepo:
+    """The repo attributes _review_one reads."""
+    full_name = REPO
+    default_branch = "main"
+
+    def get_commit(self, sha):
+        """A commit whose status write always works."""
+        return type("C", (), {"create_status": staticmethod(lambda **kw: None)})()
+
+
+class Harness:
+    """Stubs every external edge of _review_one except panels, receipts and the record."""
+
+    def __init__(self, monkeypatch):
+        self.remediated = []
+        self.merged = []
+        self.claim_free_at_remediation = []
+        self.record_claim_held = []
+        for name, value in (("check_parity", lambda repo, changed: []),
+                            ("_resolve_cross_repo_twins", lambda gh, findings, since=None: findings),
+                            ("check_secrets", lambda files: []),
+                            ("find_missing_tooltips_in_files", lambda files: []),
+                            ("check_undefined_names_verified", lambda repo, files, sha: ([], [])),
+                            ("check_unattended_mutation", lambda files: []),
+                            ("_fleet_findings", lambda *a, **k: []),
+                            ("check_test_regressions", lambda *a, **k: []),
+                            ("_summarize_changes", lambda *a, **k: "summary"),
+                            ("_local_review", lambda *a, **k: None),
+                            ("_attestation_still_holds", lambda *a, **k: True),
+                            ("_find_marker_comment", lambda pr: pr.comment),
+                            ("_render", lambda findings, head_sha, *a, **k: "<!-- head: %s -->" % head_sha),
+                            ("_maybe_auto_remediate", self._remediate),
+                            ("_maybe_auto_merge", self._merge)):
+            monkeypatch.setattr(pr_review, name, value)
+        real_record = app_state.record_pr_review
+
+        def record(*args, **kwargs):
+            """Note whether the review claim is held while the final record is written."""
+            self.record_claim_held.append(not _claim_free())
+            return real_record(*args, **kwargs)
+        monkeypatch.setattr(pr_review, "record_pr_review", record)
+
+    def _remediate(self, gh, repo, pr, config):
+        """Remember that remediation ran and whether the review claim was free by then."""
+        self.remediated.append(_rec().get("head"))
+        self.claim_free_at_remediation.append(_claim_free())
+        return False
+
+    def _merge(self, gh, repo, pr, config):
+        """Remember that the merge gate ran, and whether the record it reads is committed."""
+        self.merged.append(_rec().get("head"))
+
+    def scan(self, pr, force=False):
+        """Run the real _review_one once."""
+        pr_review._review_one(None, FakeRepo(), pr, CONFIG, force=force)
+
+
+def _claim_free():
+    """True when the per-PR review claim is free (it is taken and released to find out)."""
+    claim = pp.review_claim_id(REPO, NUM)
+    if fix_engine._claim_issue(claim):
+        fix_engine._release_issue(claim)
+        return True
+    return False
+
+
+@pytest.fixture
+def harness(store, journal, panel_review, monkeypatch):
+    """A _review_one harness with a fake panel and a counting hub; returns (harness, hub, pr, calls)."""
+    hub = FakeHub()
+    calls = panel_review(hub)
+    _use_hub(monkeypatch, hub)
+    return Harness(monkeypatch), hub, ReviewPR(), calls
+
+
+def test_force_never_discards_a_staged_aggregate(store, journal, panel_review, monkeypatch):
+    """A forced scan reuses the staged panel result; once the final record drops it, force runs fresh."""
+    hub = FakeHub()
+    calls = panel_review(hub)
+    _use_hub(monkeypatch, hub)
+    pr = FakePR()
+    ident = pp.identity(pr, HEAD)
+    pp.run_panel(REPO, NUM, 1, ident, _skeptical(pr))
+    assert pp.run_panel(REPO, NUM, 1, ident, _skeptical(pr), force=True) == VERDICT
+    assert len(calls) == 1
+    # A changed full body is a new input: the staged checkpoint no longer applies.
+    other = FakePR(body="Describes another change.")
+    pp.run_panel(REPO, NUM, 1, pp.identity(other, HEAD), _skeptical(other), force=True)
+    assert len(calls) == 2
+    # After the owner's final strict commit the checkpoint is gone, so force starts fresh.
+    _record(VERDICT, None)
+    assert "panel_receipts" not in _rec()
+    pp.run_panel(REPO, NUM, 1, ident, _skeptical(pr), force=True)
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_review_one_partial_panel1_done_panel2_capacity_resumes_without_panel1_inference(harness, force):
+    """Panel 1 completes, panel 2 lacks capacity; the next scan (even forced) runs only panel 2."""
+    h, hub, pr, calls = harness
+    hub.replies = [dict(hub.reply), {"status": "ERROR", "code": "no_capacity"}]
+    h.scan(pr)
+    assert hub.dispatches == 2 and "1" in _rec()["panel_receipts"]
+    assert _rec()["panel2_status"] == "awaiting_local"
+    h.scan(pr, force=force)
+    assert hub.dispatches == 3
+    assert [str(c["scope"]) for c in calls] == ["pr-review:o/r#7:panel1", "pr-review:o/r#7:panel2",
+                                                 "pr-review:o/r#7:panel2"]
+    assert "panel_receipts" not in _rec() and _rec()["panel2_verdict"] == "Approve"
+    assert journal_empty()
+
+
+def journal_empty():
+    """True when neither ordinary panel has any journal row left."""
+    return pp.pending_rows(REPO, NUM) == []
+
+
+@pytest.mark.parametrize("lost", [1, 2])
+def test_review_one_lost_response_unknown_running_unavailable_then_done_completes_without_replay(
+        harness, monkeypatch, lost):
+    """A lost response goes unknown, running, unreachable, then done; the review finishes by status only."""
+    h, hub, pr, calls = harness
+    hub.lose_at = {lost}
+    h.scan(pr)
+    assert hub.dispatches == lost
+    hub.status = "unknown"
+    h.scan(pr)
+    hold = _rec()["local_hold"]
+    assert hold["panel"] == lost and hold["id"]
+    for state in ("running", "unavailable"):
+        if state == "unavailable":
+            _use_hub(monkeypatch, None)
+        else:
+            hub.status = state
+        h.scan(pr, force=True)
+        assert _rec()["local_hold"] == hold and hub.dispatches == lost
+    # The hub answers again and reports a terminal reply: only now does the hold clear.
+    _use_hub(monkeypatch, hub)
+    hub.status = "done"
+    h.scan(pr)
+    assert not _rec().get("local_hold")
+    assert hub.dispatches == 2
+    assert _rec()["panel_verdict"] == "Approve" and _rec()["panel2_verdict"] == "Approve"
+    assert "panel_receipts" not in _rec() and journal_empty()
+    # Merge ran once after the first (unknown-outcome) scan and once after the completed review.
+    assert h.merged == [HEAD, HEAD]
+
+
+@pytest.mark.parametrize("fail_dispatch", [1, 2])
+def test_review_one_cached_terminal_result_before_owner_save_needs_no_status_or_dispatch(
+        harness, store, fail_dispatch):
+    """A result the journal holds but the owner never saved is reused, for either panel, with no requests."""
+    h, hub, pr, calls = harness
+    hub.on_dispatch = lambda n: setattr(store, "fail", n == fail_dispatch)
+    with pytest.raises(ReviewPersistenceError):
+        h.scan(pr)
+    store.fail = False
+    sent, queried = hub.dispatches, hub.status_calls
+    assert sent == fail_dispatch
+    h.scan(pr)
+    assert hub.dispatches == 2
+    assert hub.status_calls == queried == 0
+    assert _rec()["panel_verdict"] == "Approve" and _rec()["panel2_verdict"] == "Approve"
+    assert journal_empty() and "panel_receipts" not in _rec()
+
+
+@pytest.mark.parametrize("force", [False, True])
+@pytest.mark.parametrize("change", ["none", "head", "body"])
+@pytest.mark.parametrize("status", ["unknown", "running"])
+def test_review_one_unresolved_request_is_not_bypassed_by_force_head_or_body(harness, force, change, status):
+    """An unresolved request blocks the scan whatever changed: no dispatch, no comment, no record."""
+    h, hub, pr, calls = harness
+    hub.lose = True
+    h.scan(pr)
+    assert hub.dispatches == 1
+    hub.lose = False
+    hub.status = status
+    if change == "head":
+        pr.head.sha = "b" * 40
+    elif change == "body":
+        pr.body = "A different description."
+    comment = pr.comment.body
+    h.scan(pr, force=force)
+    assert hub.dispatches == 1 and pr.comment.body == comment
+    assert h.merged == [HEAD]
+    assert bool(_rec().get("local_hold")) == (status == "unknown")
+
+
+@pytest.mark.parametrize("change", ["head", "body"])
+def test_review_one_done_status_resumes_even_after_a_head_or_body_edit(harness, change):
+    """A terminal result found by status lets the review finish; the stale row of the old input is retired."""
+    h, hub, pr, calls = harness
+    hub.lose = True
+    h.scan(pr)
+    hub.lose = False
+    hub.status = "unknown"
+    h.scan(pr)
+    hub.status = "done"
+    if change == "head":
+        pr.head.sha = "b" * 40
+    else:
+        pr.body = "A different description."
+    h.scan(pr, force=True)
+    assert not _rec().get("local_hold") and _rec()["panel_verdict"] == "Approve"
+    assert journal_empty()
+    # A further unforced scan is a cache hit: nothing is left pending in the journal.
+    sent = hub.dispatches
+    h.scan(pr)
+    assert hub.dispatches == sent
+
+
+@pytest.mark.parametrize("field", ["ref", "sha"])
+def test_staged_panels_are_invalidated_when_the_diff_base_changes(harness, field):
+    """A retarget or base advance changes the reviewed diff even with the same head and description."""
+    h, hub, pr, calls = harness
+    pr.fail_create = True
+    with pytest.raises(RuntimeError):
+        h.scan(pr)
+    assert hub.dispatches == 2 and set(_rec()["panel_receipts"]) == {"1", "2"}
+    setattr(pr.base, field, "changed-base")
+    pr.fail_create = False
+    h.scan(pr)
+    assert hub.dispatches == 4 and not _rec().get("panel_receipts")
+
+
+def _queue_panel2(monkeypatch):
+    """Make panel 2 always queue for retry, and return the list that counts each real run."""
+    runs = []
+
+    def state_logic(pr, files, config, repo=None, head_sha=None, scope=None):
+        """Count one panel 2 run and report it unavailable, as a busy local agent does."""
+        runs.append(scope)
+        return {"status": "queue_for_retry"}
+    monkeypatch.setattr(pr_review, "_state_logic_review", state_logic)
+    return runs
+
+
+@pytest.mark.parametrize("terminal_row", [False, True])
+def test_exhausted_panel2_retries_stop_polling_and_force_resumes_only_panel2(harness, monkeypatch, terminal_row):
+    """Once panel 2 uses its automatic retries, polls stop re-running it; force runs panel 2 once more."""
+    h, hub, pr, calls = harness
+    runs = _queue_panel2(monkeypatch)
+    for _ in range(MAX_AUTO_QUEUE_RETRIES):
+        h.scan(pr)
+    assert len(runs) == MAX_AUTO_QUEUE_RETRIES and "1" in _rec()["panel_receipts"]
+    # A completed panel 2 vote may sit in the journal, unsaved; the cache may reuse it.
+    if terminal_row:
+        local_requests.complete(hub, {"task": "review", "prompt": "completed vote"},
+                                pp.panel_scope(REPO, NUM, 2), 30)
+    receipts, rows = copy.deepcopy(_rec()["panel_receipts"]), pp.pending_rows(REPO, NUM)
+    assert bool(rows) == terminal_row
+    h.scan(pr)
+    h.scan(pr)
+    assert len(runs) == MAX_AUTO_QUEUE_RETRIES and len(calls) == 1
+    assert _rec()["panel_receipts"] == receipts and pp.pending_rows(REPO, NUM) == rows
+    # Explicit force resumes the unfinished panel 2 and never re-infers the checkpointed panel 1.
+    h.scan(pr, force=True)
+    assert len(runs) == MAX_AUTO_QUEUE_RETRIES + 1 and len(calls) == 1
+
+
+@pytest.mark.parametrize("change", ["head", "body", "base_sha", "base_ref"])
+def test_exhausted_queue_reruns_when_the_reviewed_input_changes(harness, monkeypatch, change):
+    """A new head, description or base invalidates the exhausted cache: panel 2 runs on the fresh input."""
+    h, hub, pr, calls = harness
+    runs = _queue_panel2(monkeypatch)
+    for _ in range(MAX_AUTO_QUEUE_RETRIES):
+        h.scan(pr)
+    assert len(runs) == MAX_AUTO_QUEUE_RETRIES and len(calls) == 1
+    if change == "head":
+        pr.head.sha = "b" * 40
+    elif change == "body":
+        pr.body = "A different description."
+    elif change == "base_sha":
+        pr.base.sha = "c" * 40
+    else:
+        pr.base.ref = "release"
+    h.scan(pr)
+    assert len(runs) == MAX_AUTO_QUEUE_RETRIES + 1 and len(calls) == 2
+    assert _rec()["panel_receipts"]["1"]["identity"] == pp.identity(pr, pr.head.sha)
+
+
+@pytest.mark.parametrize("field", ["base_sha", "base_ref"])
+def test_panel1_queue_exhaustion_resets_when_the_base_changes(harness, monkeypatch, field):
+    """Panel 1 that keeps queuing stops at the retry ceiling; a changed base earns one fresh retry budget."""
+    h, hub, pr, calls = harness
+    runs = []
+
+    def skeptical(*args, **kwargs):
+        """Count one panel 1 run and report it unavailable, as a busy local agent does."""
+        runs.append(kwargs.get("scope"))
+        return {"status": "queue_for_retry"}
+    monkeypatch.setattr(pr_review, "_skeptical_review", skeptical)
+    for _ in range(MAX_AUTO_QUEUE_RETRIES):
+        h.scan(pr)
+    assert len(runs) == MAX_AUTO_QUEUE_RETRIES
+    assert "panel_receipts" not in _rec() and hub.dispatches == 0
+    # The ceiling is reached: an unchanged re-scan runs nothing.
+    h.scan(pr)
+    assert len(runs) == MAX_AUTO_QUEUE_RETRIES
+    if field == "base_sha":
+        pr.base.sha = "c" * 40
+    else:
+        pr.base.ref = "release"
+    # One scan on the new base runs panel 1 once and restarts the count at 1.
+    h.scan(pr)
+    assert len(runs) == MAX_AUTO_QUEUE_RETRIES + 1
+    assert _rec()["queue_retry_count"] == 1
+    assert _rec()["review_identity"] == pp.identity(pr, HEAD)
+    # The remaining attempts run, then the ceiling binds again and polling stops.
+    for _ in range(MAX_AUTO_QUEUE_RETRIES - 1):
+        h.scan(pr)
+    assert len(runs) == 2 * MAX_AUTO_QUEUE_RETRIES
+    h.scan(pr)
+    assert len(runs) == 2 * MAX_AUTO_QUEUE_RETRIES
+
+
+@pytest.mark.parametrize("field", ["title", "body", "base_sha", "base_ref", "head"])
+def test_completed_review_is_reused_until_any_reviewed_input_changes(harness, field):
+    """A completed review is cached while its inputs hold; editing any of them reruns both panels once."""
+    h, hub, pr, calls = harness
+    h.scan(pr)
+    assert hub.dispatches == 2
+    h.scan(pr)
+    assert hub.dispatches == 2
+    if field == "title":
+        pr.title = "Retitled the thing"
+    elif field == "body":
+        pr.body = "A different description."
+    elif field == "base_sha":
+        pr.base.sha = "c" * 40
+    elif field == "base_ref":
+        pr.base.ref = "release"
+    else:
+        pr.head.sha = "b" * 40
+    h.scan(pr)
+    assert hub.dispatches == 4
+    assert _rec()["review_identity"] == pp.identity(pr, pr.head.sha)
+
+
+def test_legacy_record_without_identity_is_reviewed_once_then_cached(harness):
+    """A record saved before review_identity existed reruns exactly once, then caches on the new identity."""
+    h, hub, pr, calls = harness
+    h.scan(pr)
+    assert hub.dispatches == 2
+    _rec().pop("review_identity")
+    h.scan(pr)
+    assert hub.dispatches == 4
+    assert _rec()["review_identity"] == pp.identity(pr, HEAD)
+    h.scan(pr)
+    assert hub.dispatches == 4
+
+
+@pytest.mark.parametrize("mode", ["create", "edit"])
+def test_review_one_comment_failure_keeps_the_aggregate_and_the_next_scan_does_not_reinfer(harness, mode):
+    """A comment create or edit failure leaves the staged aggregate; the next scan posts it without inference."""
+    h, hub, pr, calls = harness
+    if mode == "create":
+        pr.fail_create = True
+    else:
+        pr.comment = FakeComment("old", fail_edit=True)
+    with pytest.raises(RuntimeError):
+        h.scan(pr)
+    assert hub.dispatches == 2 and set(_rec()["panel_receipts"]) == {"1", "2"}
+    assert h.remediated == [] and h.merged == [] and _claim_free()
+    pr.fail_create = False
+    if pr.comment:
+        pr.comment.fail_edit = False
+    h.scan(pr)
+    assert hub.dispatches == 2 and len(calls) == 2
+    assert "panel_receipts" not in _rec() and _rec()["panel2_verdict"] == "Approve"
+    assert h.merged == [HEAD]
+
+
+def test_review_one_final_record_failure_consumes_nothing_more_and_cannot_remediate_or_merge(harness, store):
+    """A failed final save keeps the checkpoints, publishes no approval and acts on nothing."""
+    h, hub, pr, calls = harness
+    pr.on_create = lambda: setattr(store, "fail", True)
+    with pytest.raises(ReviewPersistenceError):
+        h.scan(pr)
+    assert hub.dispatches == 2 and h.remediated == [] and h.merged == []
+    assert set(_rec()["panel_receipts"]) == {"1", "2"} and not _rec().get("approved")
+    assert "panel_verdict" not in _rec() and _claim_free()
+    store.fail = False
+    pr.on_create = None
+    h.scan(pr)
+    assert hub.dispatches == 2 and "panel_receipts" not in _rec() and h.merged == [HEAD]
+
+
+def test_review_one_holds_the_claim_through_comment_and_record_and_frees_it_before_remediation(harness):
+    """The claim is held while the comment posts and the record saves, and free before remediation and merge."""
+    h, hub, pr, calls = harness
+    held_at_comment = []
+    pr.on_create = lambda: held_at_comment.append(not _claim_free())
+    h.scan(pr)
+    assert held_at_comment == [True] and h.record_claim_held == [True]
+    assert h.claim_free_at_remediation == [True] and _claim_free()
+
+
+def test_review_one_claim_busy_defers_without_any_dispatch(harness):
+    """A scan that finds the review claim taken defers; it dispatches nothing and releases nothing it never held."""
+    h, hub, pr, calls = harness
+    claim = pp.review_claim_id(REPO, NUM)
+    assert fix_engine._claim_issue(claim)
+    try:
+        with pytest.raises(ReviewPersistenceError):
+            h.scan(pr)
+        assert hub.dispatches == 0
+        assert not fix_engine._claim_issue(claim)
+    finally:
+        fix_engine._release_issue(claim)
+
+
+def test_review_one_marker_ack_for_one_panel_keeps_the_other_unknown_panel_held(harness):
+    """Acknowledging panel 1's marker leaves panel 2's unknown request holding the PR."""
+    h, hub, pr, calls = harness
+    hub.lose = True
+    hub.on_dispatch = None
+    # Both panels run (a fake panel 1 approval is not needed: force each panel through the helper).
+    ident = pp.identity(pr, HEAD)
+    pp.run_panel(REPO, NUM, 1, ident, _skeptical(pr))
+    pp.run_panel(REPO, NUM, 2, ident, _state_logic(pr))
+    hub.lose = False
+    hub.status = "unknown"
+    h.scan(pr)
+    first = _rec()["local_hold"]
+    assert first["panel"] == 1 and pp.acknowledge_panel_hold(REPO, NUM, first["id"]) is True
+    h.scan(pr)
+    assert _rec()["local_hold"]["panel"] == 2 and hub.dispatches == 2
+    assert h.merged == []
+
+
+# ---- preflight: status reconciliation of a previously unknown panel ---------------------
+
+
+def _unknown_hold(hub, monkeypatch, pr, panel=1):
+    """Lose panel ``panel``'s dispatch, report it unknown and return its persisted ordinary hold."""
+    hub.lose = True
+    run = _skeptical(pr) if panel == 1 else _state_logic(pr)
+    pp.run_panel(REPO, NUM, panel, pp.identity(pr, HEAD), run)
+    hub.lose = False
+    hub.status = "unknown"
+    assert pp.preflight(REPO, NUM, HEAD) is True
+    return _rec()["local_hold"]
+
+
+def test_hold_clears_durably_when_status_later_proves_the_request_done(store, journal, panel_review, monkeypatch):
+    """A hold made while the request was unknown is cleared by status alone once it is done, and only it."""
+    hub = FakeHub()
+    panel_review(hub)
+    _use_hub(monkeypatch, hub)
+    pr = FakePR()
+    _unknown_hold(hub, monkeypatch, pr)
+    _rec()["local_in_flight"] = {"id": "fix", "head": HEAD, "at": "t"}
+    hub.status = "done"
+    saves = len(store.saved)
+    assert pp.preflight(REPO, NUM, HEAD) is False
+    assert "local_hold" not in _rec() and _rec()["local_in_flight"]["id"] == "fix"
+    assert len(store.saved) == saves + 1 and "local_hold" not in store.saved[-1][KEY]
+
+
+def test_hold_stays_when_running_unavailable_unknown_or_the_request_vanished(store, journal, panel_review, monkeypatch):
+    """Only explicit terminal proof clears an ordinary hold; a vanished row, running or unknown never does."""
+    hub = FakeHub()
+    panel_review(hub)
+    _use_hub(monkeypatch, hub)
+    hold = _unknown_hold(hub, monkeypatch, FakePR())
+    for state in ("running", "unknown"):
+        hub.status = state
+        assert pp.preflight(REPO, NUM, HEAD) is True and _rec()["local_hold"] == hold
+    _use_hub(monkeypatch, None)
+    assert pp.preflight(REPO, NUM, HEAD) is True and _rec()["local_hold"] == hold
+    # The row vanishes (a crashed acknowledgement): that is not proof; the hold stays.
+    local_requests.acknowledge_stopped(pp.panel_scope(REPO, NUM, 1))
+    _use_hub(monkeypatch, hub)
+    hub.status = "done"
+    assert pp.preflight(REPO, NUM, HEAD) is True and _rec()["local_hold"] == hold
+
+
+def test_a_human_hold_naming_no_tracked_request_stays_held(store, journal, monkeypatch):
+    """An old hold whose scope names this PR's panel but has no journal row is never auto-cleared."""
+    _use_hub(monkeypatch, FakeHub())
+    hold = {"id": "1-" + "a" * 32, "scope": "pr-review:o/r#7:panel1", "panel": 1, "head": HEAD,
+            "at": "t", "status": "dispatch_outcome_unknown"}
+    app_state.state["pr_reviews"][KEY] = {"repo": REPO, "number": NUM, "local_hold": hold}
+    assert pp.preflight(REPO, NUM, HEAD) is True and _rec()["local_hold"] == hold
+
+
+def test_clearing_panel1_hold_still_blocks_on_panel2_unknown_and_holds_it(store, journal, panel_review, monkeypatch):
+    """Both panels are reconciled: panel 1 done clears its hold, panel 2 unknown then takes the hold."""
+    hub = FakeHub(lose=True)
+    panel_review(hub)
+    _use_hub(monkeypatch, hub)
+    pr = FakePR()
+    ident = pp.identity(pr, HEAD)
+    pp.run_panel(REPO, NUM, 1, ident, _skeptical(pr))
+    hub.status = "unknown"
+    assert pp.preflight(REPO, NUM, HEAD) is True
+    pp.run_panel(REPO, NUM, 2, ident, _state_logic(pr))
+    # Panel 1's request completes; panel 2 stays unknown.
+    row1 = next(iter(journal.pending(pp.panel_scope(REPO, NUM, 1)).values()))
+    local_requests._change(lambda rows: [r.update(result={"status": "SUCCESS", "text": "ok"})
+                                         for r in rows.values() if r["request_id"] == row1["request_id"]])
+    assert pp.preflight(REPO, NUM, HEAD) is True
+    assert _rec()["local_hold"]["panel"] == 2
+
+
+def test_persisting_a_review_hold_keeps_a_fix_in_flight_marker(store, journal, panel_review, monkeypatch):
+    """The ordinary hold writes only local_hold; a fix's in-flight marker is left exactly as it was."""
+    hub = FakeHub(lose=True)
+    panel_review(hub)
+    _use_hub(monkeypatch, hub)
+    pr = FakePR()
+    pp.run_panel(REPO, NUM, 1, pp.identity(pr, HEAD), _skeptical(pr))
+    marker = {"id": "fix", "head": HEAD, "at": "t"}
+    app_state.state["pr_reviews"][KEY] = {"repo": REPO, "number": NUM, "local_in_flight": marker}
+    hub.status = "unknown"
+    assert pp.preflight(REPO, NUM, HEAD) is True
+    assert _rec()["local_in_flight"] == marker and _rec()["local_hold"]["panel"] == 1
+
+
+# ---- app_state: strict rollback inside the lock, and eviction protection ----------------
+
+
+class HookLock:
+    """A task-state lock that runs a hook the instant it is released after an armed save failure."""
+
+    def __init__(self):
+        self.inner = app_state.threading.Lock()
+        self.after_release = None
+        self.log = []
+
+    def __enter__(self):
+        """Take the lock."""
+        self.inner.acquire()
+        return self
+
+    def __exit__(self, *exc):
+        """Release, then run the armed hook (another writer slipping in between two critical sections)."""
+        self.inner.release()
+        hook, self.after_release = self.after_release, None
+        if hook:
+            hook()
+
+
+def test_strict_rollback_happens_inside_the_lock_and_never_erases_another_pr(store, monkeypatch):
+    """No other writer can see an unsaved approval or have its durable write erased by the rollback."""
+    lock = HookLock()
+    monkeypatch.setattr(app_state, "_task_state_lock", lock)
+    reviews = app_state.state["pr_reviews"]
+    reviews[KEY] = {"repo": REPO, "number": NUM, "head": "old", "approved": False}
+    seen = []
+
+    def other_writer():
+        """Another PR's record is saved the moment the lock is free; it records what it can see of PR 7."""
+        with lock.inner:
+            seen.append(dict(reviews.get(KEY) or {}))
+            reviews["o/r#8"] = {"repo": REPO, "number": 8, "approved": True}
+
+    def failing_save(current):
+        """The disk write fails; the other writer is armed to run as soon as the lock is released."""
+        lock.after_release = other_writer
+        raise OSError("disk full")
+    monkeypatch.setattr(app_state, "save_pr_reviews", failing_save)
+    with pytest.raises(ReviewPersistenceError):
+        _record({"verdict": "Approve", "confidence": 0.99, "critique": "x"})
+    # The other writer ran after the rollback: it saw the restored record, and its write survived.
+    assert seen == [{"repo": REPO, "number": NUM, "head": "old", "approved": False}]
+    assert reviews["o/r#8"]["approved"] is True
+    assert reviews[KEY]["head"] == "old" and reviews[KEY]["approved"] is False
+
+
+def test_strict_rollback_restores_an_evicted_record_and_legacy_stays_best_effort(store, monkeypatch):
+    """A strict failure restores every mutated or evicted entry; the legacy call keeps its in-memory update."""
+    monkeypatch.setattr(app_state, "_PR_REVIEWS_MAX", 1)
+    reviews = app_state.state["pr_reviews"]
+    reviews["o/r#1"] = {"repo": REPO, "number": 1}
+    store.fail = True
+    with pytest.raises(ReviewPersistenceError):
+        _record(VERDICT)
+    assert list(reviews) == ["o/r#1"]
+    app_state.record_pr_review(REPO, NUM, "t", "u", [], HEAD, review=VERDICT)
+    assert KEY in reviews
+
+
+def test_records_with_staged_panel_receipts_are_never_evicted(store, monkeypatch):
+    """A low cap and another PR's save evict a plain record, never one holding a staged aggregate."""
+    monkeypatch.setattr(app_state, "_PR_REVIEWS_MAX", 2)
+    reviews = app_state.state["pr_reviews"]
+    reviews["o/r#1"] = {"repo": REPO, "number": 1,
+                        "panel_receipts": {"1": {"identity": "i", "result": VERDICT, "request_ids": []}}}
+    reviews["o/r#2"] = {"repo": REPO, "number": 2}
+    _record(VERDICT)
+    assert "o/r#1" in reviews and "o/r#2" not in reviews and KEY in reviews
