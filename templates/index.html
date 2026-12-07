@@ -4599,6 +4599,8 @@
         async function togglePause() {
             try {
                 const resp = await fetch('/api/toggle-pause', { method: 'POST' });
+                // A failed save returns an HTTP error: leave the chip alone and show the error toast.
+                if (!resp.ok) throw new Error(`toggle-pause failed: HTTP ${resp.status}`);
                 const data = await resp.json();
                 document.getElementById('pause-btn').innerHTML = data.paused
                     ? '<i class="fas fa-play w-4 mr-1"></i>Resume'

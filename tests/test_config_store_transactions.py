@@ -4,6 +4,8 @@ import asyncio
 import json
 import os
 import subprocess
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier, get_ident
@@ -260,6 +262,236 @@ def test_first_boot_cwd_fallback_and_noop(store):
     assert writes == [str(path), "config.json"]
     assert json.loads(local.read_text())["enabled_models"] == ["offline-model"]
     assert ns["load_config"]()["enabled_models"] == ["offline-model"]
+
+
+def _pause_toggle(ns, state, setter=None):
+    """Load the real pause toggle from routes.py, with the store's own save unless one is given."""
+    toggle_ns = {"state": state, "threading": threading, "_pause_toggle_lock": threading.Lock(),
+                 "set_autonomous_paused": setter or ns["set_autonomous_paused"]}
+    return _extract_function("routes.py", "_toggle_pause_committed", toggle_ns)
+
+
+def test_saved_pause_flag_is_read_at_restart(store):
+    """A saved true or false flag is what the next startup reads, before any worker starts."""
+    ns, _, _ = store
+    ns["save_config"]({"autonomous_paused": True})
+    assert ns["read_autonomous_paused_at_startup"]() is True
+    ns["save_config"]({"autonomous_paused": False})
+    assert ns["read_autonomous_paused_at_startup"]() is False
+
+
+def test_legacy_config_without_the_flag_starts_unpaused(store):
+    """A readable config with no flag, or no config at all, starts unpaused as before."""
+    ns, _, _ = store
+    assert ns["read_autonomous_paused_at_startup"]() is False
+    ns["save_config"]({"enabled_models": []})
+    assert ns["read_autonomous_paused_at_startup"]() is False
+
+
+def test_non_boolean_flag_fails_closed_to_paused(store):
+    """A malformed flag starts paused rather than being read as unpaused."""
+    ns, _, _ = store
+    ns["save_config"]({"autonomous_paused": "false"})
+    assert ns["read_autonomous_paused_at_startup"]() is True
+
+
+def test_unreadable_primary_fails_closed_and_is_not_rewritten(store):
+    """An unreadable primary starts paused and is left byte-for-byte as it was."""
+    ns, path, local = store
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{bad")
+    local.write_text('{"autonomous_paused": false}')
+    assert ns["read_autonomous_paused_at_startup"]() is True
+    assert path.read_text() == "{bad" and json.loads(local.read_text()) == {"autonomous_paused": False}
+
+
+def test_unreadable_fallback_fails_closed_when_primary_is_missing(store):
+    """With no primary, an unreadable cwd fallback starts paused and is not rewritten."""
+    ns, _, local = store
+    local.write_text("{bad")
+    assert ns["read_autonomous_paused_at_startup"]() is True
+    assert local.read_text() == "{bad"
+
+
+def test_toggle_commits_the_flag_before_publishing_the_state(store):
+    """Each toggle is on disk before the in-memory state changes, and restarts read it back."""
+    ns, _, _ = store
+    ns["save_config"]({"enabled_models": []})
+    state = {"paused": False}
+    toggle = _pause_toggle(ns, state)
+    assert toggle() is True and state["paused"] is True
+    assert ns["read_autonomous_paused_at_startup"]() is True
+    assert toggle() is False and state["paused"] is False
+    assert ns["read_autonomous_paused_at_startup"]() is False
+
+
+def test_failed_save_leaves_the_in_memory_pause_state_unchanged(store):
+    """A save that cannot commit raises and leaves the in-memory state and the file alone."""
+    ns, path, _ = store
+    ns["save_config"]({"enabled_models": []})
+    path.write_text("{bad")  # unreadable primary: the transaction raises before writing
+    state = {"paused": False}
+    with pytest.raises(ns["ConfigUnreadableError"]):
+        _pause_toggle(ns, state)()
+    assert state["paused"] is False
+    assert path.read_text() == "{bad"
+
+
+def test_concurrent_pause_toggles_serialize(store):
+    """Two simultaneous toggles run one at a time and both take effect."""
+    ns, _, _ = store
+    ns["save_config"]({"enabled_models": []})
+    state = {"paused": False}
+    real_set = ns["set_autonomous_paused"]
+    count_lock, active, peak = threading.Lock(), [0], [0]
+
+    def slow_set(paused):
+        """Record how many saves overlap, then commit through the real store."""
+        with count_lock:
+            active[0] += 1
+            peak[0] = max(peak[0], active[0])
+        time.sleep(0.05)  # long enough that an unlocked second toggle would overlap
+        real_set(paused)
+        with count_lock:
+            active[0] -= 1
+
+    toggle = _pause_toggle(ns, state, setter=slow_set)
+    with ThreadPoolExecutor(2) as pool:
+        results = [f.result(timeout=10) for f in [pool.submit(toggle) for _ in range(2)]]
+    assert peak[0] == 1
+    assert sorted(results) == [False, True]
+    assert state["paused"] is False and ns["read_autonomous_paused_at_startup"]() is False
+
+
+def test_empty_primary_fails_closed_at_restart(store):
+    """An empty primary is not a missing config: it starts paused, even with a valid fallback."""
+    ns, path, local = store
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("")
+    local.write_text('{"autonomous_paused": false}')
+    assert ns["read_autonomous_paused_at_startup"]() is True
+    assert path.read_text() == "" and local.read_text() == '{"autonomous_paused": false}'
+
+
+def test_empty_fallback_fails_closed_at_restart(store):
+    """An empty cwd fallback (primary missing) starts paused and is left empty."""
+    ns, _, local = store
+    local.write_text("")
+    assert ns["read_autonomous_paused_at_startup"]() is True
+    assert local.read_text() == ""
+
+
+def test_toggle_refuses_an_unreadable_fallback_without_writing(store):
+    """With no primary, an unreadable cwd config is not replaced by defaults."""
+    ns, path, local = store
+    local.write_text("{bad")
+    state = {"paused": False}
+    with pytest.raises(ns["ConfigUnreadableError"]):
+        _pause_toggle(ns, state)()
+    assert state["paused"] is False
+    assert local.read_text() == "{bad" and not path.exists()
+
+
+def test_toggle_refuses_an_empty_fallback_without_writing(store):
+    """With no primary, an empty cwd fallback blocks the toggle and no primary is created."""
+    ns, path, local = store
+    local.write_text("")
+    state = {"paused": False}
+    with pytest.raises(ns["ConfigUnreadableError"]):
+        _pause_toggle(ns, state)()
+    assert state["paused"] is False
+    assert local.read_text() == "" and not path.exists()
+
+
+def test_toggle_refuses_an_empty_primary_without_writing(store):
+    """An empty primary blocks the toggle and is not replaced by defaults."""
+    ns, path, _ = store
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("")
+    state = {"paused": False}
+    with pytest.raises(ns["ConfigUnreadableError"]):
+        _pause_toggle(ns, state)()
+    assert state["paused"] is False
+    assert path.read_text() == ""
+
+
+def test_toggle_keeps_a_valid_fallback_when_the_primary_is_missing(store):
+    """A valid cwd fallback seeds the new primary with the flag and is itself left unchanged."""
+    ns, path, local = store
+    local.write_text('{"enabled_models": ["kept"]}')
+    state = {"paused": False}
+    assert _pause_toggle(ns, state)() is True
+    saved = json.loads(path.read_text())
+    assert saved["enabled_models"] == ["kept"] and saved["autonomous_paused"] is True
+    assert local.read_text() == '{"enabled_models": ["kept"]}'
+
+
+def test_toggle_creates_the_primary_on_a_fresh_install(store):
+    """With neither file present, the first toggle creates the primary with the flag."""
+    ns, path, _ = store
+    state = {"paused": False}
+    assert _pause_toggle(ns, state)() is True
+    assert json.loads(path.read_text())["autonomous_paused"] is True
+
+
+def test_toggle_route_returns_500_and_keeps_state_when_the_save_fails(monkeypatch):
+    """The real /api/toggle-pause route answers 500 and leaves the pause state unchanged when the save fails."""
+    import main  # noqa: F401 — load the entry point first; routes and main import each other
+    import routes
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    def failing_save(paused):
+        """Stand in for a save that cannot be committed."""
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(routes, "state", {"paused": False})
+    monkeypatch.setattr(routes, "set_autonomous_paused", failing_save)
+    app = FastAPI()
+    app.include_router(routes.router)
+    response = TestClient(app).post("/api/toggle-pause")
+    assert response.status_code == 500
+    assert routes.state["paused"] is False
+
+
+def test_toggle_route_publishes_the_state_after_a_successful_save(monkeypatch):
+    """The real route saves the desired flag first, then publishes it in memory."""
+    import main  # noqa: F401 — load the entry point first; routes and main import each other
+    import routes
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    saved = []
+    monkeypatch.setattr(routes, "state", {"paused": False})
+    monkeypatch.setattr(routes, "set_autonomous_paused", saved.append)
+    app = FastAPI()
+    app.include_router(routes.router)
+    response = TestClient(app).post("/api/toggle-pause")
+    assert response.status_code == 200 and response.json() == {"status": "success", "paused": True}
+    assert saved == [True] and routes.state["paused"] is True
+
+
+def test_toggle_reads_the_fallback_once_and_never_replaces_it_with_defaults(store):
+    """A fallback that reads fine once and then fails must not be replaced by a defaults-based primary."""
+    ns, path, local = store
+    local.write_text('{"enabled_models": ["kept"]}')
+    real_open = ns["open"]
+    reads = []
+
+    def flaky_open(file, *args, **kwargs):
+        """Let the first read of the cwd fallback succeed and fail every later one."""
+        if file == "config.json":
+            reads.append(file)
+            if len(reads) > 1:
+                raise OSError("transient I/O error")
+        return real_open(file, *args, **kwargs)
+
+    ns["open"] = flaky_open
+    state = {"paused": False}
+    assert _pause_toggle(ns, state)() is True
+    assert len(reads) == 1
+    assert json.loads(path.read_text())["enabled_models"] == ["kept"]
+    assert local.read_text() == '{"enabled_models": ["kept"]}'
 
 
 def test_unreadable_primary_leaves_cache_and_disk_untouched(store):

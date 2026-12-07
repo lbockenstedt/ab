@@ -13,6 +13,7 @@ from app_state import (ReviewPersistenceError, activity_feed_items, approve_pr_o
 from pr_actions import approve_pr, merge_pr
 from branch_policy import parse_names as parse_branch_names
 from fix_engine import _claim_issues, _release_issues
+from config_store import set_autonomous_paused
 import ai_spend
 import fix_outcomes
 import mission_control
@@ -642,12 +643,33 @@ async def llm_diag_run(request: Request):
                             content={"presets": [], "summary": None, "error": str(e)[:400]})
 
 
+# Serializes Stop/Resume toggles, so each one flips the state the previous one committed.
+_pause_toggle_lock = threading.Lock()
+
+
+def _toggle_pause_committed():
+    """Flip the pause state: commit the flag to disk first, then publish it in memory.
+
+    Runs in a worker thread. If the save raises, the in-memory state is left unchanged,
+    so the pause chip never shows a state that a restart would lose.
+    """
+    with _pause_toggle_lock:
+        desired = not state["paused"]
+        set_autonomous_paused(desired)
+        state["paused"] = desired
+        return desired
+
+
 @router.post("/api/toggle-pause")
 async def toggle_pause():
     """Pause or resume AppBuilder's automatic work."""
-    state["paused"] = not state["paused"]
-    logger.info(f"AppBuilder autonomous operations {'PAUSED' if state['paused'] else 'RESUMED'}")
-    return {"status": "success", "paused": state["paused"]}
+    try:
+        paused = await asyncio.to_thread(_toggle_pause_committed)
+    except Exception as e:  # noqa: BLE001 — a failed save must answer, not silently succeed
+        logger.error(f"AppBuilder could not save the pause state; it is unchanged: {e}")
+        raise HTTPException(status_code=500, detail="Could not save the pause state. It is unchanged; try again.")
+    logger.info(f"AppBuilder autonomous operations {'PAUSED' if paused else 'RESUMED'}")
+    return {"status": "success", "paused": paused}
 
 
 @router.post("/api/toggle-blackout")
