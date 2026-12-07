@@ -68,12 +68,12 @@ FILES = {
 }
 
 
-def _build(dispatch_results, fetch=None, fetch_log=None):
+def _build(dispatch_results, fetch=None, fetch_log=None, config=None):
     ns = {
         "json": json,
         "re": re,
         "logger": _Logger(),
-        "load_config": lambda: {},
+        "load_config": lambda: config or {},
         "_REVIEW_TOOLS": [{"type": "function", "function": {"name": "fetch_repo_file"}}],
         "_REVIEW_TOOL_MAX_ITER": 7,
         "_REVIEW_TOOL_MAX_FILES": 5,
@@ -204,3 +204,143 @@ def test_missing_repo_or_head_yields_no_context():
     ns, _ = _build([VERDICT])
     assert ns["_full_file_context"](None, "abc", DIFF, True) == ""
     assert ns["_full_file_context"](object(), None, DIFF, True) == ""
+
+
+def _run_lm(task, repo, head_sha, fetch=None, fetch_log=None):
+    """Run the lm reviewer turn with a stub lm_complete; return (out, lm_calls, try_calls)."""
+    ns, try_calls = _build([], fetch=fetch, fetch_log=fetch_log, config={"LM_REPO_TOOLS": False})
+    lm_calls = []
+
+    def _lm_complete(*args, **kwargs):
+        """Capture the exact local role and bounded prompt."""
+        lm_calls.append((args, kwargs))
+        return VERDICT
+
+    ns["llm_client"].lm_complete = _lm_complete
+    out = ns["_run_reviewer_turn"](DIFF, "sys", {"provider": "lm", "model": "lm:" + task, "lm_task": task},
+                                   task, repo, head_sha)
+    return out, lm_calls, try_calls
+
+
+@pytest.mark.parametrize("task", ["review", "review_deep"])
+def test_lm_reviewer_receives_the_touched_files(task):
+    """lm reviewers get the full touched files up front, deferred to local dispatch."""
+    fetched = []
+    out, lm_calls, try_calls = _run_lm(task, object(), "abc123", fetch_log=fetched)
+    assert json.loads(out)["verdict"] == "Approve"
+    assert len(lm_calls) == 1
+    args, kwargs = lm_calls[0]
+    assert args[0] == task
+    body = json.dumps([args, kwargs], default=str)
+    assert "--- FULL FILE: core/src/threat_monitor.py ---" in body
+    assert "--- FULL FILE: core/src/console.py ---" in body
+    assert "import ipaddress" in body
+    assert "on its own" in body
+    assert fetched == list(FILES)
+    assert kwargs.get("defer_local") is True
+    assert try_calls == []
+
+
+@pytest.mark.parametrize("case", ["no_repo", "fetch_raises"])
+def test_lm_reviewer_degrades_gracefully_without_context(case):
+    """With no repo or a failing fetch, the unchanged diff is still reviewed locally."""
+    def _boom(repo, head_sha, path, **kw):
+        """Simulate an unavailable source fetch."""
+        raise RuntimeError("github down")
+
+    if case == "no_repo":
+        repo, fetch = None, None
+    else:
+        repo, fetch = object(), _boom
+    out, lm_calls, try_calls = _run_lm("review", repo, "abc123", fetch=fetch)
+    assert json.loads(out)["verdict"] == "Approve"
+    assert len(lm_calls) == 1
+    body = json.dumps(lm_calls[0], default=str)
+    assert "_console_creds_for_tenant" in body
+    assert "FULL FILE" not in body
+    assert try_calls == []
+
+
+@pytest.mark.parametrize("task", ["review", "review_deep"])
+def test_local_review_fetches_additional_source_through_existing_loop(task):
+    """Local seats inspect out-of-diff files instead of guessing or using cloud."""
+    fetched = []
+    ns, cloud_calls = _build([], fetch_log=fetched)
+    turns = []
+
+    def complete(role, prompt, system, config, **kwargs):
+        """Request one extra file, then use its result in an ordinary verdict."""
+        request = json.loads(prompt)
+        turns.append(request)
+        assert role == task
+        assert config["lm_llm_tasks"] == {task: task}
+        assert config["lm_pool_only"] and config["lm_pool_wait_s"] == 0
+        assert kwargs == {"defer_local": True, "response_format": "json", "request_scope": "t"}
+        if len(turns) == 1:
+            assert request["tools"][0]["function"]["name"] == "fetch_repo_file"
+            assert "import ipaddress" in prompt
+            return json.dumps({"tool_calls": [{"function": {
+                "name": "fetch_repo_file", "arguments": {"path": "core/src/console.py"},
+            }}]})
+        assert request["conversation"][-1]["role"] == "tool"
+        assert "_console_creds_for_tenant" in request["conversation"][-1]["content"]
+        return VERDICT
+
+    ns["llm_client"].lm_complete = complete
+    result = ns["_run_reviewer_turn"](
+        DIFF, "sys", {"provider": "lm", "lm_task": task}, "t", object(), "abc")
+    assert json.loads(result)["verdict"] == "Approve"
+    assert len(turns) == 2 and fetched == list(FILES) + ["core/src/console.py"]
+    assert cloud_calls == []
+
+
+def test_local_review_includes_proposed_checkout_without_github_ref(tmp_path):
+    """Issue reviews must read the working tree, not require a GitHub commit."""
+    ns, cloud_calls = _build([], config={"LM_REPO_TOOLS": False})
+    seen = []
+
+    def fetch(repo, head_sha, path, checkout_path=None, **kwargs):
+        """Require the actual proposed checkout as the source."""
+        assert repo is None and head_sha is None
+        assert checkout_path == str(tmp_path)
+        seen.append(path)
+        return {"content": "PROPOSED_SOURCE"}
+
+    def complete(task, prompt, *args, **kwargs):
+        """Verify the context passed to a prompt-only local reviewer."""
+        assert "PROPOSED_SOURCE" in prompt
+        return VERDICT
+
+    ns["_fetch_repo_file_for_review"] = fetch
+    ns["llm_client"].lm_complete = complete
+    assert ns["_run_reviewer_turn"](
+        DIFF, "sys", {"provider": "lm", "lm_task": "review"}, "t", None, None,
+        repo_checkout_path=str(tmp_path)) == VERDICT
+    assert seen == list(FILES) and cloud_calls == []
+
+
+@pytest.mark.parametrize("fail_at_wrapup", [False, True])
+def test_local_review_dispatch_signal_is_never_swallowed(fail_at_wrapup):
+    """An uncertain or busy final turn must not become stale success-shaped text."""
+    ns, cloud_calls = _build([])
+    marker = RuntimeError("local dispatch signal")
+    turns = []
+
+    def complete(task, prompt, *args, **kwargs):
+        """Fail before inspection or at the forced no-tools conclusion."""
+        request = json.loads(prompt)
+        turns.append(request)
+        if not fail_at_wrapup or not request["tools"]:
+            raise marker
+        return json.dumps({"tool_calls": [{"function": {
+            "name": "fetch_repo_file", "arguments": {"path": "core/src/console.py"},
+        }}]})
+
+    ns["llm_client"].lm_complete = complete
+    with pytest.raises(RuntimeError) as err:
+        ns["_run_reviewer_turn"](
+            DIFF, "sys", {"provider": "lm", "lm_task": "review"}, "t", None, None,
+            repo_checkout_path="/checkout")
+    assert err.value is marker
+    assert len(turns) == (ns["_REVIEW_TOOL_MAX_ITER"] + 1 if fail_at_wrapup else 1)
+    assert cloud_calls == []

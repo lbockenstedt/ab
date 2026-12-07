@@ -1734,6 +1734,11 @@
                             <input type="checkbox" name="REVIEW_MODEL_LADDER" id="REVIEW_MODEL_LADDER" {{ 'checked' if settings.REVIEW_MODEL_LADDER else '' }} title="Review panels run the cheap filter model first (.github/model-policy.json review.ladder); a filter Reject ends the panel. Then one frontier reviewer from another vendor gives the final verdict, which passes only at 0.90 or more. Off: the multi-reviewer allowlist panel." class="w-4 h-4 text-primary-text focus:ring-brand">
                             <label for="REVIEW_MODEL_LADDER" class="text-xs font-medium text-slate-700">Review model ladder (cheap filter, then one frontier reviewer at 0.90+)</label>
                         </div>
+                        <div class="flex items-center gap-2">
+                            <input type="hidden" name="LM_REPO_TOOLS_present" value="1">
+                            <input type="checkbox" name="LM_REPO_TOOLS" id="LM_REPO_TOOLS" {{ 'checked' if settings.get('LM_REPO_TOOLS', true) else '' }} title="Local fix and review models get bounded source reads; local feature builds also get guarded edits. No shell or worker-side code execution. Off: prompt-only fixes/reviews and existing nonlocal feature builders." class="w-4 h-4 text-primary-text focus:ring-brand">
+                            <label for="LM_REPO_TOOLS" class="text-xs font-medium text-slate-700">Local repository tools (source reads and resumable feature edits)</label>
+                        </div>
                         <!-- Model policy overrides (fix_engine._review_policy / _ladder_models); blank = .github/model-policy.json -->
                         <div class="mt-2 grid grid-cols-1 md:grid-cols-2 gap-2">
                             <label class="text-xs text-slate-700 flex flex-col gap-1">Review filter models (local or cheap, first to review)
@@ -2440,8 +2445,8 @@
                                     <label for="fix_logdetected_enabled" class="text-xs font-medium text-slate-700" title="Attempt AUTO-FIXES for log-detected / automated-fix issues. Off by default so the fixer doesn't churn on log-scraped issues. Bug + Critical always fix.">Auto-fix log-detected issues <span class="text-slate-500">(Bug &amp; Critical always fix)</span></label>
                                 </div>
                                 <div class="flex items-center gap-3">
-                                    <input type="checkbox" name="fix_frontier_last_attempt" id="fix_frontier_last_attempt" title="Let the last fix attempt use the next untried cloud model" {{ 'checked' if settings.get('fix_frontier_last_attempt', True) else '' }} class="w-4 h-4 text-primary-text focus:ring-brand">
-                                    <label for="fix_frontier_last_attempt" class="text-xs font-medium text-slate-700" title="When the LM pool has failed a fix run's earlier attempts, the last attempt may use the next untried cloud model of the coding ladder (one cloud call per run).">Cloud model for the last fix attempt</label>
+                                    <input type="checkbox" name="fix_frontier_last_attempt" id="fix_frontier_last_attempt" title="Allow cloud coding only after two completed local failures without progress; capacity waits do not count" {{ 'checked' if settings.get('fix_frontier_last_attempt', True) else '' }} class="w-4 h-4 text-primary-text focus:ring-brand">
+                                    <label for="fix_frontier_last_attempt" class="text-xs font-medium text-slate-700" title="An advancing validation gate or fewer failing tests resets stagnation. Busy, disconnected or uncertain local requests never authorize cloud coding.">Cloud model when local coding stalls</label>
                                 </div>
                                 <div class="flex items-center gap-3">
                                     <input type="checkbox" name="perf_reject_to_ops" id="perf_reject_to_ops" title="Hand a rejected health-check timing finding to ops after the run's final attempt" {{ 'checked' if settings.get('perf_reject_to_ops', True) else '' }} class="w-4 h-4 text-primary-text focus:ring-brand">
@@ -4296,6 +4301,17 @@
                     body: JSON.stringify(payload)
                 });
                 const result = await resp.json();
+                if (mode === 'retry' && result.requires_local_ack &&
+                    confirm(result.message + '\n\nHave you confirmed the previous request has stopped?')) {
+                    const acknowledged = await fetch('/retry_issue', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ issue_id: issueId, local_stopped_confirmed: true })
+                    });
+                    const reply = await acknowledged.json();
+                    showToast(reply.message, acknowledged.ok ? 'success' : 'error');
+                    return;
+                }
                 showToast(result.message || (result.status === 'triggered' ? 'Fix triggered successfully!' : 'Error triggering fix.'),
                           result.status === 'triggered' ? 'success' : 'error');
             } catch (e) {

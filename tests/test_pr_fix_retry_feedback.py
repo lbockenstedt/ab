@@ -328,6 +328,23 @@ def test_repeated_rejection_stops_at_max_attempts():
     assert "rejected" in msg.lower()
 
 
+def test_pr_cloud_coding_requires_completed_local_stagnation():
+    """PR retries use measured gate progress, not the last-attempt index."""
+    h = Harness(parse_results=[True], reviews=[_reject()], max_attempts=3)
+    generate = h.apply_ai_fix
+    flags = []
+
+    def record(*args, **kwargs):
+        """Supply the same builder identity the real local path reports."""
+        flags.append(kwargs["cloud_ok"])
+        kwargs["used_model_out"]["provider"] = "copilot" if kwargs["cloud_ok"] else "lm"
+        return generate(*args, **kwargs)
+
+    h.apply_ai_fix = record
+    assert h.run()[0] is False
+    assert flags == [False, False, True]
+
+
 def test_only_one_rejection_comment_is_posted():
     """Previously each click posted a comment; a retry loop must not spam the
     PR with one comment per internal attempt."""

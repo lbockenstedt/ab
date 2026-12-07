@@ -169,6 +169,19 @@ def _base_pairs(**overrides):
     return pairs
 
 
+def test_local_repo_tools_settings_roundtrip(tmp_path):
+    """The checkbox is reversible and an older form cannot erase its value."""
+    ns = _load_ns(env_path=str(tmp_path / "ab.env"))
+    holder = ns["_config_holder"]
+    holder["config"] = {"LM_REPO_TOOLS": False}
+    _run(ns["save_settings"](_FakeRequest(_base_pairs())))
+    assert holder["config"]["LM_REPO_TOOLS"] is False
+    _run(ns["save_settings"](_FakeRequest(_base_pairs(LM_REPO_TOOLS_present="1", LM_REPO_TOOLS="on"))))
+    assert holder["config"]["LM_REPO_TOOLS"] is True
+    _run(ns["save_settings"](_FakeRequest(_base_pairs(LM_REPO_TOOLS_present="1"))))
+    assert holder["config"]["LM_REPO_TOOLS"] is False
+
+
 def main():
     ok = True
     ns = _load_ns()
