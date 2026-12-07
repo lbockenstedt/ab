@@ -1587,6 +1587,8 @@ def _automerge_decision(rec, changed_paths, config, pr_meta, state_flags=None, c
     if rec.get("merged") or rec.get("auto_merged") or pr_meta.get("merged"):
         # Keep the literal (must equal _IDEMPOTENT_MERGED_REASON): the test execs this standalone.
         return False, "already merged (idempotent no-op)"
+    if rec.get("human_override"):
+        return False, "a human review override awaits a separate merge"
     # A durable hold or an in-flight local fix means the outcome is not settled.
     if rec.get("local_hold") or rec.get("local_in_flight"):
         return False, "local remediation has not completed"
@@ -2085,7 +2087,7 @@ def _maybe_auto_merge(gh, repo, pr, config):
         _update_automerge_comment(pr, key, _automerge_note(reason, True))
         # Merge, then record the result.
         status_code, result = merge_pr(gh, repo.full_name, pr.number,
-                                       expected_head=pr_meta.get("head_sha"))
+                                       expected_head=pr_meta.get("head_sha"), fix_claimed=True)
         if status_code == 200 and result.get("status") == "success":
             update_pr_review(repo.full_name, pr.number, auto_merged=True,
                              auto_merge_refusal=None)

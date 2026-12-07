@@ -4734,6 +4734,7 @@
                 const message = 'Override review for ' + repo + ' #' + number + '?\n\n' +
                     'Panel 1: ' + (r.panel_status || r.panel_verdict || 'not available') + (r.panel_confidence == null ? '' : ' (' + Math.round(r.panel_confidence * 100) + '%)') + '\n' + (r.panel_critique || '') +
                     '\n\nPanel 2: ' + (r.panel2_status || r.panel2_verdict || 'not available') + (r.panel2_confidence == null ? '' : ' (' + Math.round(r.panel2_confidence * 100) + '%)') + '\n' + (r.panel2_critique || '') +
+                    '\n\nStaged panel results (not yet committed):\n' + (Object.keys(r.staged_panels || {}).length ? JSON.stringify(r.staged_panels, null, 2) : 'None') +
                     '\n\nFindings (' + (r.findings || 0) + '; stored details may be truncated):\n' + (findings || 'None recorded') +
                     '\n\nCheck the PR for the full review and file separate issues for deferred findings. Merge and GitHub checks remain separate.';
                 if (!confirm(message)) return;

@@ -10,7 +10,11 @@ Autonomous bot, and an optional hub **agent** (not a spoke). Repo: `ab`. See [ar
 The opt-in **human review override** in Settings → PR Review & Verification
 shows the stored review (which may be truncated), requires confirmation and
 a reason, and records the request on the PR and the reviewed identity locally.
-Merge is separate; GitHub checks and branch protections still apply.
+Active or unresolved review/fix work must settle first; staged panel results
+are shown. A changed review revokes the grant, and disabling overrides prevents
+using an existing grant. Merge is separate; GitHub checks and branch protections still
+apply. GitHub pins the head at merge, but cannot atomically pin PR title, body
+or base, so an external edit during the merge can escape the identity check.
 
 ## Role & module_type
 

@@ -102,7 +102,7 @@ def main():
     # ── merge_pr returns instead of raising ────────────────────────────────
     src = open(SRC).read()
     tree = ast.parse(src)
-    mp = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "merge_pr")
+    mp = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_merge_pr")
     body = ast.get_source_segment(src, mp)
     # NB: match the bare `raise` STATEMENT, not the substring -- merge_pr's
     # docstring contains the word "raises".

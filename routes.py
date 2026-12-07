@@ -661,10 +661,22 @@ async def toggle_blackout():
 @router.get("/api/pr-review/override-preview")
 async def pr_review_override_preview(repo: str, number: int):
     """Return the reviewed findings and identity for a human override."""
+    import pr_override_gate
     config = await asyncio.to_thread(load_config)
     if config.get("pr_review_human_override_enabled") is not True:
         raise HTTPException(403, "Human review overrides are disabled")
-    preview = await asyncio.to_thread(pr_override_snapshot, repo, number)
+
+    def snapshot():
+        """Read a settled review while new review and fix work is excluded."""
+        with pr_override_gate.claim(repo, number):
+            if not pr_override_gate.settled(repo, number):
+                raise HTTPException(409, "Review or fix work is unresolved")
+            return pr_override_snapshot(repo, number)
+
+    try:
+        preview = await asyncio.to_thread(snapshot)
+    except pr_override_gate.OverrideBusy as exc:
+        raise HTTPException(409, "A review or fix is in progress") from exc
     if not preview:
         raise HTTPException(409, "No current review is available to override")
     return preview
@@ -673,6 +685,8 @@ async def pr_review_override_preview(repo: str, number: int):
 @router.post("/api/pr-review/override")
 async def pr_review_override(request: Request):
     """Record an explicit, head-bound human override without merging the PR."""
+    import auth
+    import pr_override_gate
     # Validate the explicit decision against the review shown to the operator.
     config = await asyncio.to_thread(load_config)
     if config.get("pr_review_human_override_enabled") is not True:
@@ -691,43 +705,42 @@ async def pr_review_override(request: Request):
             or not isinstance(actor, str) or not actor or data.get("confirmed") is not True):
         raise HTTPException(400, "A reviewed head, confirmation and reason are required")
     number, repo, reason = data["number"], repo.strip(), reason.strip()
-    preview = await asyncio.to_thread(pr_override_snapshot, repo, number)
-    if not preview or preview["fingerprint"] != fingerprint or preview["review"]["head"] != head:
-        raise HTTPException(409, "The review changed; refresh and review it again")
     token = config.get("GITHUB_TOKEN") or os.getenv("GITHUB_TOKEN", "")
     if not token:
         raise HTTPException(400, "No GitHub token configured")
+    cookie = request.cookies.get(auth.SESSION_COOKIE) or ""
 
-    # Record the request only if GitHub still has the reviewed inputs.
-    def audit():
-        """Record the request on the current GitHub PR before granting it."""
+    def grant():
+        """Audit and grant the decision while review and fix work is excluded."""
         import pr_panel_receipts
-        pr = Github(token).get_repo(repo).get_pull(number)
-        identity = preview["review"].get("review_identity")
-        if (getattr(getattr(pr, "head", None), "sha", None) != head or pr.state != "open" or pr.merged
-                or not identity or pr_panel_receipts.identity(pr, head) != identity):
-            return False
-        audit_data = json.dumps({"head": head, "operator": actor, "reason": reason,
-                                 "review_fingerprint": fingerprint}, ensure_ascii=True).replace("`", "\\u0060")
-        pr.create_issue_comment(
-            "Human review override requested via AppBuilder (not a merge or automated approval):\n\n"
-            "```json\n%s\n```" % audit_data)
-        return True
+        with pr_override_gate.claim(repo, number):
+            if not pr_override_gate.settled(repo, number):
+                raise HTTPException(409, "Review or fix work is unresolved")
+            preview = pr_override_snapshot(repo, number)
+            if not preview or preview["fingerprint"] != fingerprint or preview["review"]["head"] != head:
+                raise HTTPException(409, "The review changed; refresh and review it again")
+            pr = Github(token).get_repo(repo).get_pull(number)
+            identity = preview["review"].get("review_identity")
+            if (getattr(getattr(pr, "head", None), "sha", None) != head or pr.state != "open" or pr.merged
+                    or not identity or pr_panel_receipts.identity(pr, head) != identity):
+                raise HTTPException(409, "The PR changed; refresh and review it again")
+            audit_data = json.dumps({"head": head, "operator": actor, "reason": reason,
+                                     "review_fingerprint": fingerprint}, ensure_ascii=True).replace("`", "\\u0060")
+            pr.create_issue_comment(
+                "Human review override requested via AppBuilder (not a merge or automated approval):\n\n"
+                "```json\n%s\n```" % audit_data)
+            if auth.verify_session(cookie) != actor:
+                raise HTTPException(401, "Session expired; sign in again")
+            if load_config().get("pr_review_human_override_enabled") is not True:
+                raise HTTPException(403, "Human review overrides are disabled")
+            if not approve_pr_override(repo, number, head=head, fingerprint=fingerprint,
+                                       actor=actor, reason=reason):
+                raise HTTPException(409, "The review changed; refresh and review it again")
 
-    # Recheck the session, setting and review before persisting the grant.
     try:
-        if not await asyncio.to_thread(audit):
-            raise HTTPException(409, "The PR changed; refresh and review it again")
-        import auth
-        cookie = request.cookies.get(auth.SESSION_COOKIE) or ""
-        if await asyncio.to_thread(auth.verify_session, cookie) != actor:
-            raise HTTPException(401, "Session expired; sign in again")
-        config = await asyncio.to_thread(load_config)
-        if config.get("pr_review_human_override_enabled") is not True:
-            raise HTTPException(403, "Human review overrides are disabled")
-        if not await asyncio.to_thread(approve_pr_override, repo, number, head=head,
-                                       fingerprint=fingerprint, actor=actor, reason=reason):
-            raise HTTPException(409, "The review changed; refresh and review it again")
+        await asyncio.to_thread(grant)
+    except pr_override_gate.OverrideBusy as exc:
+        raise HTTPException(409, "A review or fix is in progress") from exc
     except ReviewPersistenceError as exc:
         raise HTTPException(503, "Override could not be saved") from exc
     except HTTPException:

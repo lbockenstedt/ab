@@ -659,17 +659,17 @@ def record_pr_review(repo, number, title, url, findings, head_sha, summary="", r
                 "denied": False,
                 "reviewed_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             }
+            # Panel checkpoints (pr_panel_receipts) survive while either panel is unfinished; once
+            # both panels are terminal, the durable record holds the outcome and they are dropped.
+            receipts = prev.get("panel_receipts") or {}
+            if receipts and not (_panel_final(review) and _panel_final(review2)):
+                new_rec["panel_receipts"] = receipts
             override = prev.get("human_override")
             if override:
                 if override.get("fingerprint") == _override_snapshot(new_rec)[1]:
                     new_rec["human_override"] = override
                 else:
                     new_rec["approved"] = False
-            # Panel checkpoints (pr_panel_receipts) survive while either panel is unfinished; once
-            # both panels are terminal, the durable record holds the outcome and they are dropped.
-            receipts = prev.get("panel_receipts") or {}
-            if receipts and not (_panel_final(review) and _panel_final(review2)):
-                new_rec["panel_receipts"] = receipts
             _stamp_pr_state(new_rec, prev)
             try:
                 state["pr_reviews"][key] = new_rec
@@ -724,6 +724,7 @@ def pr_approval_snapshot(repo, number):
         rec = (state.get("pr_reviews") or {}).get("%s#%s" % (repo, number)) or {}
         override = rec.get("human_override") or {}
         return {"head": rec.get("head"), "approved": bool(rec.get("approved")),
+                "override_present": bool(override),
                 "override_identity": (override.get("review") or {}).get("review_identity"),
                 "override_fingerprint": override.get("fingerprint")}
 
@@ -734,6 +735,14 @@ def _override_snapshot(rec):
             "panel_verdict", "panel_confidence", "panel_status", "panel_critique",
             "panel2_verdict", "panel2_confidence", "panel2_status", "panel2_critique")
     snapshot = {key: copy.deepcopy(rec.get(key)) for key in keys}
+    receipts = rec.get("panel_receipts") or {}
+    snapshot["staged_panels"] = {
+        panel: {key: result.get(key) for key in ("verdict", "confidence", "critique", "status")}
+        for panel, entry in receipts.items()
+        if isinstance(entry, dict) and isinstance((result := entry.get("result")), dict)
+    }
+    receipt_json = json.dumps(receipts, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    snapshot["staged_fingerprint"] = hashlib.sha256(receipt_json.encode()).hexdigest()
     encoded = json.dumps(snapshot, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return snapshot, hashlib.sha256(encoded.encode()).hexdigest()
 
@@ -789,6 +798,8 @@ def mark_pr_approved(repo, number, approved=True, *, expected_head=_UNSPECIFIED_
             if approved and (expected_head is _UNSPECIFIED_HEAD or not expected_head):
                 return False
             if expected_head is not _UNSPECIFIED_HEAD and rec.get("head") != expected_head:
+                return False
+            if approved and rec.get("human_override"):
                 return False
             if (expected_override is not _UNSPECIFIED_HEAD
                     and (rec.get("human_override") or {}).get("fingerprint") != expected_override):

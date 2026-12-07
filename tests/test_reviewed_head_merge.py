@@ -72,11 +72,12 @@ class Env:
                    "save_pr_reviews": lambda state: self.saved.append(dict(state["o/r#1"]))}
         extract("app_state.py", {"ReviewPersistenceError", "pr_approval_snapshot", "mark_pr_approved"}, self.ns)
         self.ns.update({"GithubException": GithubException,
+                        "load_config": lambda: {"pr_review_human_override_enabled": True},
                         "update_pr_review": lambda *a, **k: self.updates.append(k),
                         "_delete_pr_branch": lambda *a: self.deleted.append(True),
                         "_release_parked_checks": lambda *a: 0,
                         "_github_token": lambda: "fake"})
-        extract("pr_actions.py", {"merge_pr", "_github_message", "_merge_is_transient",
+        extract("pr_actions.py", {"merge_pr", "_merge_pr", "_github_message", "_merge_is_transient",
                                   "_merge_refusal", "_is_merge_conflict", "_expects_missing_check"},
                 self.ns)
         # _merge_is_transient needs the real constant too.
@@ -91,7 +92,9 @@ class Env:
 
     def run(self, pr, **kwargs):
         repo = SimpleNamespace(get_pull=lambda number: pr)
-        return self.ns["merge_pr"](SimpleNamespace(get_repo=lambda name: repo), "o/r", 1, **kwargs)
+        guarded = kwargs.pop("guarded", False) or bool(self.rec.get("human_override"))
+        fn = self.ns["merge_pr"] if guarded else self.ns["_merge_pr"]
+        return fn(SimpleNamespace(get_repo=lambda name: repo), "o/r", 1, **kwargs)
 
 
 def test_matching_approval_is_bound_to_github_sha():
@@ -191,6 +194,26 @@ def override_env():
     return env
 
 
+def install_override_gate(monkeypatch, env):
+    """Run the actual gate against isolated state and claims."""
+    import pr_override_gate
+
+    claims = set()
+    def claim(keys):
+        if claims.intersection(keys):
+            return False, list(claims.intersection(keys))
+        claims.update(keys)
+        return True, []
+    def release(keys):
+        claims.difference_update(keys)
+    monkeypatch.setitem(sys.modules, "fix_engine", SimpleNamespace(_claim_issues=claim, _release_issues=release))
+    monkeypatch.setitem(sys.modules, "app_state", SimpleNamespace(
+        state=env.state, _task_state_lock=env.ns["_task_state_lock"], _override_snapshot=env.ns["_override_snapshot"]))
+    monkeypatch.setitem(sys.modules, "pr_panel_receipts", SimpleNamespace(
+        pending_rows=lambda *_: [], identity=lambda *_: "review-X"))
+    return pr_override_gate
+
+
 def test_override_is_bound_to_the_complete_review_and_saved():
     env = override_env()
     snapshot = env.ns["pr_override_snapshot"]("o/r", 1)
@@ -227,12 +250,22 @@ def test_override_storage_failure_rolls_back():
     assert not env.rec["approved"] and "human_override" not in env.rec
 
 
-def test_override_merge_requires_unchanged_review_inputs(monkeypatch):
+def test_ordinary_approval_cannot_replace_human_override():
     env = override_env()
     snapshot = env.ns["pr_override_snapshot"]("o/r", 1)
     assert env.ns["approve_pr_override"](
         "o/r", 1, head="X", fingerprint=snapshot["fingerprint"], actor="alice", reason="issue #1")
-    monkeypatch.setitem(sys.modules, "pr_panel_receipts", SimpleNamespace(identity=lambda *_: "new-identity"))
+    assert not env.ns["mark_pr_approved"]("o/r", 1, True, expected_head="X")
+    assert env.rec["approved"] and env.rec["human_override"]["actor"] == "alice"
+
+
+def test_override_merge_requires_unchanged_review_inputs(monkeypatch):
+    env = override_env()
+    install_override_gate(monkeypatch, env)
+    snapshot = env.ns["pr_override_snapshot"]("o/r", 1)
+    assert env.ns["approve_pr_override"](
+        "o/r", 1, head="X", fingerprint=snapshot["fingerprint"], actor="alice", reason="issue #1")
+    monkeypatch.setattr(sys.modules["pr_panel_receipts"], "identity", lambda *_: "new-identity")
     pr = PR()
     status, result = env.run(pr)
     assert status == 409 and result["needs_approval"] and not pr.calls
@@ -241,6 +274,7 @@ def test_override_merge_requires_unchanged_review_inputs(monkeypatch):
 
 def test_stale_override_merge_does_not_revoke_newer_approval(monkeypatch):
     env = override_env()
+    install_override_gate(monkeypatch, env)
     snapshot = env.ns["pr_override_snapshot"]("o/r", 1)
     assert env.ns["approve_pr_override"](
         "o/r", 1, head="X", fingerprint=snapshot["fingerprint"], actor="alice", reason="issue #1")
@@ -248,7 +282,7 @@ def test_stale_override_merge_does_not_revoke_newer_approval(monkeypatch):
         env.rec.pop("human_override")
         env.rec["approved"] = True
         return "new-identity"
-    monkeypatch.setitem(sys.modules, "pr_panel_receipts", SimpleNamespace(identity=changed_identity))
+    monkeypatch.setattr(sys.modules["pr_panel_receipts"], "identity", changed_identity)
     pr = PR()
     status, _ = env.run(pr)
     assert status == 409 and not pr.calls and env.rec["approved"]
@@ -273,10 +307,30 @@ def test_override_rescan_retains_only_identical_review(changed):
     assert ("human_override" in env.rec) is not changed
 
 
+def test_staged_override_is_revoked_when_the_pending_panel_finishes():
+    env = override_env()
+    env.ns.update(_PR_REVIEWS_MAX=100, _TRANSIENT_PANEL_STATUSES=(
+        "awaiting_local", "dispatch_outcome_unknown", "local_unavailable", "queue_for_retry"))
+    extract("app_state.py", {"record_pr_review", "_panel_dissent_stats", "_panel_final"}, env.ns)
+    record = env.ns["record_pr_review"]
+    first = {"verdict": "Reject", "critique": "Fix the finding"}
+    record("o/r", 1, "title", "url", [], "X", review=first,
+           review2={"status": "awaiting_local"}, review_identity="review-X")
+    env.rec["panel_receipts"] = {"1": {"identity": "review-X", "result": first}}
+    snapshot = env.ns["pr_override_snapshot"]("o/r", 1)
+    assert env.ns["approve_pr_override"](
+        "o/r", 1, head="X", fingerprint=snapshot["fingerprint"], actor="alice", reason="issue #1")
+    record("o/r", 1, "title", "url", [], "X", review=first,
+           review2={"verdict": "Reject", "critique": "new finding"}, review_identity="review-X")
+    assert not env.rec["approved"] and "human_override" not in env.rec
+
+
 @pytest.mark.parametrize("scenario", ["success", "disabled", "stale", "moved", "identity_moved", "audit_failure",
-                                      "session_expired", "review_during_audit", "disabled_during_audit"])
+                                      "session_expired", "review_during_audit", "disabled_during_audit",
+                                      "unresolved", "busy"])
 def test_override_route_requires_current_review_audit_and_session(monkeypatch, scenario):
     env = override_env()
+    gate = install_override_gate(monkeypatch, env)
     preview = env.ns["pr_override_snapshot"]("o/r", 1)
     comments = []
     pr = PR(head="Y" if scenario == "moved" else "X")
@@ -299,14 +353,16 @@ def test_override_route_requires_current_review_audit_and_session(monkeypatch, s
     request = SimpleNamespace(json=data, state=SimpleNamespace(user="alice"), cookies={"session": "cookie"})
     monkeypatch.setitem(sys.modules, "auth", SimpleNamespace(
         SESSION_COOKIE="session", verify_session=lambda _: None if scenario == "session_expired" else "alice"))
-    monkeypatch.setitem(sys.modules, "pr_panel_receipts", SimpleNamespace(
-        identity=lambda *_: "new-identity" if scenario == "identity_moved" else "review-X"))
+    monkeypatch.setattr(sys.modules["pr_panel_receipts"], "identity",
+                        lambda *_: "new-identity" if scenario == "identity_moved" else "review-X")
     env.ns.update({"Request": object, "HTTPException": HttpError, "asyncio": asyncio, "os": os, "re": re,
                    "load_config": lambda: config, "Github": lambda _: SimpleNamespace(
                        get_repo=lambda _: SimpleNamespace(get_pull=lambda _: pr))})
     extract("routes.py", {"pr_review_override"}, env.ns)
     if scenario == "stale":
         env.rec["panel_critique"] = "new finding"
+    if scenario == "unresolved":
+        env.rec["local_hold"] = {"id": "request"}
     if scenario == "success":
         result = asyncio.run(env.ns["pr_review_override"](request))
         assert result["status"] == "success" and env.rec["approved"]
@@ -314,11 +370,171 @@ def test_override_route_requires_current_review_audit_and_session(monkeypatch, s
         assert not pr.calls
     else:
         with pytest.raises(HttpError) as error:
-            asyncio.run(env.ns["pr_review_override"](request))
+            if scenario == "busy":
+                with gate.claim("o/r", 1):
+                    asyncio.run(env.ns["pr_review_override"](request))
+            else:
+                asyncio.run(env.ns["pr_review_override"](request))
         assert error.value.status_code == {"disabled": 403, "stale": 409, "moved": 409, "identity_moved": 409,
                                            "audit_failure": 502, "session_expired": 401,
-                                           "review_during_audit": 409, "disabled_during_audit": 403}[scenario]
+                                           "review_during_audit": 409, "disabled_during_audit": 403,
+                                           "unresolved": 409, "busy": 409}[scenario]
         assert not env.rec["approved"] and not env.saved and not pr.calls
+
+
+@pytest.mark.parametrize("scenario", ["success", "busy", "unresolved"])
+def test_override_preview_requires_settled_review(monkeypatch, scenario):
+    env = override_env()
+    gate = install_override_gate(monkeypatch, env)
+    class HttpError(Exception):
+        def __init__(self, status_code, detail):
+            self.status_code, self.detail = status_code, detail
+    env.ns.update(asyncio=asyncio, HTTPException=HttpError,
+                  load_config=lambda: {"pr_review_human_override_enabled": True})
+    extract("routes.py", {"pr_review_override_preview"}, env.ns)
+    if scenario == "unresolved":
+        env.rec["local_hold"] = {"id": "request"}
+    if scenario == "success":
+        assert asyncio.run(env.ns["pr_review_override_preview"]("o/r", 1))["review"]["head"] == "X"
+    else:
+        with pytest.raises(HttpError) as error:
+            if scenario == "busy":
+                with gate.claim("o/r", 1):
+                    asyncio.run(env.ns["pr_review_override_preview"]("o/r", 1))
+            else:
+                asyncio.run(env.ns["pr_review_override_preview"]("o/r", 1))
+        assert error.value.status_code == 409
+
+
+def test_override_claim_is_released_after_exception(monkeypatch):
+    env = override_env()
+    gate = install_override_gate(monkeypatch, env)
+    with pytest.raises(OSError):
+        with gate.claim("o/r", 1):
+            raise OSError("failure")
+    with gate.claim("o/r", 1):
+        assert gate.settled("o/r", 1)
+
+
+@pytest.mark.parametrize("block", ["local_hold", "local_in_flight", "pending", "unreadable", "wrong_identity",
+                                      "unknown_panel", "unknown_fix"])
+def test_override_rejects_unsettled_work(monkeypatch, block):
+    env = override_env()
+    gate = install_override_gate(monkeypatch, env)
+    if block in ("local_hold", "local_in_flight"):
+        env.rec[block] = {"id": "request"}
+    elif block == "wrong_identity":
+        env.rec["panel_receipts"] = {"1": {"identity": "other", "result": {"verdict": "Reject"}}}
+    elif block == "unknown_panel":
+        env.rec["panel_status"] = "dispatch_outcome_unknown"
+    elif block == "unknown_fix":
+        env.rec["auto_remediate_status"] = "dispatch_outcome_unknown"
+    else:
+        monkeypatch.setattr(sys.modules["pr_panel_receipts"], "pending_rows",
+                            lambda *_: None if block == "unreadable" else [{"request_id": "pending"}])
+    assert not gate.settled("o/r", 1)
+
+
+def test_staged_review_is_visible_bound_and_may_be_overridden(monkeypatch):
+    env = override_env()
+    gate = install_override_gate(monkeypatch, env)
+    env.rec["panel2_status"] = "awaiting_local"
+    env.rec["panel_receipts"] = {"1": {"identity": "review-X", "request_ids": ["private-id"],
+                                        "result": {"verdict": "Reject", "critique": "new finding"}}}
+    assert gate.settled("o/r", 1)
+    snapshot = env.ns["pr_override_snapshot"]("o/r", 1)
+    assert snapshot["review"]["staged_panels"]["1"]["critique"] == "new finding"
+    assert "private-id" not in json.dumps(snapshot["review"])
+    env.rec["panel_receipts"]["1"]["result"]["critique"] = "changed"
+    assert not env.ns["approve_pr_override"](
+        "o/r", 1, head="X", fingerprint=snapshot["fingerprint"], actor="alice", reason="issue #1")
+
+
+def test_override_merge_defers_while_review_or_fix_claim_is_held(monkeypatch):
+    env = override_env()
+    gate = install_override_gate(monkeypatch, env)
+    snapshot = env.ns["pr_override_snapshot"]("o/r", 1)
+    assert env.ns["approve_pr_override"](
+        "o/r", 1, head="X", fingerprint=snapshot["fingerprint"], actor="alice", reason="issue #1")
+    pr = PR()
+    with gate.claim("o/r", 1):
+        status, result = env.run(pr)
+    assert status == 409 and result["retryable"] and not pr.calls
+
+
+@pytest.mark.parametrize("change", ["none", "in_flight", "review"])
+def test_override_merge_rechecks_the_granted_review(monkeypatch, change):
+    env = override_env()
+    install_override_gate(monkeypatch, env)
+    snapshot = env.ns["pr_override_snapshot"]("o/r", 1)
+    assert env.ns["approve_pr_override"](
+        "o/r", 1, head="X", fingerprint=snapshot["fingerprint"], actor="alice", reason="issue #1")
+    if change == "in_flight":
+        env.rec["local_in_flight"] = {"id": "fix"}
+    elif change == "review":
+        env.rec["panel_critique"] = "new finding"
+    pr = PR()
+    status, _ = env.run(pr)
+    assert (status == 200 and len(pr.calls) == 1) if change == "none" else (status == 409 and not pr.calls)
+
+
+def test_disabling_override_prevents_using_a_previous_grant(monkeypatch):
+    env = override_env()
+    install_override_gate(monkeypatch, env)
+    snapshot = env.ns["pr_override_snapshot"]("o/r", 1)
+    assert env.ns["approve_pr_override"](
+        "o/r", 1, head="X", fingerprint=snapshot["fingerprint"], actor="alice", reason="issue #1")
+    env.ns["load_config"] = lambda: {"pr_review_human_override_enabled": False}
+    pr = PR()
+    status, _ = env.run(pr)
+    assert status == 403 and not pr.calls
+
+
+def test_override_added_during_ordinary_merge_is_not_merged_without_claim(monkeypatch):
+    env = override_env()
+    install_override_gate(monkeypatch, env)
+    snapshot = env.ns["pr_override_snapshot"]("o/r", 1)
+    real_snapshot = env.ns["pr_approval_snapshot"]
+    def racing_snapshot(*args):
+        result = real_snapshot(*args)
+        if not result["override_present"]:
+            assert env.ns["approve_pr_override"](
+                "o/r", 1, head="X", fingerprint=snapshot["fingerprint"], actor="alice", reason="issue #1")
+        return result
+    env.ns["pr_approval_snapshot"] = racing_snapshot
+    pr = PR()
+    status, result = env.run(pr, guarded=True)
+    assert status == 409 and result["needs_approval"] and not pr.calls
+
+
+def test_auto_merge_with_its_existing_fix_claim_acquires_only_review_claim(monkeypatch):
+    env = override_env()
+    install_override_gate(monkeypatch, env)
+    env.rec["approved"] = True
+    fix_engine = sys.modules["fix_engine"]
+    assert fix_engine._claim_issues(["pr-fix:o/r#1"])[0]
+    try:
+        pr = PR()
+        status, _ = env.run(pr, guarded=True, fix_claimed=True)
+        assert status == 200 and len(pr.calls) == 1
+    finally:
+        fix_engine._release_issues(["pr-fix:o/r#1"])
+
+
+def test_ordinary_merge_excludes_override_grants_until_github_returns(monkeypatch):
+    env = override_env()
+    gate = install_override_gate(monkeypatch, env)
+    env.rec["approved"] = True
+    pr = PR()
+    def merge(**kwargs):
+        with pytest.raises(gate.OverrideBusy):
+            with gate.claim("o/r", 1):
+                pass
+        pr.calls.append(kwargs)
+        return SimpleNamespace(merged=True, message="merged")
+    pr.merge = merge
+    status, _ = env.run(pr, guarded=True)
+    assert status == 200 and len(pr.calls) == 1
 
 
 def test_failed_approval_persistence_does_not_leave_memory_approved():
