@@ -34,7 +34,7 @@ class _DummyLogger:
 
 @pytest.fixture
 def pr_env():
-    src = _extract("app_state.py", {"record_pr_review", "_panel_dissent_stats",
+    src = _extract("app_state.py", {"record_pr_review", "_panel_dissent_stats", "_stamp_pr_state",
                                     "update_pr_review"})
     state = {"pr_reviews": {}}
     ns = {
