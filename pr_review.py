@@ -1587,6 +1587,8 @@ def _automerge_decision(rec, changed_paths, config, pr_meta, state_flags=None, c
     if rec.get("merged") or rec.get("auto_merged") or pr_meta.get("merged"):
         # Keep the literal (must equal _IDEMPOTENT_MERGED_REASON): the test execs this standalone.
         return False, "already merged (idempotent no-op)"
+    if rec.get("human_override"):
+        return False, "a human review override awaits a separate merge"
     # A durable hold or an in-flight local fix means the outcome is not settled.
     if rec.get("local_hold") or rec.get("local_in_flight"):
         return False, "local remediation has not completed"
@@ -2085,7 +2087,7 @@ def _maybe_auto_merge(gh, repo, pr, config):
         _update_automerge_comment(pr, key, _automerge_note(reason, True))
         # Merge, then record the result.
         status_code, result = merge_pr(gh, repo.full_name, pr.number,
-                                       expected_head=pr_meta.get("head_sha"))
+                                       expected_head=pr_meta.get("head_sha"), fix_claimed=True)
         if status_code == 200 and result.get("status") == "success":
             update_pr_review(repo.full_name, pr.number, auto_merged=True,
                              auto_merge_refusal=None)
@@ -2886,10 +2888,9 @@ def _rework_brief(rounds):
     return "\n".join(out)
 
 
-def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_model_out=None, rework=False):
-    """Entry point for the UI's per-PR "Fix" button (routes.py
-    /api/pr-review/fix) — the ONLY way this ever runs; AppBuilder never applies a
-    PR fix on its own. A human clicks Fix, and this:
+def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_model_out=None, rework=False,
+               automatic=False):
+    """Run a PR fix from the UI's Fix button or automatic remediation:
 
       0. If the persisted panel critique objects to the PR's DESCRIPTION
          rather than its code, repairs the description instead (see
@@ -2911,6 +2912,7 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
          the fix right away.
 
     ``rework``: one consolidated rework of the code (see _rework_brief).
+    ``automatic``: refuse a human override after acquiring the shared fix claim.
 
     Returns (True, message) on a pushed fix, (False, message) on any refusal/
     rejection (surfaced to the UI, not an error). Raises only on setup failure
@@ -2946,6 +2948,7 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
     used_model_out.pop("local_dispatch_status", None)
     used_model_out.pop("local_dispatch_head", None)
     used_model_out.pop("local_admission_blocked", None)
+    used_model_out.pop("override_admission_blocked", None)
     marker = _FixMarker(repo_full_name, number, used_model_out)
     try:
         # A description-level objection cannot be answered by editing files, so
@@ -2953,6 +2956,9 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
         # the loop below spends its whole budget producing code edits that cannot
         # possibly address the finding, and the PR stalls with attempts exhausted.
         _rec = (state.get("pr_reviews") or {}).get("%s#%s" % (repo_full_name, number)) or {}
+        if automatic and _rec.get("human_override"):
+            used_model_out["override_admission_blocked"] = True
+            return False, "human review override awaits a separate merge"
         if not rework and _panel_objects_to_description(_rec.get("panel_critique") or ""):
             try:
                 # The claim is already held: use the locked variant, never fix_pr_description.

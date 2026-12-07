@@ -566,7 +566,30 @@ def _delete_pr_branch(repo, pr):
                     f"(already gone or protected): {e}")
 
 
-def merge_pr(gh, repo_name, number, *, expected_head=None):
+def merge_pr(gh, repo_name, number, *, expected_head=None, fix_claimed=False):
+    """Serialize merges with review and fix work."""
+    import pr_override_gate
+    try:
+        with pr_override_gate.claim(repo_name, number, fix_claimed=fix_claimed):
+            snapshot = pr_approval_snapshot(repo_name, number)
+            if not snapshot.get("override_present"):
+                return _merge_pr(gh, repo_name, number, expected_head=expected_head)
+            if load_config().get("pr_review_human_override_enabled") is not True:
+                return 403, {"status": "error", "message": "Human review overrides are disabled."}
+            fingerprint = snapshot.get("override_fingerprint")
+            if (not pr_override_gate.settled(repo_name, number)
+                    or not pr_override_gate.matches_grant(repo_name, number, fingerprint)
+                    or pr_approval_snapshot(repo_name, number) != snapshot):
+                return 409, {"status": "error", "needs_approval": True,
+                             "message": "The review changed or work is unresolved; review again."}
+            return _merge_pr(gh, repo_name, number, expected_head=expected_head,
+                             expected_override=fingerprint)
+    except pr_override_gate.OverrideBusy:
+        return 409, {"status": "error", "retryable": True,
+                     "message": "A review or fix is in progress; try again."}
+
+
+def _merge_pr(gh, repo_name, number, *, expected_head=None, expected_override=None):
     """Returns (status_code, response_dict) — the exact shape routes.py's
     prior _do_merge closure returned, just relocated so both the human route
     and the auto path share one implementation instead of routes.py owning
@@ -590,6 +613,10 @@ def merge_pr(gh, repo_name, number, *, expected_head=None):
                        f"merged under another PR. Marked CLOSED."}
     # Snapshot both fields atomically; never transfer approval to a newer review.
     rec = pr_approval_snapshot(repo_name, number)
+    if (bool(rec.get("override_present")) != bool(expected_override)
+            or rec.get("override_fingerprint") != expected_override):
+        return 409, {"status": "error", "needs_approval": True,
+                     "message": "The approval changed; review and approve again."}
     reviewed_head = rec["head"]
     current_head = getattr(getattr(pr, "head", None), "sha", None)
     # Auto-merge's decision is itself head-scoped: do not let an in-flight
@@ -604,6 +631,13 @@ def merge_pr(gh, repo_name, number, *, expected_head=None):
     if not rec["approved"]:
         return 409, {"status": "error", "needs_approval": True,
             "message": f"PR #{number} must be Approved before it can be merged."}
+    if rec.get("override_identity"):
+        import pr_panel_receipts
+        if pr_panel_receipts.identity(pr, current_head) != rec["override_identity"]:
+            mark_pr_approved(repo_name, number, False, expected_head=reviewed_head,
+                             expected_override=rec.get("override_fingerprint"))
+            return 409, {"status": "error", "needs_approval": True,
+                         "message": f"PR #{number} review inputs changed; review and approve again."}
     # GitHub compares the SHA atomically with the merge, closing the fetch/merge race.
     try:
         res = pr.merge(sha=reviewed_head)

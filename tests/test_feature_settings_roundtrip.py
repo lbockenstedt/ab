@@ -182,6 +182,19 @@ def test_local_repo_tools_settings_roundtrip(tmp_path):
     assert holder["config"]["LM_REPO_TOOLS"] is False
 
 
+def test_human_override_setting_roundtrip_and_old_form(tmp_path):
+    """The override is opt-in and old settings forms do not erase it."""
+    ns = _load_ns(env_path=str(tmp_path / "ab.env"))
+    holder = ns["_config_holder"]
+    _run(ns["save_settings"](_FakeRequest(_base_pairs(
+        pr_review_human_override_present="1", pr_review_human_override_enabled="on"))))
+    assert holder["config"]["pr_review_human_override_enabled"] is True
+    _run(ns["save_settings"](_FakeRequest(_base_pairs())))
+    assert holder["config"]["pr_review_human_override_enabled"] is True
+    _run(ns["save_settings"](_FakeRequest(_base_pairs(pr_review_human_override_present="1"))))
+    assert holder["config"]["pr_review_human_override_enabled"] is False
+
+
 def main():
     ok = True
     ns = _load_ns()

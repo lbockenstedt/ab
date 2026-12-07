@@ -59,7 +59,7 @@ def _merge_pr():
     """merge_pr and its helpers, bound to stubs; returns (fn, review updates)."""
     src = open("pr_actions.py").read()
     tree = ast.parse(src)
-    names = {"merge_pr", "_merge_refusal", "_is_merge_conflict", "_expects_missing_check",
+    names = {"merge_pr", "_merge_pr", "_merge_refusal", "_is_merge_conflict", "_expects_missing_check",
              "_github_message", "_merge_is_transient"}
     body = [n for n in tree.body
             if (isinstance(n, ast.FunctionDef) and n.name in names)
@@ -72,7 +72,7 @@ def _merge_pr():
           "update_pr_review": lambda *a, **k: updates.append(k),
           "_release_parked_checks": lambda *a: 0, "_github_token": lambda: ""}
     exec(compile(ast.Module(body=body, type_ignores=[]), "pr_actions.py", "exec"), ns)
-    return ns["merge_pr"], updates
+    return ns["_merge_pr"], updates
 
 
 def test_a_required_check_still_running_is_retried_not_refused():
