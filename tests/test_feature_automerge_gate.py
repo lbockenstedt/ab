@@ -103,6 +103,9 @@ def main():
     # explicitly rather than just asserting it as a side effect. ─────────────
     should, reason = decide(_clean_rec(), ["some/file.py"], _clean_config(), _clean_pr_meta())
     ok &= _check("human PR, all conditions cleared -> auto-merge approved", should is True)
+    should, reason = decide(_clean_rec(human_override={"fingerprint": "review"}),
+                            ["some/file.py"], _clean_config(), _clean_pr_meta())
+    ok &= _check("human override awaits a separate merge", should is False and "human" in reason)
 
     # ── release lock: a fully-cleared PR is HELD (not merged) while its target
     # branch is locked, and flows again once the lock is lifted. Review still

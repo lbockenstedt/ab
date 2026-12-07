@@ -9,6 +9,8 @@ Tests cover:
 """
 import ast
 import os
+import sys
+import types
 import pytest
 
 from model_selection import LlmRequirements
@@ -48,6 +50,28 @@ class MockPR:
 class MockRepo:
     def __init__(self, full_name="lbockenstedt/nw"):
         self.full_name = full_name
+
+
+def test_direct_auto_remediation_refuses_a_human_override(monkeypatch):
+    rec = {"human_override": {"fingerprint": "review"}, "panel_verdict": "Reject"}
+    monkeypatch.setattr(pr_remediate, "state", {"pr_reviews": {"lbockenstedt/nw#42": rec}})
+    calls = []
+    ok, reason = auto_remediate_pr(None, MockRepo(), MockPR(), {}, fix_fn=lambda *a, **k: calls.append(True))
+    assert not ok and "override" in reason and not calls
+
+
+def test_automatic_fix_admission_refusal_does_not_spend_an_attempt(monkeypatch):
+    rec = {"panel_verdict": "Reject", "remediation_attempts": 0}
+    monkeypatch.setattr(pr_remediate, "state", {"pr_reviews": {"lbockenstedt/nw#42": rec}})
+    calls = []
+    def fix(*args, **kwargs):
+        calls.append(kwargs["automatic"])
+        kwargs["used_model_out"]["override_admission_blocked"] = True
+        return False, "human override"
+    monkeypatch.setitem(sys.modules, "pr_review", types.SimpleNamespace(fix_one_pr=fix))
+    ok, reason = auto_remediate_pr(None, MockRepo(), MockPR(files=[MockFile("a.py", "+x")]), {})
+    assert not ok and reason == "human override" and calls == [True]
+    assert rec["remediation_attempts"] == 0
 
 
 def test_guardrails_blocks_transport_scheme_tampering():

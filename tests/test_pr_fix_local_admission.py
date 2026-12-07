@@ -150,6 +150,30 @@ def test_a_contended_claim_does_not_touch_the_marker():
     assert ok is False and h.hold.calls == [] and h.error_contexts == []
 
 
+@pytest.mark.parametrize("automatic", [True, False])
+def test_override_arriving_before_fix_claim_blocks_only_automatic_fix(monkeypatch, automatic):
+    monkeypatch.setitem(sys.modules, "fix_outcomes", types.SimpleNamespace(record=lambda *a, **k: None))
+    h = Harness(parse_results=[True], reviews=[APPROVE])
+    real = h._namespace
+
+    def ns():
+        out = real()
+        claim = sys.modules["fix_engine"]._claim_issue
+        def claim_after_override(key):
+            out["state"]["pr_reviews"]["o/r#7"]["human_override"] = {"fingerprint": "review"}
+            return claim(key)
+        sys.modules["fix_engine"]._claim_issue = claim_after_override
+        return out
+    h._namespace = ns
+    ok, msg, out = _run(h, automatic=automatic)
+    if automatic:
+        assert not ok and "override" in msg and out["override_admission_blocked"]
+        assert not h.hold.calls and not h.error_contexts
+    else:
+        assert ok and h.hold.calls and h.error_contexts
+    assert h.claims[-1] == ("release", "pr-fix:o/r#7")
+
+
 def test_an_ordinary_run_does_not_report_admission_blocked():
     """A stale flag from a caller's reused dict is cleared, and a clean run never sets it."""
     h = RaisingHarness(llm_client.LmPoolDispatchUnknown("x"))
