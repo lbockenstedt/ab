@@ -34,8 +34,8 @@ def settled(repo, number):
     with app_state._task_state_lock:
         rec = (app_state.state.get("pr_reviews") or {}).get("%s#%s" % (repo, number))
         if (not rec or rec.get("local_hold") or rec.get("local_in_flight")
-                or rec.get("auto_remediate_status") in ("dispatch_outcome_unknown", "local_unavailable")
-                or "dispatch_outcome_unknown" in (rec.get("panel_status"), rec.get("panel2_status"))):
+                or any(rec.get(field) in app_state._TRANSIENT_PANEL_STATUSES
+                       for field in ("auto_remediate_status", "panel_status", "panel2_status"))):
             return False
         receipts = rec.get("panel_receipts") or {}
         if not isinstance(receipts, dict):

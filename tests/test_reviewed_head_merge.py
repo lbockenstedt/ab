@@ -208,7 +208,8 @@ def install_override_gate(monkeypatch, env):
         claims.difference_update(keys)
     monkeypatch.setitem(sys.modules, "fix_engine", SimpleNamespace(_claim_issues=claim, _release_issues=release))
     monkeypatch.setitem(sys.modules, "app_state", SimpleNamespace(
-        state=env.state, _task_state_lock=env.ns["_task_state_lock"], _override_snapshot=env.ns["_override_snapshot"]))
+        state=env.state, _task_state_lock=env.ns["_task_state_lock"], _override_snapshot=env.ns["_override_snapshot"],
+        _TRANSIENT_PANEL_STATUSES=("awaiting_local", "dispatch_outcome_unknown", "local_unavailable", "queue_for_retry")))
     monkeypatch.setitem(sys.modules, "pr_panel_receipts", SimpleNamespace(
         pending_rows=lambda *_: [], identity=lambda *_: "review-X"))
     return pr_override_gate
@@ -327,7 +328,7 @@ def test_staged_override_is_revoked_when_the_pending_panel_finishes():
 
 @pytest.mark.parametrize("scenario", ["success", "disabled", "stale", "moved", "identity_moved", "audit_failure",
                                       "session_expired", "review_during_audit", "disabled_during_audit",
-                                      "unresolved", "busy"])
+                                      "unresolved", "deferred", "busy"])
 def test_override_route_requires_current_review_audit_and_session(monkeypatch, scenario):
     env = override_env()
     gate = install_override_gate(monkeypatch, env)
@@ -363,6 +364,8 @@ def test_override_route_requires_current_review_audit_and_session(monkeypatch, s
         env.rec["panel_critique"] = "new finding"
     if scenario == "unresolved":
         env.rec["local_hold"] = {"id": "request"}
+    if scenario == "deferred":
+        env.rec["auto_remediate_status"] = "awaiting_local"
     if scenario == "success":
         result = asyncio.run(env.ns["pr_review_override"](request))
         assert result["status"] == "success" and env.rec["approved"]
@@ -378,11 +381,11 @@ def test_override_route_requires_current_review_audit_and_session(monkeypatch, s
         assert error.value.status_code == {"disabled": 403, "stale": 409, "moved": 409, "identity_moved": 409,
                                            "audit_failure": 502, "session_expired": 401,
                                            "review_during_audit": 409, "disabled_during_audit": 403,
-                                           "unresolved": 409, "busy": 409}[scenario]
+                                           "unresolved": 409, "deferred": 409, "busy": 409}[scenario]
         assert not env.rec["approved"] and not env.saved and not pr.calls
 
 
-@pytest.mark.parametrize("scenario", ["success", "busy", "unresolved"])
+@pytest.mark.parametrize("scenario", ["success", "busy", "unresolved", "deferred"])
 def test_override_preview_requires_settled_review(monkeypatch, scenario):
     env = override_env()
     gate = install_override_gate(monkeypatch, env)
@@ -394,6 +397,8 @@ def test_override_preview_requires_settled_review(monkeypatch, scenario):
     extract("routes.py", {"pr_review_override_preview"}, env.ns)
     if scenario == "unresolved":
         env.rec["local_hold"] = {"id": "request"}
+    if scenario == "deferred":
+        env.rec["panel2_status"] = "queue_for_retry"
     if scenario == "success":
         assert asyncio.run(env.ns["pr_review_override_preview"]("o/r", 1))["review"]["head"] == "X"
     else:
@@ -435,10 +440,18 @@ def test_override_rejects_unsettled_work(monkeypatch, block):
     assert not gate.settled("o/r", 1)
 
 
+@pytest.mark.parametrize("field", ["auto_remediate_status", "panel_status", "panel2_status"])
+@pytest.mark.parametrize("status", ["awaiting_local", "dispatch_outcome_unknown", "local_unavailable", "queue_for_retry"])
+def test_override_rejects_all_deferred_work(monkeypatch, field, status):
+    env = override_env()
+    gate = install_override_gate(monkeypatch, env)
+    env.rec[field] = status
+    assert not gate.settled("o/r", 1)
+
+
 def test_staged_review_is_visible_bound_and_may_be_overridden(monkeypatch):
     env = override_env()
     gate = install_override_gate(monkeypatch, env)
-    env.rec["panel2_status"] = "awaiting_local"
     env.rec["panel_receipts"] = {"1": {"identity": "review-X", "request_ids": ["private-id"],
                                         "result": {"verdict": "Reject", "critique": "new finding"}}}
     assert gate.settled("o/r", 1)
@@ -462,7 +475,7 @@ def test_override_merge_defers_while_review_or_fix_claim_is_held(monkeypatch):
     assert status == 409 and result["retryable"] and not pr.calls
 
 
-@pytest.mark.parametrize("change", ["none", "in_flight", "review"])
+@pytest.mark.parametrize("change", ["none", "in_flight", "review", "deferred"])
 def test_override_merge_rechecks_the_granted_review(monkeypatch, change):
     env = override_env()
     install_override_gate(monkeypatch, env)
@@ -473,6 +486,8 @@ def test_override_merge_rechecks_the_granted_review(monkeypatch, change):
         env.rec["local_in_flight"] = {"id": "fix"}
     elif change == "review":
         env.rec["panel_critique"] = "new finding"
+    elif change == "deferred":
+        env.rec["panel_status"] = "local_unavailable"
     pr = PR()
     status, _ = env.run(pr)
     assert (status == 200 and len(pr.calls) == 1) if change == "none" else (status == 409 and not pr.calls)
