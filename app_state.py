@@ -21,6 +21,7 @@ import hashlib
 import json
 from datetime import datetime
 from config_store import _processed_lock, _update_processed, _read_processed_authority
+from config_store import read_autonomous_paused_at_startup
 
 # Persistence helpers, version lookup and circuit-breaker snapshots, all re-exported by
 # main (see the module docstring for why importing from main is safe here).
@@ -944,6 +945,8 @@ def _seed_merge_ledger(ledger, pr_reviews):
 
 # Settings and the processed-issue store as they were at startup; used to seed state.
 config_on_start = load_config()
+# Stop/Resume state as saved on disk. Read strictly here, before main.py starts the workers.
+paused_on_start = read_autonomous_paused_at_startup()
 processed_init = load_processed()
 
 # Statuses that count as "resolved". "resolved" = a human clicked Resolved
@@ -1080,7 +1083,7 @@ state = {
     "llm_circuit_breaker": _llm_cb_snapshot(),
     "provider_credit_cb": _provider_credit_cb_snapshot(),
     # Pause / blackout switches that stop scheduled work.
-    "paused": False,
+    "paused": paused_on_start,
     "blackout": False,
     # Per-chat streaming output and pending fix proposals.
     "chat_streams": {}, "chat_fix_proposals": {},

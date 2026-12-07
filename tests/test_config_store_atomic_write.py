@@ -41,9 +41,10 @@ def _load_ns():
     tree = ast.parse(src)
 
     want_funcs = {
-        "_atomic_write_json", "_read_persistent_config", "_remember_good_config",
+        "_atomic_write_json", "_read_persistent_config", "_read_config_file", "_remember_good_config",
         "_apply_config_defaults", "_config_view", "_save_config",
         "save_config", "load_config", "update_config",
+        "read_autonomous_paused_at_startup", "set_autonomous_paused",
         "ConfigUnreadableError", "ConfigConflictError",
         "save_processed", "load_processed",
         "_read_processed_file", "_validate_processed", "_read_processed_authority",
@@ -59,7 +60,7 @@ def _load_ns():
             for t in node.targets:
                 name = getattr(t, "id", "")
                 if name in ("CONFIG_DIR", "CONFIG_FILE", "STATE_FILE",
-                            "PR_REVIEWS_FILE", "UPDATE_STATE_FILE",
+                            "PR_REVIEWS_FILE", "UPDATE_STATE_FILE", "AUTONOMOUS_PAUSED_KEY",
                             "CHAT_CONFIG_DEFAULTS",
                             "_config_lock", "_processed_lock", "_last_good_config", "_unreadable_logged"):
                     segs.append(ast.get_source_segment(src, node))

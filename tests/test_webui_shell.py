@@ -101,6 +101,15 @@ def test_update_splash_covers_update_and_restart(monkeypatch, tmp_path):
     assert '"restarting": True' in routes_src and '"restarting": bool(updated)' in routes_src
 
 
+def test_pause_toggle_leaves_the_chip_alone_when_the_save_fails():
+    """A failed pause save (HTTP 500) must show the error toast, not flip the Stop/Resume chip."""
+    html = (Path(__file__).resolve().parents[1] / "templates" / "index.html").read_text()
+    body = html.split("async function togglePause()")[1].split("async function toggleBlackout")[0]
+    guard = body.index("if (!resp.ok) throw")
+    assert guard < body.index("resp.json()") < body.index("pause-btn")
+    assert "showToast('Failed to toggle pause state', 'error')" in body
+
+
 def test_hub_log_tracebacks_stay_with_their_entry(monkeypatch, tmp_path):
     import log_scan
     (tmp_path / "hub.log").write_text(
