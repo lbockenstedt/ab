@@ -752,12 +752,14 @@ def pr_override_snapshot(repo, number):
 def approve_pr_override(repo, number, *, head, fingerprint, actor, reason):
     """Persist a human override only for the unchanged review and head."""
     with _task_state_lock:
+        # Compare the complete reviewed snapshot while the record is locked.
         rec = (state.get("pr_reviews") or {}).get("%s#%s" % (repo, number))
         if (not rec or not head or rec.get("head") != head or rec.get("approved") or rec.get("merged")
                 or rec.get("closed") or rec.get("denied")
                 or _override_snapshot(rec)[1] != fingerprint):
             return False
         before = copy.deepcopy(rec)
+        # Store the decision and review together, rolling back a failed grant.
         rec["approved"] = True
         review, _ = _override_snapshot(rec)
         rec["human_override"] = {

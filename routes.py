@@ -661,7 +661,8 @@ async def toggle_blackout():
 @router.get("/api/pr-review/override-preview")
 async def pr_review_override_preview(repo: str, number: int):
     """Return the reviewed findings and identity for a human override."""
-    if load_config().get("pr_review_human_override_enabled") is not True:
+    config = await asyncio.to_thread(load_config)
+    if config.get("pr_review_human_override_enabled") is not True:
         raise HTTPException(403, "Human review overrides are disabled")
     preview = await asyncio.to_thread(pr_override_snapshot, repo, number)
     if not preview:
@@ -672,7 +673,8 @@ async def pr_review_override_preview(repo: str, number: int):
 @router.post("/api/pr-review/override")
 async def pr_review_override(request: Request):
     """Record an explicit, head-bound human override without merging the PR."""
-    config = load_config()
+    # Validate the explicit decision against the review shown to the operator.
+    config = await asyncio.to_thread(load_config)
     if config.get("pr_review_human_override_enabled") is not True:
         raise HTTPException(403, "Human review overrides are disabled")
     data = await request.json()
@@ -696,6 +698,7 @@ async def pr_review_override(request: Request):
     if not token:
         raise HTTPException(400, "No GitHub token configured")
 
+    # Record the request only if GitHub still has the reviewed inputs.
     def audit():
         """Record the request on the current GitHub PR before granting it."""
         import pr_panel_receipts
@@ -711,6 +714,7 @@ async def pr_review_override(request: Request):
             "```json\n%s\n```" % audit_data)
         return True
 
+    # Recheck the session, setting and review before persisting the grant.
     try:
         if not await asyncio.to_thread(audit):
             raise HTTPException(409, "The PR changed; refresh and review it again")
@@ -718,7 +722,8 @@ async def pr_review_override(request: Request):
         cookie = request.cookies.get(auth.SESSION_COOKIE) or ""
         if await asyncio.to_thread(auth.verify_session, cookie) != actor:
             raise HTTPException(401, "Session expired; sign in again")
-        if load_config().get("pr_review_human_override_enabled") is not True:
+        config = await asyncio.to_thread(load_config)
+        if config.get("pr_review_human_override_enabled") is not True:
             raise HTTPException(403, "Human review overrides are disabled")
         if not await asyncio.to_thread(approve_pr_override, repo, number, head=head,
                                        fingerprint=fingerprint, actor=actor, reason=reason):
