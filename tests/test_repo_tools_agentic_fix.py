@@ -115,6 +115,45 @@ def test_agentic_fix_loop_prose_nudge_is_bounded():
     assert calls[3][1] is None
 
 
+def test_tools_disabled_final_reply_keeps_new_file_fixes():
+    """The forced tools-disabled reply keeps the fixes map; the loop writes no files itself."""
+    root = _scratch("final_fixes")
+    (root / "app.py").write_text("def target():\n    return 'NEEDLE'\n", encoding="utf-8")
+    final = {"confidence": 0.95, "edits": [],
+             "fixes": {"tests/test_new.py": "def test_ok():\n    assert True\n"}}
+    calls = []
+
+    def fake_llm(messages, tools):
+        """Make one grep round, then return the fixes map once tools are disabled."""
+        calls.append((messages, tools))
+        if tools is None:
+            return {"text": json.dumps(final), "tool_calls": None}
+        return {"text": "", "tool_calls": [{
+            "id": "call_1",
+            "function": {"name": "grep", "arguments": json.dumps({"pattern": "NEEDLE", "path_glob": "*.py"})},
+        }]}
+
+    out = repo_tools.run_agentic_fix(
+        fake_llm,
+        [{"role": "system", "content": "Return JSON."}, {"role": "user", "content": "Add a test."}],
+        str(root),
+        max_iterations=1,
+    )
+
+    assert json.loads(out) == final
+    assert len(calls) == 2 and calls[1][1] is None
+    assert "fixes" in calls[1][0][0]["content"]
+    assert "fixes" in calls[1][0][-1]["content"]
+    assert not (root / "tests" / "test_new.py").exists()
+    assert (root / "app.py").read_text(encoding="utf-8") == "def target():\n    return 'NEEDLE'\n"
+
+
+def test_fix_loop_instructions_and_nudge_offer_fixes():
+    """The fix-loop instructions and prose nudge both keep the optional new-file fixes map."""
+    assert "fixes" in repo_tools._AGENTIC_FIX_INSTRUCTIONS
+    assert "fixes" in repo_tools._PROSE_NUDGE
+
+
 def _load_llm_ns():
     src = Path("llm_client.py").read_text(encoding="utf-8")
     tree = ast.parse(src)

@@ -3317,7 +3317,8 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
                             "Anchors that did not match: " + "; ".join(_misses)[:800])
                     elif _reason == "no_edits":
                         last_failure = ("The response contained no edits. Return at least one edit "
-                                        "object with \"file\", \"search\" and \"replace\".")
+                                        "object with \"file\", \"search\" and \"replace\", or the full "
+                                        "content of each NEW file under the optional \"fixes\" map.")
                     elif _reason == "empty":
                         last_failure = fix_failures.BARREN_EMPTY
                     elif _reason == "no_json":
