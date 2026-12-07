@@ -7,6 +7,16 @@ keywords: [ab, authentication, behaviors, commands, dashboard, get_logs, hub_age
 
 Autonomous bot, and an optional hub **agent** (not a spoke). Repo: `ab`. See [architecture-topology.md](architecture-topology.md).
 
+The opt-in **human review override** in Settings → PR Review & Verification
+shows the stored review (which may be truncated), requires confirmation and
+a reason, and records the request on the PR and the reviewed identity locally.
+Active or unresolved review/fix work must settle first; staged panel results
+are shown. A changed review revokes the grant, and disabling overrides prevents
+using an existing grant. Automatic remediation stops while a grant exists; a manual
+fix can still change the PR and revoke it. Merge is separate; GitHub checks and
+branch protections still apply. GitHub pins the head at merge, but cannot atomically pin PR title, body
+or base, so an external edit during the merge can escape the identity check.
+
 ## Role & module_type
 
 A standalone autonomous bot that polls GitHub repos for issues labeled `automated-fix`, generates code fixes via local/cloud LLMs, verifies (internal tests or external QA), iterates up to 3×, pushes to a branch (PR) or directly to main (trusted repos), and notifies an external infra API. It is **not a spoke** — it is a standalone FastAPI app (dashboard :443, HTTPS) that **optionally connects to the LM hub as a WebSocket agent** (`module_type = "agent"`) via `hub_agent.py`, so the hub can broadcast `SET_LOG_LEVEL` to it and it can call the hub (signed `HUB_REQUEST`) for aggregated logs and to trigger spoke self-updates.

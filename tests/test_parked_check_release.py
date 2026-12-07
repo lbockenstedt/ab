@@ -190,7 +190,7 @@ def test_a_transport_error_does_not_propagate():
 # Wiring: the release must be attempted BEFORE the refusal is written off
 # --------------------------------------------------------------------------
 def test_merge_pr_tries_the_release_before_recording_the_refusal():
-    body = _extract("merge_pr")
+    body = _extract("_merge_pr")
     assert "_expects_missing_check" in body, "merge_pr never checks for a parked check"
     assert "_release_parked_checks" in body, "merge_pr never releases the parked run"
     release = body.index("_release_parked_checks")
@@ -203,7 +203,7 @@ def test_a_released_pr_is_retryable():
     """Returning retryable=False would make pr_review record it as a permanent
     refusal and stay quiet -- the released check would report and nothing
     would ever merge it."""
-    body = _extract("merge_pr")
+    body = _extract("_merge_pr")
     seg = body[body.index("_release_parked_checks"):]
     seg = seg[:seg.index("merge_blocked_reason=why")]
     assert '"retryable": True' in seg
@@ -240,7 +240,7 @@ def test_workflow_release_step_approves_every_parked_run(wf):
 def test_missing_check_during_an_actions_outage_is_retryable():
     """Checks that never started (zero-job runs) must not be written off as a
     permanent refusal -- the merge has to retry once Actions recovers."""
-    body = _extract("merge_pr")
+    body = _extract("_merge_pr")
     seg = body[:body.index("merge_blocked_reason=why")]
     assert "infra_failed_runs" in seg
     assert '"infra": True' in seg

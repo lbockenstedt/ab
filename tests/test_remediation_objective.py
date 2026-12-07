@@ -18,6 +18,15 @@ def test_empty_record_does_not_remediate():
     assert reason == "no review record yet"
     assert deficit == 0.0
 
+
+def test_human_override_stops_automatic_remediation():
+    rec = {"panel_verdict": "Reject", "human_override": {"fingerprint": "review"}}
+    should, reason, deficit = should_remediate(rec, {})
+    assert not should and "override" in reason and deficit == 0.0
+    rec.pop("human_override")
+    assert should_remediate(rec, {})[0]
+
+
 def test_panel_unavailable_does_not_remediate():
     rec = {
         "panel_status": "queue_for_retry",

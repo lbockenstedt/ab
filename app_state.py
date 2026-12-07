@@ -17,6 +17,8 @@ from main. main re-exports config_store and llm_client names into its namespace
 import os
 import threading
 import copy
+import hashlib
+import json
 from datetime import datetime
 from config_store import _processed_lock, _update_processed, _read_processed_authority
 
@@ -662,6 +664,12 @@ def record_pr_review(repo, number, title, url, findings, head_sha, summary="", r
             receipts = prev.get("panel_receipts") or {}
             if receipts and not (_panel_final(review) and _panel_final(review2)):
                 new_rec["panel_receipts"] = receipts
+            override = prev.get("human_override")
+            if override:
+                if override.get("fingerprint") == _override_snapshot(new_rec)[1]:
+                    new_rec["human_override"] = override
+                else:
+                    new_rec["approved"] = False
             _stamp_pr_state(new_rec, prev)
             try:
                 state["pr_reviews"][key] = new_rec
@@ -714,10 +722,71 @@ def pr_approval_snapshot(repo, number):
     """Read the reviewed head and approval together under the review lock."""
     with _task_state_lock:
         rec = (state.get("pr_reviews") or {}).get("%s#%s" % (repo, number)) or {}
-        return {"head": rec.get("head"), "approved": bool(rec.get("approved"))}
+        override = rec.get("human_override") or {}
+        return {"head": rec.get("head"), "approved": bool(rec.get("approved")),
+                "override_present": bool(override),
+                "override_identity": (override.get("review") or {}).get("review_identity"),
+                "override_fingerprint": override.get("fingerprint")}
 
 
-def mark_pr_approved(repo, number, approved=True, *, expected_head=_UNSPECIFIED_HEAD):
+def _override_snapshot(rec):
+    """Capture the review a human is asked to override."""
+    keys = ("head", "review_identity", "items", "findings",
+            "panel_verdict", "panel_confidence", "panel_status", "panel_critique",
+            "panel2_verdict", "panel2_confidence", "panel2_status", "panel2_critique")
+    snapshot = {key: copy.deepcopy(rec.get(key)) for key in keys}
+    receipts = rec.get("panel_receipts") or {}
+    snapshot["staged_panels"] = {
+        panel: {key: result.get(key) for key in ("verdict", "confidence", "critique", "status")}
+        for panel, entry in receipts.items()
+        if isinstance(entry, dict) and isinstance((result := entry.get("result")), dict)
+    }
+    receipt_json = json.dumps(receipts, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    snapshot["staged_fingerprint"] = hashlib.sha256(receipt_json.encode()).hexdigest()
+    encoded = json.dumps(snapshot, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return snapshot, hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def pr_override_snapshot(repo, number):
+    """Return a review and its fingerprint under the state lock."""
+    with _task_state_lock:
+        rec = (state.get("pr_reviews") or {}).get("%s#%s" % (repo, number))
+        if (not rec or not rec.get("head") or rec.get("approved") or rec.get("merged")
+                or rec.get("closed") or rec.get("denied")):
+            return None
+        snapshot, fingerprint = _override_snapshot(rec)
+        return {"review": snapshot, "fingerprint": fingerprint}
+
+
+def approve_pr_override(repo, number, *, head, fingerprint, actor, reason):
+    """Persist a human override only for the unchanged review and head."""
+    with _task_state_lock:
+        # Compare the complete reviewed snapshot while the record is locked.
+        rec = (state.get("pr_reviews") or {}).get("%s#%s" % (repo, number))
+        if (not rec or not head or rec.get("head") != head or rec.get("approved") or rec.get("merged")
+                or rec.get("closed") or rec.get("denied")
+                or _override_snapshot(rec)[1] != fingerprint):
+            return False
+        before = copy.deepcopy(rec)
+        # Store the decision and review together, rolling back a failed grant.
+        rec["approved"] = True
+        review, _ = _override_snapshot(rec)
+        rec["human_override"] = {
+            "head": head, "fingerprint": fingerprint, "actor": actor,
+            "reason": reason, "review": review, "at": datetime.utcnow().isoformat() + "Z",
+        }
+        _stamp_pr_state(rec, before)
+        try:
+            save_pr_reviews(state["pr_reviews"])
+        except Exception as exc:
+            rec.clear()
+            rec.update(before)
+            raise ReviewPersistenceError("Could not save human override") from exc
+        return True
+
+
+def mark_pr_approved(repo, number, approved=True, *, expected_head=_UNSPECIFIED_HEAD,
+                     expected_override=_UNSPECIFIED_HEAD):
     """Compare-and-set approval for a reviewed head; unconditional revoke remains supported."""
     try:
         with _task_state_lock:
@@ -730,9 +799,15 @@ def mark_pr_approved(repo, number, approved=True, *, expected_head=_UNSPECIFIED_
                 return False
             if expected_head is not _UNSPECIFIED_HEAD and rec.get("head") != expected_head:
                 return False
+            if approved and rec.get("human_override"):
+                return False
+            if (expected_override is not _UNSPECIFIED_HEAD
+                    and (rec.get("human_override") or {}).get("fingerprint") != expected_override):
+                return False
             before = dict(rec)
             try:
                 rec["approved"] = bool(approved)
+                rec.pop("human_override", None)
                 _stamp_pr_state(rec, before)
                 try:
                     save_pr_reviews(state["pr_reviews"])
