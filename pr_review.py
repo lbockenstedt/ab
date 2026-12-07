@@ -2888,7 +2888,8 @@ def _rework_brief(rounds):
     return "\n".join(out)
 
 
-def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_model_out=None, rework=False):
+def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_model_out=None, rework=False,
+               automatic=False):
     """Entry point for the UI's per-PR "Fix" button (routes.py
     /api/pr-review/fix) — the ONLY way this ever runs; AppBuilder never applies a
     PR fix on its own. A human clicks Fix, and this:
@@ -2913,6 +2914,7 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
          the fix right away.
 
     ``rework``: one consolidated rework of the code (see _rework_brief).
+    ``automatic``: refuse a human override after acquiring the shared fix claim.
 
     Returns (True, message) on a pushed fix, (False, message) on any refusal/
     rejection (surfaced to the UI, not an error). Raises only on setup failure
@@ -2948,6 +2950,7 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
     used_model_out.pop("local_dispatch_status", None)
     used_model_out.pop("local_dispatch_head", None)
     used_model_out.pop("local_admission_blocked", None)
+    used_model_out.pop("override_admission_blocked", None)
     marker = _FixMarker(repo_full_name, number, used_model_out)
     try:
         # A description-level objection cannot be answered by editing files, so
@@ -2955,6 +2958,9 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
         # the loop below spends its whole budget producing code edits that cannot
         # possibly address the finding, and the PR stalls with attempts exhausted.
         _rec = (state.get("pr_reviews") or {}).get("%s#%s" % (repo_full_name, number)) or {}
+        if automatic and _rec.get("human_override"):
+            used_model_out["override_admission_blocked"] = True
+            return False, "human review override awaits a separate merge"
         if not rework and _panel_objects_to_description(_rec.get("panel_critique") or ""):
             try:
                 # The claim is already held: use the locked variant, never fix_pr_description.
