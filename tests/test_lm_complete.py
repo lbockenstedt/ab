@@ -7,6 +7,9 @@ import types
 from pathlib import Path
 from unittest.mock import patch
 
+import json
+
+import pytest
 
 def _load(client):
     """Exec lm_complete and its map from llm_client.py with a fake hub client."""
@@ -19,6 +22,7 @@ def _load(client):
     workers = types.ModuleType("workers")
     workers._get_hub_agent_client = lambda: client
     ns = {"logger": types.SimpleNamespace(info=lambda *a, **k: None),
+          "config_store": types.SimpleNamespace(ProcessedStoreError=type("ProcessedStoreError", (Exception,), {})),
           "threading": threading,
           "time": types.SimpleNamespace(monotonic=_time.monotonic, sleep=lambda s: None)}
     exec("\n".join(segs), ns)
@@ -45,6 +49,89 @@ def test_success_uses_mapped_task_and_joins_system_prompt():
     client = _Client({"status": "SUCCESS", "text": " [] "})
     assert _load(client)[0]("identify_files", "p", "sys", {}) == " [] "
     assert client.sent == [("LLM_COMPLETE", {"task": "scout", "prompt": "sys\n\np"})]
+
+
+def test_json_format_is_forwarded_without_trimming_structured_input():
+    """Plain callers keep their payload; tool conversations explicitly request JSON."""
+    client = _Client({"status": "SUCCESS", "text": '{"edits":[]}'})
+    run, _ = _load(client)
+    assert run("fix", '{"conversation":[]}', "sys", {}, response_format="json") == '{"edits":[]}'
+    assert client.sent == [("LLM_COMPLETE", {
+        "task": "coding", "prompt": 'sys\n\n{"conversation":[]}', "format": "json",
+    })]
+    with pytest.raises(ValueError, match="prompt budget"):
+        run("fix", "x" * 160001, "sys", {}, response_format="json")
+    assert len(client.sent) == 1
+
+
+def test_fix_checkout_drives_local_tools_and_no_shell(tmp_path):
+    """Production lm_complete, not just the adapter, completes a two-turn read."""
+    (tmp_path / "app.py").write_text("VALUE = 42\n")
+
+    class Client(_Client):
+        """Feed one read call, then inspect its result before replying."""
+
+        def request_sync(self, kind, data, **kwargs):
+            """Record each JSON-only local inference turn."""
+            self.sent.append((kind, data))
+            assert data["format"] == "json"
+            assert data["task"] == "coding"
+            assert "repository agent" in data["prompt"]
+            if len(self.sent) == 1:
+                return {"status": "SUCCESS", "text": json.dumps({"tool_calls": [{
+                    "function": {"name": "read_file", "arguments": {"path": "app.py"}},
+                }]})}
+            assert "VALUE = 42" in data["prompt"]
+            return {"status": "SUCCESS", "text": '{"edits":[]}'}
+
+    client = Client(None)
+    run, _ = _load(client)
+    assert json.loads(run("fix", "inspect the value", "sys", {},
+                          repo_checkout_path=str(tmp_path))) == {"edits": []}
+    assert len(client.sent) == 2
+
+
+@pytest.mark.parametrize("code", [
+    "no_capacity", "no_hub", "request_running", "request_status_unavailable",
+    "dispatch_outcome_unknown", "invalid_response"])
+@pytest.mark.parametrize("after_read", [False, True])
+def test_failed_tool_turn_never_replays_or_falls_through(tmp_path, code, after_read):
+    """Queue capacity and preserve uncertain dispatch even when ordinary fallback is on."""
+    class Client(_Client):
+        """Optionally fail after a completed repository read."""
+
+        def request_sync(self, kind, data, **kwargs):
+            """Record turns without running any unknown work again."""
+            if after_read and not self.sent:
+                self.sent.append((kind, data))
+                return {"status": "SUCCESS", "text": json.dumps({"tool_calls": [{
+                    "function": {"name": "list_dir", "arguments": {"path": "."}},
+                }]})}
+            return super().request_sync(kind, data, **kwargs)
+
+    client = Client({"status": "ERROR", "code": code})
+    run, ns = _load(client)
+    sleeps = []
+    ns["time"].sleep = sleeps.append
+    expected = (ns["LmPoolDeferred"] if code in (
+                    "no_capacity", "no_hub", "request_running", "request_status_unavailable")
+                else ns["LmPoolDispatchUnknown"] if code == "dispatch_outcome_unknown"
+                else ns["LmPoolUnavailable"])
+    with pytest.raises(expected):
+        run("fix", "inspect", "", {"lm_pool_only": False}, repo_checkout_path=str(tmp_path))
+    assert len(client.sent) == (2 if after_read else 1)
+    assert sleeps == []
+
+
+def test_local_tools_can_be_disabled_and_task_mapping_still_applies(tmp_path):
+    """The rollback switch preserves prompt-only behavior, not cloud fallback."""
+    client = _Client({"status": "SUCCESS", "text": "ordinary reply"})
+    run, _ = _load(client)
+    assert run("fix", "p", "s", {"LM_REPO_TOOLS": False},
+               repo_checkout_path=str(tmp_path)) == "ordinary reply"
+    assert client.sent == [("LLM_COMPLETE", {"task": "coding", "prompt": "s\n\np"})]
+    assert run("fix", "p", "s", {"lm_llm_tasks": {}}, repo_checkout_path=str(tmp_path)) is None
+    assert len(client.sent) == 1
 
 
 def test_completion_diagnostics_are_safe_and_handle_old_peers():

@@ -62,6 +62,7 @@ def _load_apply_ai_fix(call_llm_stub, llm_client_stub):
         "logger": _NoLog(),
         "call_llm": call_llm_stub,
         "llm_client": llm_client_stub,
+        "ProcessedStoreError": type("ProcessedStoreError", (Exception,), {}),
         # The fix-model floor (only allowlisted models may WRITE code) is applied
         # inside apply_ai_fix. This harness is about escalation passthrough, not
         # model policy, so it stays a no-op here -- test_fix_model_floor owns the

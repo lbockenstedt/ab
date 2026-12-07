@@ -355,6 +355,7 @@ def test_issue_retry_remembers_frontier_builder(monkeypatch, provider, expected)
                                  get_issue=lambda _: issue)
     fake_git = types.SimpleNamespace(reset=lambda *a: None, clean=lambda *a: None)
     cloned = types.SimpleNamespace(
+        head=types.SimpleNamespace(commit=types.SimpleNamespace(hexsha="a" * 40)),
         git=fake_git, remotes=types.SimpleNamespace(origin=types.SimpleNamespace(set_url=lambda *_: None)),
         config_writer=lambda: contextlib.nullcontext(types.SimpleNamespace(set_value=lambda *a: None)))
     monkeypatch.setattr(fix_engine, "_claim_issue", lambda *_: True)
@@ -612,7 +613,7 @@ def test_feature_guardrails_do_not_treat_local_wait_as_rejection(monkeypatch, st
         calls.append(status) or {"status": status, "reason": status}))
     monkeypatch.setattr(feature_build, "prepare_environment", lambda *_: pytest.fail("unexpected tests"))
     assert feature_build._run_guardrails(".", repo, "o/r", issue, "o/r:1", {}, None) == (
-        False, "review_unavailable", status, None)
+        False, status if status in ("awaiting_local", "dispatch_outcome_unknown") else "review_unavailable", status, None)
     assert calls == [status]
 
 
@@ -626,6 +627,7 @@ def test_issue_capacity_wait_preserves_fix_and_resumes_review(monkeypatch):
     repo = types.SimpleNamespace(clone_url="https://example.invalid/repo", get_issue=lambda _: issue)
     fake_git = types.SimpleNamespace(reset=lambda *a: None, clean=lambda *a: None)
     cloned = types.SimpleNamespace(
+        head=types.SimpleNamespace(commit=types.SimpleNamespace(hexsha="a" * 40)),
         git=fake_git, remotes=types.SimpleNamespace(origin=types.SimpleNamespace(set_url=lambda *_: None)),
         config_writer=lambda: contextlib.nullcontext(types.SimpleNamespace(set_value=lambda *a: None)))
     records = {"o/r:1": {"status": "failed", "auto_retries": 1, "_auto_retry_in_flight": True}}
@@ -792,6 +794,7 @@ def _run_issue_with_fake_pool(monkeypatch, records, issue, apply_fn=None, review
     repo = types.SimpleNamespace(clone_url="https://example.invalid/repo", get_issue=lambda _: issue)
     fake_git = types.SimpleNamespace(reset=lambda *a: None, clean=lambda *a: None)
     cloned = types.SimpleNamespace(
+        head=types.SimpleNamespace(commit=types.SimpleNamespace(hexsha="a" * 40)),
         git=fake_git, remotes=types.SimpleNamespace(origin=types.SimpleNamespace(set_url=lambda *_: None)),
         config_writer=lambda: contextlib.nullcontext(types.SimpleNamespace(set_value=lambda *a: None)))
 
@@ -825,7 +828,7 @@ def _run_issue_with_fake_pool(monkeypatch, records, issue, apply_fn=None, review
 
 
 @pytest.mark.parametrize("code", ["not_configured", "error", "empty"])
-def test_plain_pool_failure_retries_to_the_cloud_ok_final_attempt(monkeypatch, code):
+def test_plain_pool_failure_does_not_authorize_cloud(monkeypatch, code):
     import main  # noqa: F401  (import order: main before llm_client avoids a cycle)
     import llm_client
     records = {"o/r:1": {"status": "failed", "auto_retries": 0}}
@@ -839,9 +842,28 @@ def test_plain_pool_failure_retries_to_the_cloud_ok_final_attempt(monkeypatch, c
         raise RuntimeError("cloud final attempt failed")
 
     _run_issue_with_fake_pool(monkeypatch, records, _hold_issue(), generate)
-    # Plain pool failures never escape; the bounded loop reaches the cloud_ok attempt.
-    assert attempts == [(False, True), (False, True), (True, True)]
+    # Infrastructure failures are not completed, stagnant coding attempts.
+    assert attempts == [(False, True)] * 3
     assert records["o/r:1"]["status"] not in ("awaiting_local", "awaiting_human")
+
+
+def test_issue_cloud_coding_requires_two_completed_stagnant_failures(monkeypatch):
+    """The actual issue loop authorizes cloud from review evidence, not its final-attempt index."""
+    records = {"o/r:1": {"status": "failed", "auto_retries": 0}}
+    flags = []
+
+    def generate(*args, **kwargs):
+        """Produce two locally rejected candidates, then observe the authorized alternate."""
+        flags.append(kwargs["cloud_ok"])
+        if kwargs["cloud_ok"]:
+            raise RuntimeError("stop before external publication")
+        kwargs["used_model_out"].update(provider="lm", key=("lm_pool", "", "coding"))
+        return "{}"
+
+    _run_issue_with_fake_pool(monkeypatch, records, _hold_issue(), generate,
+                              review=lambda *a, **k: {"verdict": "Reject", "confidence": 0.95,
+                                                     "critique": "same concrete failure"})
+    assert flags == [False, False, True]
 
 
 @pytest.mark.parametrize("error,status,notified", [
@@ -951,20 +973,15 @@ def test_human_hold_label_creation_does_not_log_secrets(monkeypatch):
 
 
 @pytest.mark.parametrize("code", ["not_configured", "error", "empty"])
-def test_real_fix_path_reaches_native_cloud_attempt_after_pool_misses(monkeypatch, code):
-    """Integration: the real apply_ai_fix and process_single_issue; only the hub edge is stubbed.
-
-    Two local hub attempts fail (lm_pool_wait_s=0, so each miss raises at once),
-    then the cloud_ok final attempt skips the pool and reaches the native call_llm
-    with the real checkout directory.
-    """
+def test_real_fix_path_does_not_spend_cloud_on_pool_misses(monkeypatch, code):
+    """The real generation loop never treats pool transport/config failures as stagnation."""
     import main  # noqa: F401  (import order: main before llm_client avoids a cycle)
     import llm_client
     import fix_engine
     records = {"o/r:1": {"status": "failed", "auto_retries": 0}}
     hub_calls, native_calls = [], []
 
-    def hub(task, prompt):
+    def hub(task, prompt, **kwargs):
         """Fake hub edge: every local request misses in the parametrised way."""
         hub_calls.append(task)
         if code == "empty":
@@ -983,11 +1000,8 @@ def test_real_fix_path_reaches_native_cloud_attempt_after_pool_misses(monkeypatc
     monkeypatch.setattr(fix_engine, "call_llm", native)
     config = {"GITHUB_TOKEN": "test", "lm_pool_wait_s": 0}
     _run_issue_with_fake_pool(monkeypatch, records, _hold_issue(), config=config)
-    assert len(hub_calls) == 2
-    assert len(native_calls) == 1
-    call = native_calls[0]
-    assert call["lm_task"] == "fix" and call["enable_native_tools"] is True
-    assert call["checkout_is_dir"] is True
+    assert len(hub_calls) == 3
+    assert native_calls == []
     assert records["o/r:1"]["status"] not in ("awaiting_local", "awaiting_human")
 
 
@@ -1061,6 +1075,7 @@ def test_landed_fix_precheck_signal_holds_without_fix_generation(monkeypatch, tm
                                   add_to_labels=lambda *_: None, get_comments=lambda: [])
     repo = types.SimpleNamespace(clone_url="https://example.invalid/repo", get_issue=lambda _: issue)
     cloned = types.SimpleNamespace(
+        head=types.SimpleNamespace(commit=types.SimpleNamespace(hexsha="a" * 40)),
         git=types.SimpleNamespace(reset=lambda *a: None, clean=lambda *a: None),
         working_dir=str(tmp_path),
         remotes=types.SimpleNamespace(origin=types.SimpleNamespace(set_url=lambda *_: None)),

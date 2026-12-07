@@ -76,6 +76,12 @@ def _load_ns():
     }]}
 
     class _FakeLlmClient:
+        class LmPoolDeferred(RuntimeError):
+            pass
+
+        class LmPoolDispatchUnknown(RuntimeError):
+            pass
+
         def _enumerate_candidates(self, config):
             return list(_candidates_holder["candidates"])
         def get_llm_perf_snapshot(self):
@@ -576,7 +582,9 @@ def main():
                 and rec["guardrail_rounds"][0]["gate"] == "syntax")
 
     # reviewers unavailable -> flagged (not the code's fault), no correction turns
-    for status in ("queue_for_retry", "awaiting_local", "dispatch_outcome_unknown", "local_unavailable"):
+    # Capacity/unknown receipt cases need real checkpoint git semantics and live
+    # in test_autonomy_recovery.py instead of this legacy fake-git self-test.
+    for status in ("queue_for_retry", "local_unavailable"):
         _reset_guard(review=[{"status": status, "reason": status}])
         (ok_result, _), issue, repo, frg, rec = _run(25)
         ok &= _check(f"{status} -> flagged review_unavailable, no PR, no correction or review replay",
@@ -600,5 +608,10 @@ def main():
 
 
 if __name__ == "__main__":
+    from unittest.mock import patch
     print("Running feature_build orchestration self-test...")
-    sys.exit(main())
+    # This legacy harness uses nonlocal builders and must not boot appliance state.
+    # Real local receipts and checkpoint recovery are tested in test_autonomy_recovery.
+    with patch.dict(sys.modules, {"local_requests": SimpleNamespace(
+            pending=lambda _: {}, ReceiptScope=str, retire_completed=lambda _: None)}):
+        sys.exit(main())
