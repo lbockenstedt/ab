@@ -253,11 +253,23 @@ def _eviction_protected(rec):
     """
     if rec.get("local_hold") or rec.get("local_in_flight"):
         return True
+    # A staged panel aggregate holds raw results whose journal IDs may be consumed already.
+    if rec.get("panel_receipts"):
+        return True
     return any(rec.get(f) in _EVICTION_PROTECTED_STATUSES for f in _EVICTION_PROTECTED_FIELDS)
 
 
+# Panel statuses that mean "not finished yet": their checkpoints must survive.
+_TRANSIENT_PANEL_STATUSES = ("awaiting_local", "dispatch_outcome_unknown", "local_unavailable", "queue_for_retry")
+
+
+def _panel_final(review):
+    """True when a panel result is terminal (a verdict, a skip or no panel at all)."""
+    return not (isinstance(review, dict) and review.get("status") in _TRANSIENT_PANEL_STATUSES)
+
+
 def record_pr_review(repo, number, title, url, findings, head_sha, summary="", review=None, review2=None,
-                     base_ref="", head_ref="", config=None):
+                     base_ref="", head_ref="", config=None, strict=False, *, review_identity=None):
     """Persist a PR pre-review result so the UI can list/filter 'PRs Reviewed'.
     Bounded to the most recent _PR_REVIEWS_MAX. findings = list of {level,...} dicts.
 
@@ -269,7 +281,17 @@ def record_pr_review(repo, number, title, url, findings, head_sha, summary="", r
     without re-reading the comment.
 
     ``config`` supplies the pr_remediate_min_gain progress margin (default when
-    None); see review_progress."""
+    None); see review_progress.
+
+    ``strict`` (default False, the legacy best-effort contract): when True, a failed
+    save restores the previous records in memory and raises ReviewPersistenceError,
+    so no unsaved verdict can be published or acted on.
+
+    ``review_identity`` (keyword-only, default None): the pr_panel_receipts identity
+    of the inputs this review ran on (head, title, body, base sha/ref). Persisted on
+    the record. When given, a per-panel retry count only carries over if the stored
+    identity matches, so a changed input starts a fresh retry budget. None (legacy
+    callers) keeps the head-only carry."""
     # The shared progress rule; imported here so this function stays loadable on its own.
     import review_progress
     # state is the module-level dict; we mutate it in place.
@@ -386,16 +408,23 @@ def record_pr_review(repo, number, title, url, findings, head_sha, summary="", r
 
     # Records are keyed "owner/repo#number".
     key = "%s#%s" % (repo, number)
-    # Update under the lock; any failure is logged instead of raised.
+    # Update under the lock; any failure is logged instead of raised (strict: raised).
+    before = None
     try:
         with _task_state_lock:
+            # Snapshot the mapping first, so a strict save failure can restore memory exactly.
+            before = dict(state["pr_reviews"])
             # The previous record (if any) supplies fields that must survive a re-scan.
             prev = state["pr_reviews"].get(key) or {}
             # Per-panel "panel unavailable" retries at this head; any pass where
-            # neither panel queued resets both.
+            # neither panel queued resets both. An identity-aware caller also resets
+            # them when the stored review identity differs (title/body/base changed,
+            # or a legacy record with no identity), so each new input gets its own budget.
             retry_counts = [0, 0]
             if panel_status == "queue_for_retry" or panel2_status == "queue_for_retry":
-                if prev.get("head") == head_sha:
+                same_input = (review_identity is None
+                              or prev.get("review_identity") == review_identity)
+                if prev.get("head") == head_sha and same_input:
                     retry_counts = [int(c or 0) for c in (prev.get("queue_retry_counts") or [0, 0])]
                 retry_counts = [retry_counts[0] + (panel_status == "queue_for_retry"),
                                 retry_counts[1] + (panel2_status == "queue_for_retry")]
@@ -439,12 +468,15 @@ def record_pr_review(repo, number, title, url, findings, head_sha, summary="", r
             if not (isinstance(rework_deferred, dict) and rework_deferred.get("head") == head_sha):
                 rework_deferred = None
             # Rebuild the record from this scan plus the carried-over sticky fields.
-            state["pr_reviews"][key] = {
+            new_rec = {
                 "repo": repo,
                 "number": number,
                 "title": (title or "")[:120],
                 "url": url,
                 "head": head_sha,
+                # pr_panel_receipts identity of the inputs reviewed (see the
+                # docstring); "" for legacy callers and records written before it existed.
+                "review_identity": review_identity or "",
                 # Which branch this PR would land on (and from where). In a
                 # dev -> qa -> main chain the target is the most important fact
                 # about a PR, and the list previously showed only "repo #N" —
@@ -625,24 +657,41 @@ def record_pr_review(repo, number, title, url, findings, head_sha, summary="", r
                 "denied": False,
                 "reviewed_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             }
-            _stamp_pr_state(state["pr_reviews"][key], prev)
-            # Never evict unresolved dispatches: their markers prevent replay, and
-            # their statuses carry the retry or the unknown-outcome state.
-            extra = len(state["pr_reviews"]) - _PR_REVIEWS_MAX
-            if extra > 0:
-                removable = [k for k, rec in state["pr_reviews"].items()
-                             if not _eviction_protected(rec)]
-                for k in removable[:extra]:
-                    state["pr_reviews"].pop(k, None)
-                # Fail safe: if protected records alone exceed the cap, keep them
-                # all rather than drop unresolved state. The list stays over cap.
-                if len(state["pr_reviews"]) > _PR_REVIEWS_MAX:
-                    logger.warning(f"pr_reviews holds {len(state['pr_reviews'])} protected "
-                                   f"records, above the cap of {_PR_REVIEWS_MAX}; none evicted")
-            save_pr_reviews(state["pr_reviews"])
-    # Persisting a review is best-effort; log and carry on.
+            # Panel checkpoints (pr_panel_receipts) survive while either panel is unfinished; once
+            # both panels are terminal, the durable record holds the outcome and they are dropped.
+            receipts = prev.get("panel_receipts") or {}
+            if receipts and not (_panel_final(review) and _panel_final(review2)):
+                new_rec["panel_receipts"] = receipts
+            _stamp_pr_state(new_rec, prev)
+            try:
+                state["pr_reviews"][key] = new_rec
+                # Never evict unresolved dispatches: their markers prevent replay, and
+                # their statuses carry the retry or the unknown-outcome state.
+                extra = len(state["pr_reviews"]) - _PR_REVIEWS_MAX
+                if extra > 0:
+                    removable = [k for k, rec in state["pr_reviews"].items()
+                                 if not _eviction_protected(rec)]
+                    for k in removable[:extra]:
+                        state["pr_reviews"].pop(k, None)
+                    # Fail safe: if protected records alone exceed the cap, keep them
+                    # all rather than drop unresolved state. The list stays over cap.
+                    if len(state["pr_reviews"]) > _PR_REVIEWS_MAX:
+                        logger.warning(f"pr_reviews holds {len(state['pr_reviews'])} protected "
+                                       f"records, above the cap of {_PR_REVIEWS_MAX}; none evicted")
+                save_pr_reviews(state["pr_reviews"])
+            except Exception:
+                # Strict: roll back INSIDE this same critical section, so no unsaved approval is
+                # ever visible to another thread and no other PR's durable write is erased.
+                if strict:
+                    state["pr_reviews"].clear()
+                    state["pr_reviews"].update(before)
+                raise
+    # Persisting a review is best-effort for legacy callers; log and carry on.
     except Exception as e:
-        logger.error(f"record_pr_review failed for {repo}#{number}: {e}")
+        if not strict:
+            logger.error(f"record_pr_review failed for {repo}#{number}: {e}")
+            return
+        raise ReviewPersistenceError("Could not save PR review for %s#%s" % (repo, number)) from e
 
 
 def _stamp_pr_state(rec, prev):

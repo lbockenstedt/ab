@@ -45,7 +45,7 @@ def pr_env():
     # _panel_dissent_stats is extracted because record_pr_review calls it directly
     # to compute reviewer dissent and rating aggregates.
     src = _extract("app_state.py",
-                   {"record_pr_review", "_panel_dissent_stats", "update_pr_review"})
+                   {"record_pr_review", "_panel_dissent_stats", "_stamp_pr_state", "update_pr_review"})
     state = {"pr_reviews": {}}
     ns = {
         "state": state,
