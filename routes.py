@@ -8,8 +8,8 @@ from dotenv import load_dotenv
 from fastapi import Request, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from github import Github
-from app_state import (ReviewPersistenceError, activity_feed_items, mark_pr_approved,
-                       pr_approval_snapshot, update_pr_review)
+from app_state import (ReviewPersistenceError, activity_feed_items, approve_pr_override,
+                       mark_pr_approved, pr_approval_snapshot, pr_override_snapshot, update_pr_review)
 from pr_actions import approve_pr, merge_pr
 from branch_policy import parse_names as parse_branch_names
 from fix_engine import _claim_issues, _release_issues
@@ -658,6 +658,82 @@ async def toggle_blackout():
     return {"status": "success", "blackout": state["blackout"]}
 
 
+@router.get("/api/pr-review/override-preview")
+async def pr_review_override_preview(repo: str, number: int):
+    """Return the reviewed findings and identity for a human override."""
+    if load_config().get("pr_review_human_override_enabled") is not True:
+        raise HTTPException(403, "Human review overrides are disabled")
+    preview = await asyncio.to_thread(pr_override_snapshot, repo, number)
+    if not preview:
+        raise HTTPException(409, "No current review is available to override")
+    return preview
+
+
+@router.post("/api/pr-review/override")
+async def pr_review_override(request: Request):
+    """Record an explicit, head-bound human override without merging the PR."""
+    config = load_config()
+    if config.get("pr_review_human_override_enabled") is not True:
+        raise HTTPException(403, "Human review overrides are disabled")
+    data = await request.json()
+    if not isinstance(data, dict):
+        raise HTTPException(400, "Invalid override request")
+    repo, head = data.get("repo"), data.get("head")
+    fingerprint, reason = data.get("fingerprint"), data.get("reason")
+    actor = getattr(request.state, "user", None)
+    if (not isinstance(repo, str) or not repo.strip()
+            or not isinstance(data.get("number"), int) or isinstance(data.get("number"), bool)
+            or data["number"] <= 0 or not isinstance(head, str) or not head
+            or not isinstance(fingerprint, str) or not re.fullmatch(r"[a-f0-9]{64}", fingerprint)
+            or not isinstance(reason, str) or not reason.strip() or len(reason) > 2000
+            or not isinstance(actor, str) or not actor or data.get("confirmed") is not True):
+        raise HTTPException(400, "A reviewed head, confirmation and reason are required")
+    number, repo, reason = data["number"], repo.strip(), reason.strip()
+    preview = await asyncio.to_thread(pr_override_snapshot, repo, number)
+    if not preview or preview["fingerprint"] != fingerprint or preview["review"]["head"] != head:
+        raise HTTPException(409, "The review changed; refresh and review it again")
+    token = config.get("GITHUB_TOKEN") or os.getenv("GITHUB_TOKEN", "")
+    if not token:
+        raise HTTPException(400, "No GitHub token configured")
+
+    def audit():
+        """Record the request on the current GitHub PR before granting it."""
+        import pr_panel_receipts
+        pr = Github(token).get_repo(repo).get_pull(number)
+        identity = preview["review"].get("review_identity")
+        if (getattr(getattr(pr, "head", None), "sha", None) != head or pr.state != "open" or pr.merged
+                or not identity or pr_panel_receipts.identity(pr, head) != identity):
+            return False
+        audit_data = json.dumps({"head": head, "operator": actor, "reason": reason,
+                                 "review_fingerprint": fingerprint}, ensure_ascii=True).replace("`", "\\u0060")
+        pr.create_issue_comment(
+            "Human review override requested via AppBuilder (not a merge or automated approval):\n\n"
+            "```json\n%s\n```" % audit_data)
+        return True
+
+    try:
+        if not await asyncio.to_thread(audit):
+            raise HTTPException(409, "The PR changed; refresh and review it again")
+        import auth
+        cookie = request.cookies.get(auth.SESSION_COOKIE) or ""
+        if await asyncio.to_thread(auth.verify_session, cookie) != actor:
+            raise HTTPException(401, "Session expired; sign in again")
+        if load_config().get("pr_review_human_override_enabled") is not True:
+            raise HTTPException(403, "Human review overrides are disabled")
+        if not await asyncio.to_thread(approve_pr_override, repo, number, head=head,
+                                       fingerprint=fingerprint, actor=actor, reason=reason):
+            raise HTTPException(409, "The review changed; refresh and review it again")
+    except ReviewPersistenceError as exc:
+        raise HTTPException(503, "Override could not be saved") from exc
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("pr_review: override audit failed for %s #%s", repo, number)
+        raise HTTPException(502, "Could not record override on GitHub") from exc
+    logger.info("pr_review: human override recorded for %s #%s by %s", repo, number, actor)
+    return {"status": "success", "message": "Override recorded. Merge separately."}
+
+
 @router.post("/api/pr-review/approve")
 async def pr_review_approve(request: Request):
     """Human 'Approve' for a pre-reviewed PR (from the PRs Reviewed list). Adds a
@@ -1219,6 +1295,7 @@ async def dashboard(request: Request):
         "state": {**state, "processed": recent_processed},
         "sorted_pr_reviews": pr_items,
         "claude_enabled": claude_enabled,
+        "human_review_override_enabled": config.get("pr_review_human_override_enabled", False),
         "mission": mission if config.get("dashboard_mission_control", True) or history else None,
         "working": mission,
     })
@@ -2836,6 +2913,7 @@ async def settings_page(request: Request):
     config.setdefault("dismiss_no_code_change", True)
     # PR pre-review defaults OFF (opt-in); display-only default so the checkbox renders.
     config.setdefault("pr_review_enabled", False)
+    config.setdefault("pr_review_human_override_enabled", False)
     config.setdefault("pr_review_lm_summary_repos", [])
     # Skeptical reviewer panel on PR pre-review (advisory) — OFF (opt-in sub-option).
     config.setdefault("pr_review_llm_enabled", False)
@@ -3526,6 +3604,8 @@ async def save_settings(request: Request):
             config_data["llm_proxy_api_key"] = _pk.strip()
     # PR pre-review toggle (default OFF): comment parity/drift findings on open PRs.
     config_data["pr_review_enabled"] = data.get("pr_review_enabled") == "on"
+    if "pr_review_human_override_present" in data:
+        config_data["pr_review_human_override_enabled"] = data.get("pr_review_human_override_enabled") == "on"
     # Advisory skeptical-panel sub-option (unifies PR review with the AI-fix reviewer).
     config_data["pr_review_llm_enabled"] = data.get("pr_review_llm_enabled") == "on"
     # Advisory state-logic/control-flow panel sub-option (independent of the above).

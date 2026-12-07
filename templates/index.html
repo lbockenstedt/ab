@@ -659,6 +659,9 @@
                                 <button type="button" data-mc="resolve" data-id="{{ it.id }}" class="btn-sec px-3 py-1.5 rounded-md text-xs" title="Already handled: close it as resolved">Resolve</button>
                                 <button type="button" data-mc="dismiss" data-id="{{ it.id }}" class="text-xs text-slate-500 hover:underline py-1" title="Dismiss: label ab-dismissed on GitHub and close (won't be re-filed)">Dismiss</button>
                             {% endif %}
+                            {% if it.kind == 'pr' and not it.approved and human_review_override_enabled %}
+                                <button type="button" data-mc="override" data-repo="{{ _repo }}" data-num="{{ it.number }}" class="btn-sec px-3 py-1.5 rounded-md text-xs" title="Review the findings and record an explicit human override; merge remains separate.">Override review</button>
+                            {% endif %}
                         </div>
                     </div>
                     {% endfor %}
@@ -963,6 +966,7 @@
                             {% if pr.approved %}{{ act_button('merge', 'Merge', 'Merge this approved PR', True, repo=pr.repo, num=pr.number) }}
                             {% else %}{{ act_button('approve', 'Approve', 'Approve this PR on GitHub; Merge unlocks after', True, repo=pr.repo, num=pr.number, head=pr.head) }}{% endif %}
                             {% call act_menu() %}
+                            {% if human_review_override_enabled and not pr.approved %}{{ act_button('override', 'Override review', 'Review the findings and record an explicit human override; merge remains separate.', repo=pr.repo, num=pr.number) }}{% endif %}
                             {# Fix is human-triggered only: generate a fix for the findings, gate it
                                through the skeptical panel, push it onto THIS PR's branch. #}
                             {% if pr.findings and pr.findings > 0 %}{{ act_button('fix', 'Fix', "Generate an AI fix for this PR's findings, gate it through the skeptical reviewer panel, and push it as a new commit onto this PR's branch. You will still Approve/Merge separately.", repo=pr.repo, num=pr.number) }}{% endif %}
@@ -2061,6 +2065,11 @@
                                     <label for="pr_review_enabled" class="text-xs font-medium text-slate-700" title="Off by default. When on, AppBuilder PRE-REVIEWS open PRs on monitored repos: it posts parity/dual-copy findings as a COMMENT (never approves/denies, never edits the branch) + a non-blocking ab/review status. A human is still the sole approver.">
                                         Pre-review open PRs (comment parity/drift findings — never approves/denies)
                                     </label>
+                                </div>
+                                <div class="flex items-center gap-3 mt-2">
+                                    <input type="hidden" name="pr_review_human_override_present" value="1">
+                                    <input type="checkbox" name="pr_review_human_override_enabled" id="pr_review_human_override_enabled" {{ 'checked' if settings.get('pr_review_human_override_enabled', False) else '' }} class="w-4 h-4 text-indigo-600 focus:ring-indigo-500">
+                                    <label for="pr_review_human_override_enabled" class="text-xs font-medium text-slate-700" title="Allow a signed-in operator to record a review override for a reviewed PR. Off by default; GitHub checks and branch protections still apply.">Allow human review overrides</label>
                                 </div>
                                 <div class="flex items-center gap-3 mt-2 ml-6">
                                     <input type="checkbox" name="pr_review_llm_enabled" id="pr_review_llm_enabled" {{ 'checked' if settings.pr_review_llm_enabled else '' }} class="w-4 h-4 text-indigo-600 focus:ring-indigo-500">
@@ -4712,6 +4721,39 @@
             }
         }
 
+        // An override records a human decision on the displayed review, not an automatic approval.
+        async function overrideReview(repo, number, btn) {
+            btn.disabled = true;
+            try {
+                const url = '/api/pr-review/override-preview?repo=' + encodeURIComponent(repo) + '&number=' + encodeURIComponent(number);
+                const resp = await fetch(url);
+                const preview = await resp.json();
+                if (!resp.ok) throw new Error(preview.detail || 'Review unavailable');
+                const r = preview.review;
+                const findings = (r.items || []).map(x => (x.level || 'finding') + ': ' + (x.title || '') + '\n' + (x.detail || '')).join('\n\n');
+                const message = 'Override review for ' + repo + ' #' + number + '?\n\n' +
+                    'Panel 1: ' + (r.panel_status || r.panel_verdict || 'not available') + (r.panel_confidence == null ? '' : ' (' + Math.round(r.panel_confidence * 100) + '%)') + '\n' + (r.panel_critique || '') +
+                    '\n\nPanel 2: ' + (r.panel2_status || r.panel2_verdict || 'not available') + (r.panel2_confidence == null ? '' : ' (' + Math.round(r.panel2_confidence * 100) + '%)') + '\n' + (r.panel2_critique || '') +
+                    '\n\nFindings (' + (r.findings || 0) + '; stored details may be truncated):\n' + (findings || 'None recorded') +
+                    '\n\nCheck the PR for the full review and file separate issues for deferred findings. Merge and GitHub checks remain separate.';
+                if (!confirm(message)) return;
+                const reason = prompt('Why are you overriding this review? Include links to issues for deferred findings.');
+                if (!reason || !reason.trim()) return;
+                const result = await fetch('/api/pr-review/override', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({repo, number, head: r.head, fingerprint: preview.fingerprint, reason, confirmed: true})
+                });
+                const data = await result.json();
+                if (!result.ok) throw new Error(data.detail || 'Override failed');
+                showToast(data.message, 'success');
+                location.reload();
+            } catch (e) {
+                showToast('Override failed: ' + e.message, 'error');
+            } finally {
+                btn.disabled = false;
+            }
+        }
+
         async function reprocessPr(repo, number, btn) {
             // Fire-and-forget like the issue Retry button (triggerFix/retry_issue) —
             // the panel pass can take a while, so this just queues it off-thread and
@@ -4858,6 +4900,7 @@
             filter: function (b) { mcFilter(b.dataset.mcGroup); },
             merge: function (b) { mergePr(b.dataset.repo, Number(b.dataset.num), b); },
             approve: function (b) { approvePr(b.dataset.repo, Number(b.dataset.num), b); },
+            override: function (b) { overrideReview(b.dataset.repo, Number(b.dataset.num), b); },
             'approve-merge': function (b) { approveAndMergePr(b.dataset.repo, Number(b.dataset.num), b); },
             fix: function (b) { fixPr(b.dataset.repo, Number(b.dataset.num), b); },
             'ack-local-hold': function (b) { acknowledgeLocalHold(b.dataset.repo, Number(b.dataset.num), b.dataset.id, b); },

@@ -604,6 +604,13 @@ def merge_pr(gh, repo_name, number, *, expected_head=None):
     if not rec["approved"]:
         return 409, {"status": "error", "needs_approval": True,
             "message": f"PR #{number} must be Approved before it can be merged."}
+    if rec.get("override_identity"):
+        import pr_panel_receipts
+        if pr_panel_receipts.identity(pr, current_head) != rec["override_identity"]:
+            mark_pr_approved(repo_name, number, False, expected_head=reviewed_head,
+                             expected_override=rec.get("override_fingerprint"))
+            return 409, {"status": "error", "needs_approval": True,
+                         "message": f"PR #{number} review inputs changed; review and approve again."}
     # GitHub compares the SHA atomically with the merge, closing the fetch/merge race.
     try:
         res = pr.merge(sha=reviewed_head)
