@@ -1,6 +1,8 @@
 """Function-replacement edits: {"file","function","replace"} located by ast, no verbatim anchor."""
 import json
 
+import pytest
+
 import main  # noqa: F401 - import first: fix_engine has a circular import without it
 import fix_engine
 
@@ -209,3 +211,68 @@ def test_wrong_directory_resolves_only_a_unique_basename(tmp_path):
     assert fix_engine._strip_repo_prefix(str(tmp_path), "lm/js/table-filter.js") == "WebUI/js/table-filter.js"
     assert fix_engine._strip_repo_prefix(str(tmp_path), "lm/x/dup.py") is None
     assert fix_engine._strip_repo_prefix(str(tmp_path), "lm/js/missing.js") is None
+
+
+def _capture_fix_prompt(monkeypatch, tmp_path, error_context):
+    """Run apply_ai_fix with a stubbed lm_complete and return the coding prompt it sent."""
+    seen = []
+    (tmp_path / "m.py").write_text(SRC)
+    cfg = {"FIX_MAX_FILES": 10, "FIX_MAX_FILE_CHARS": 6000,
+           "FIX_MAX_CONTEXT_CHARS": 12000, "fix_repo_grep_chars": 6000}
+
+    def lm_complete(task, prompt, system, config, **kwargs):
+        """Record the coding prompt and answer with an empty fix."""
+        seen.append(prompt)
+        return '{"confidence": 0.9, "edits": []}'
+
+    monkeypatch.setattr(fix_engine, "load_config", lambda: cfg)
+    monkeypatch.setattr(fix_engine.llm_client, "lm_pool_only", lambda c: True)
+    monkeypatch.setattr(fix_engine.llm_client, "lm_complete", lm_complete)
+    monkeypatch.setattr(fix_engine, "_ladder_exclusions", lambda c, excl: None)
+    monkeypatch.setattr(fix_engine, "_fix_model_exclusions", lambda c, excl: ())
+    fix_engine.apply_ai_fix(str(tmp_path), "BUG: top returns a", files_override=["m.py"],
+                            error_context=error_context)
+    return seen[0]
+
+
+@pytest.mark.parametrize("error_context", [None, "Previous attempt returned no edits."])
+def test_fix_prompt_advertises_new_file_fixes(monkeypatch, tmp_path, error_context):
+    """Initial and retry prompts both offer the optional new-file fixes map and drop the two-keys rule."""
+    prompt = _capture_fix_prompt(monkeypatch, tmp_path, error_context)
+    assert '"fixes"' in prompt and "NEW file" in prompt
+    assert "two keys" not in prompt
+    assert "Never use an empty" in prompt
+
+
+def test_mixed_targeted_edit_and_new_file_fix_apply(tmp_path):
+    """One response edits an existing file and creates a new one; both land through parse_and_apply."""
+    (tmp_path / "m.py").write_text(SRC)
+    new_text = "def test_ok():\n    assert True\n"
+    resp = {"confidence": 0.95,
+            "edits": [{"file": "m.py", "search": "def top(a):\n    return a",
+                       "replace": "def top(a):\n    return a + 1"}],
+            "fixes": {"tests/test_new.py": new_text}}
+    fb = {}
+    ok, _, _ = fix_engine.parse_and_apply(json.dumps(resp), str(tmp_path), feedback_out=fb)
+    assert ok, fb
+    assert "return a + 1" in (tmp_path / "m.py").read_text()
+    assert (tmp_path / "tests" / "test_new.py").read_text().strip() == new_text.strip()
+
+
+def test_new_file_only_fixes_with_empty_edits(tmp_path):
+    """A response that only creates a new file, with edits as [], is accepted."""
+    new_text = "def test_ok():\n    assert True\n"
+    resp = {"confidence": 0.95, "edits": [], "fixes": {"tests/test_new.py": new_text}}
+    fb = {}
+    ok, _, _ = fix_engine.parse_and_apply(json.dumps(resp), str(tmp_path), feedback_out=fb)
+    assert ok, fb
+    assert (tmp_path / "tests" / "test_new.py").read_text().strip() == new_text.strip()
+
+
+def test_generation_schema_fixes_is_optional_string_map():
+    """'fixes' is an optional object of path -> string; confidence and edits stay required."""
+    schema = fix_engine._FIX_GENERATION_JSON_SCHEMA
+    fixes = schema["properties"]["fixes"]
+    assert fixes["type"] == "object" and fixes["additionalProperties"] == {"type": "string"}
+    assert "fixes" not in schema["required"]
+    assert schema["required"] == ["confidence", "edits"]

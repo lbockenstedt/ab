@@ -219,7 +219,7 @@ def test_apply_ai_fix_applies_the_floor():
     """Pin the call site: the floor is worthless if the generator never uses it."""
     src = open("fix_engine.py", encoding="utf-8").read()
     head = src.index("def apply_ai_fix")
-    body = src[head:head + 14000]
+    body = src[head:src.index("\ndef ", head + 1)]
     assert "_fix_model_exclusions(" in body, (
         "apply_ai_fix must apply the fix-model floor")
     assert "exclude_models=_fix_excl" in body

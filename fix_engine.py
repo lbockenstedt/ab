@@ -2498,6 +2498,12 @@ _FIX_GENERATION_JSON_SCHEMA = {
                 "required": ["file", "replace"],
             },
         },
+        # Optional: full contents of NEW files only (path -> complete text).
+        "fixes": {
+            "type": "object",
+            "description": "optional: NEW files only, repo-relative path -> complete file content",
+            "additionalProperties": {"type": "string"},
+        },
     },
     "required": ["confidence", "edits"],
 }
@@ -5123,7 +5129,7 @@ def _shown_in_prompt(context_code, shown_at, limit=None):
     return out
 
 
-def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_override=None, requirements=None, used_model_out=None, retarget=False, avoid_paths=None, local_first=False, cloud_ok=False):
+def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_override=None, requirements=None, used_model_out=None, retarget=False, avoid_paths=None, local_first=False, cloud_ok=False, localization_text=None):
     """local_first: try the LM-hosted local coder (llm_client.lm_complete, task
     "fix") before any cloud model -- used when the frontier reviewer's findings
     go back to the coder, so the cheap models get the first go at them.
@@ -5133,6 +5139,11 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
     that already know precisely which files are at issue (a PR's own changed-
     file set), where the identifier-grep heuristic has nothing reliable to
     anchor on.
+
+    localization_text: optional bug/evidence text used only to locate code: file
+    identification, the identifiers that window large files, and repo grep.
+    None falls back to issue_body; "" stays empty. The coding prompt still
+    receives issue_body with policy and skills injected.
 
     requirements=/used_model_out=: the LLM Selection Redesign's picker path
     (see call_llm's own docstring) — routing is capability/cost-aware. When
@@ -5146,15 +5157,16 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
     max_files = int(config.get("FIX_MAX_FILES", CHAT_CONFIG_DEFAULTS["FIX_MAX_FILES"]) or CHAT_CONFIG_DEFAULTS["FIX_MAX_FILES"])
     max_file_chars = int(config.get("FIX_MAX_FILE_CHARS", CHAT_CONFIG_DEFAULTS["FIX_MAX_FILE_CHARS"]) or CHAT_CONFIG_DEFAULTS["FIX_MAX_FILE_CHARS"])
     max_ctx_chars = int(config.get("FIX_MAX_CONTEXT_CHARS", CHAT_CONFIG_DEFAULTS["FIX_MAX_CONTEXT_CHARS"]) or CHAT_CONFIG_DEFAULTS["FIX_MAX_CONTEXT_CHARS"])
-    # Target files: the caller's list, or ones guessed from the issue.
-    relevant_files = list(files_override) if files_override else identify_files_to_fix(repo_path, issue_body, error_context, retarget=retarget, avoid_paths=avoid_paths)
+    # Target files: the caller's list, or ones guessed from localization text.
+    _loc = localization_text if localization_text is not None else issue_body
+    relevant_files = list(files_override) if files_override else identify_files_to_fix(repo_path, _loc, error_context, retarget=retarget, avoid_paths=avoid_paths)
     if not relevant_files:
         logger.warning(f"No specific files identified for issue. Attempting general fix.")
     # Bound the prompt: cap file count, per-file chars, and total chars so the
     # request stays under provider limits (groq 413, ollama truncation) and the
     # returned fix JSON parses cleanly instead of hitting "unmatched '}'".
     relevant_files = relevant_files[:max_files]
-    identifiers = _issue_identifiers(issue_body)
+    identifiers = _issue_identifiers(_loc)
     context_code = ""
     shown_text = {}  # path -> (offset in context_code, code the model was shown); a function edit needs its old def inside it
     # Read each file into the prompt context.
@@ -5204,14 +5216,18 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
     # real code (the truncated-rewrite guard then aborts the whole fix). An edit
     # only needs the changed snippet, so it scales to any file size.
     fix_format = (
-        "Return ONLY a JSON object with two keys:\n"
-        "  \"confidence\": a float from 0.0 to 1.0, and\n"
-        "  \"edits\": a list of targeted edits, each an object "
+        "Return ONLY a JSON object. \"confidence\" (a float from 0.0 to 1.0) and \"edits\" "
+        "(a list, possibly empty) are required; \"fixes\" is optional:\n"
+        "  \"edits\": a list of targeted edits to EXISTING files, each an object "
         "{\"file\": <path>, \"search\": <snippet>, \"replace\": <snippet>}.\n"
+        "  \"fixes\": an object mapping the repo-relative path of a NEW file to its COMPLETE "
+        "content, e.g. {\"tests/test_new.py\": \"<full file text>\"}. Use \"fixes\" only to "
+        "CREATE a file that does not exist yet; never use it to rewrite an existing file.\n"
         "Rules for each edit:\n"
-        "- \"search\" MUST be an EXACT substring of the current file content shown "
+        "- \"search\" MUST be a NON-EMPTY, EXACT substring of the current file content shown "
         "above — copy it character-for-character INCLUDING indentation, and include "
-        "enough surrounding lines that it appears exactly once.\n"
+        "enough surrounding lines that it appears exactly once. Never use an empty "
+        "\"search\" to create a file: a new file goes under \"fixes\".\n"
         + ("- When a change rewrites most of one Python function, PREFER "
            "{\"file\": <path.py>, \"function\": <name or Class.name>, \"replace\": <the complete "
            "new def, same name, with its decorators>} with NO \"search\": it needs no exact "
@@ -5223,12 +5239,17 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
         "a marker or a region boundary — such a snippet cannot exist in the file and "
         "the edit will be discarded.\n"
         "- Make the SMALLEST change that fixes the issue. Do NOT return the whole "
-        "file; return only the snippet(s) that change.\n"
-        "- Multiple edits are allowed and may target different files.\n"
+        "existing file; return only the snippet(s) that change.\n"
+        "- A NEW file under \"fixes\" must be complete and valid, with no placeholders "
+        "such as \"rest of file unchanged\".\n"
+        "- \"edits\" and \"fixes\" may both appear in one response, and may target different "
+        "files. A response that only creates new files has \"edits\": [].\n"
         "- If the report is an operational fault or load problem with NO code cause, do not "
         "invent edits: return {\"no_change\": \"<why no code change fixes it>\", \"edits\": []}.\n"
         "Example: {\"confidence\": 0.97, \"edits\": [{\"file\": \"WebUI/main.js\", "
-        "\"search\": \"    await badName();\", \"replace\": \"    await goodName();\"}]}"
+        "\"search\": \"    await badName();\", \"replace\": \"    await goodName();\"}]}\n"
+        "Example for a new file: {\"confidence\": 0.95, \"edits\": [], \"fixes\": "
+        "{\"tests/test_new.py\": \"def test_ok():\\n    assert True\\n\"}}"
         + ("\nFunction form: {\"confidence\": 0.9, \"edits\": [{\"file\": \"app/x.py\", "
            "\"function\": \"Svc.run\", \"replace\": \"    def run(self):\\n        return 1\"}]}"
            if config.get("fix_function_edits", True) else "")
@@ -6785,6 +6806,8 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
             # appended below are instructions the coder keeps whole.
             fix_issue_text = (issue.body or "") + _bug_report_fix_context(issue.body or "") + _module_log_fix_context(issue.body or "")
             fix_body = fix_issue_text
+            # Bug evidence only, without the policy injected below, for file location.
+            localization_text = (issue.title or "") + "\n" + fix_issue_text
             # Inject the project skills ("agents") so the fix follows their recipes +
             # boundaries (dual-copy rules, add-simulation touch-points, etc.).
             try:
@@ -6815,6 +6838,7 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                         issue_info.get("prior_fix_files") or issue_info.get("files"))
                     if _reg:
                         fix_body += _reg
+                        localization_text += _reg
                         logger.info(f"Added regression-triage context for reopened {issue_id}.")
                 except Exception as _re:  # noqa: BLE001
                     logger.debug(f"regression triage context skipped for {issue_id}: {_re}")
@@ -6825,6 +6849,7 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                 _pf = _prior_failure_context(issue_info)
                 if _pf:
                     fix_body += _pf
+                    localization_text += _pf
                     logger.info("Added prior-failure context (%s) for retried %s.",
                                 issue_info.get("failure_kind"), issue_id)
             except Exception as _pe:  # noqa: BLE001
@@ -6928,7 +6953,8 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                                                 retarget=(last_failure.get("kind") == "review_rejected"),
                                                 avoid_paths=sorted(modified_paths),
                                                 local_first=_frontier_rework_local(last_failure, previous_model_out),
-                                                cloud_ok=progress.cloud_allowed(config))
+                                                cloud_ok=progress.cloud_allowed(config),
+                                                localization_text=localization_text)
                         success_applied, fixes, confidence = parse_and_apply(
                             fix_code, path, feedback_out=parse_feedback, repo_full_name=_fleet_guard_repo,
                             function_edits=_func_edits,
@@ -6992,7 +7018,8 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                             failure_msg = (
                                 "The JSON parsed but contained no applicable changes. Return a JSON "
                                 "object with a non-empty \"edits\" array, each item having "
-                                "\"file\", \"search\", and \"replace\".")
+                                "\"file\", \"search\", and \"replace\", or with the full content of "
+                                "each NEW file under the optional \"fixes\" map.")
                             _kind = "no_edits"
                         elif _reason == "unsafe_rewrite":
                             failure_msg = (
@@ -7013,15 +7040,16 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                         elif _reason == "empty":
                             failure_msg = (
                                 "Your previous response was EMPTY. Return ONLY a JSON object "
-                                "with an \"edits\" array (file/search/replace) and a "
-                                "\"confidence\" number — no prose.")
+                                "with an \"edits\" array (file/search/replace), an optional \"fixes\" "
+                                "map of new-file contents, and a \"confidence\" number — no prose.")
                             _kind = "empty_response"
                         elif _reason == "no_json":
                             failure_msg = (
                                 "Your previous response contained no JSON object (prose only). "
                                 "Do not narrate or ask to read more files: everything you need is in "
                                 "the prompt. Return ONLY a JSON object with an \"edits\" array "
-                                "(file/search/replace) and a \"confidence\" number.")
+                                "(file/search/replace) and a \"confidence\" number. Create a new file "
+                                "only under the optional \"fixes\" map, with its full content.")
                             _kind = "no_json"
                         else:
                             failure_msg = "AI generated invalid JSON format"

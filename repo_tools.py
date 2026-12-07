@@ -65,7 +65,9 @@ _AGENTIC_FIX_INSTRUCTIONS = (
     "target checkout. Use them when the shown context is incomplete, the target file "
     "is uncertain, or you need an exact search anchor. Tool results are read-only; "
     "do not ask for writes. Your final answer must still be ONLY the requested JSON "
-    "object with confidence and targeted {file, search, replace} edits. Copy search "
+    "object with confidence and targeted {file, search, replace} edits for existing files. "
+    "You may also add an optional \"fixes\" object mapping the path of a NEW file to its "
+    "complete content; never create a file with an empty search. Copy search "
     "snippets from actual file content, not from line numbers, metadata, or markers."
 )
 
@@ -270,7 +272,7 @@ def _result_text(result: Any) -> str:
 # Sent when the model replies in prose instead of a tool call or the JSON answer.
 _PROSE_NUDGE = ("Your last reply contained neither a tool call nor the JSON edits object. "
                 "If you still need to inspect the repo, call a tool. Otherwise return ONLY "
-                "the final JSON edits object now — no prose.")
+                "the final JSON edits object now (optionally with a \"fixes\" map for new files) — no prose.")
 
 
 def run_agentic_fix(call_llm_fn: Callable[[List[Dict[str, Any]], Optional[List[Dict[str, Any]]]], Any],
@@ -327,7 +329,7 @@ def run_agentic_fix(call_llm_fn: Callable[[List[Dict[str, Any]], Optional[List[D
     # Out of steps: ask for the final answer with tools disabled.
     if logger:
         logger.warning("agentic fix loop stopped without edits; forcing final edit response")
-    forced = loop_messages + [{"role": "user", "content": "Tool use has ended. Return ONLY the final JSON edits object now."}]
+    forced = loop_messages + [{"role": "user", "content": "Tool use has ended. Return ONLY the final JSON object now: confidence, edits, and optionally a \"fixes\" map of complete new-file contents."}]
     return _result_text(call_llm_fn(forced, None))
 
 
