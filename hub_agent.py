@@ -472,12 +472,12 @@ class HubAgentClient:
         if self.loop:
             asyncio.run_coroutine_threadsafe(self._cancel_all(), self.loop)
 
-    async def _cancel_all(self):
-        """Fail every pending request with a shutdown error."""
+    async def _cancel_all(self, reason="agent shutting down"):
+        """Fail pending requests when their connection or the agent stops."""
         # Fail every waiting request, then clear the table.
         for fut in list(self._pending.values()):
             if not fut.done():
-                fut.set_exception(RuntimeError("agent shutting down"))
+                fut.set_exception(RuntimeError(reason))
         self._pending.clear()
 
     def request_sync(self, req_type: str, data: Optional[dict] = None, timeout: float = 20.0,
@@ -906,6 +906,8 @@ class HubAgentClient:
             # _connect_and_serve returned/raised → the socket is down. Mark the live
             # connection false so the UI reflects the drop immediately (the
             # registration status set above is intentionally left as-is).
+            self._ws = None
+            await self._cancel_all("hub connection lost")
             self.on_connection(False)
             if self._stop.is_set():
                 break

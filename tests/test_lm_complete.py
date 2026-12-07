@@ -334,6 +334,67 @@ def test_hub_request_classifies_presend_failures_and_ambiguous_dispatch(monkeypa
         {"status": "SUCCESS", "text": "ok"}
 
 
+@pytest.mark.parametrize("disconnect_kind", ["closed", "error"])
+def test_hub_disconnect_releases_pending_requests_without_losing_completed_replies(monkeypatch, disconnect_kind):
+    """A dropped connection fails dispatched requests rather than waiting for the long timeout."""
+    import asyncio
+
+    import hub_agent
+
+    async def exercise():
+        """Serve a completed request and an outstanding request on a lost connection."""
+        client = hub_agent.HubAgentClient.__new__(hub_agent.HubAgentClient)
+        client._stop, client._pending = threading.Event(), {}
+        client.spoke_id, client.hub_ws_url, client.secret = "ab", "ws://hub", ""
+        client._present_cert, client._cert_rejected, client._presented_cert = False, False, False
+        client.signer, client._approved = object(), True
+        client.on_status = lambda *args: None
+        client.on_connection = lambda connected: client._stop.set() if not connected else None
+        ready, sent, disconnect = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        class Socket:
+            """Complete one request and leave two awaiting replies."""
+
+            def __init__(self):
+                """Count unresolved sends before closing the connection."""
+                self.waiting = 0
+
+            async def send(self, message):
+                """Resolve the completed request; signal the in-flight request."""
+                if message["payload"]["data"]["kind"] == "completed":
+                    client._pending[message["header"]["message_id"]].set_result({"status": "SUCCESS"})
+                else:
+                    self.waiting += 1
+                    if self.waiting == 2:
+                        sent.set()
+
+        async def serve():
+            """Simulate a connection that drops with requests in flight."""
+            client._ws = Socket()
+            ready.set()
+            await disconnect.wait()
+            if disconnect_kind == "error":
+                raise OSError("socket closed")
+
+        client._connect_and_serve = serve
+        monkeypatch.setattr(hub_agent, "encode_frame", lambda signer, message: message)
+        runner = asyncio.create_task(client._run())
+        await ready.wait()
+        assert await client.request("TEST", {"kind": "completed"}, timeout=60) == {"status": "SUCCESS"}
+        pending = [asyncio.create_task(client.request("TEST", {"kind": "pending"}, timeout=60))
+                   for _ in range(2)]
+        await sent.wait()
+        disconnect.set()
+        await asyncio.wait_for(runner, timeout=5)
+        for request in pending:
+            with pytest.raises(RuntimeError, match="hub connection lost"):
+                await asyncio.wait_for(request, timeout=5)
+        assert client._ws is None
+        assert not client._pending
+
+    asyncio.run(exercise())
+
+
 def test_unknown_pool_dispatch_cannot_fall_through_picker(monkeypatch):
     import pytest
     import main  # noqa: F401
