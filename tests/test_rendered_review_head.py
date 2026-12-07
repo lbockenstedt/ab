@@ -75,6 +75,15 @@ def test_all_approval_buttons_render_the_review_record_head(monkeypatch):
             assert f'data-head="{escape(head)}"' in button, surface
         # Merged/denied/closed PRs expose no approval; approved rows only offer Merge.
         assert not any(f'data-num="{n}"' in b for n in range(6, 11) for b in buttons)
+    attention_enabled = env.from_string(html[start:end]).render(mc=mc, human_review_override_enabled=True)
+    table_enabled = env.from_string(html[macro_start:macro_end] + html[table_start:table_end]).render(
+        **{**context, "human_review_override_enabled": True}, pr_chip=mission_control.pr_chip,
+        panel_chips=mission_control.panel_chips, age_of=mission_control.age_of)
+    assert 'data-mc="override"' not in attention and 'data-mc="override"' not in table
+    for rendered in (attention_enabled, table_enabled):
+        buttons = re.findall(r'<button[^>]*data-mc="override"[^>]*>', rendered)
+        assert len(buttons) == 5
+        assert all(any(f'data-num="{number}"' in button for button in buttons) for number in range(1, 6))
 
 
 @pytest.mark.parametrize("action", ["approve", "approve-merge", "merge", "deny"])
@@ -134,3 +143,39 @@ def test_both_real_approval_handlers_send_button_head(name, end):
     result = subprocess.run(["node", "-e", script], check=True, capture_output=True, text=True)
     assert json.loads(result.stdout) == [["/api/pr-review/approve",
                                           {"repo": "o/r", "number": 1, "head": "displayed-X"}]]
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="Node is needed to execute the dashboard handlers")
+@pytest.mark.parametrize("confirmed,reason", [(False, "issue #1"), (True, ""), (True, "issue #1")])
+def test_override_button_shows_review_and_sends_only_confirmed_decision(confirmed, reason):
+    """Run the actual override handler with a fake preview and confirmation."""
+    html = Path("templates/index.html").read_text(encoding="utf-8")
+    start = html.index("async function overrideReview(")
+    source = html[start:html.index("async function reprocessPr", start)]
+    script = """
+        const calls = [], prompts = [];
+        async function fetch(url, opts) {
+            calls.push([url, opts ? JSON.parse(opts.body) : null]);
+            if (!opts) return {ok: true, json: async () => ({fingerprint:'abc',
+                review:{head:'X', panel_verdict:'Reject', panel_critique:'risk',
+                        findings:1, items:[{level:'error',title:'finding',detail:'detail'}]}})};
+            return {ok: true, json: async () => ({message:'saved'})};
+        }
+        function confirm(message) { prompts.push(message); return CONFIRMED; }
+        function prompt() { return REASON; }
+        function showToast() {}
+        const location = {reload() {}};
+    """.replace("CONFIRMED", json.dumps(confirmed)).replace("REASON", json.dumps(reason)) + source + """
+        (async () => {
+            await overrideReview('o/r', 1, {disabled:false});
+            console.log(JSON.stringify({calls, prompts}));
+        })().catch(e => { console.error(e); process.exit(1); });
+    """
+    result = subprocess.run(["node", "-e", script], check=True, capture_output=True, text=True)
+    output = json.loads(result.stdout)
+    assert "Reject" in output["prompts"][0] and "finding" in output["prompts"][0]
+    assert len(output["calls"]) == (2 if confirmed and reason else 1)
+    if confirmed and reason:
+        assert output["calls"][1] == ["/api/pr-review/override",
+            {"repo": "o/r", "number": 1, "head": "X", "fingerprint": "abc",
+             "reason": reason, "confirmed": True}]

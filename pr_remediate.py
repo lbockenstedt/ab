@@ -573,6 +573,8 @@ def should_remediate(rec, config):
     # No review record: nothing to act on.
     if not rec:
         return False, "no review record yet", 0.0
+    if rec.get("human_override"):
+        return False, "human review override awaits a separate merge", 0.0
     if rec.get("local_hold") or rec.get("local_in_flight"):
         return False, "local remediation requires human review", 0.0
     if rec.get("auto_remediate_status") in ("dispatch_outcome_unknown", "local_unavailable"):
@@ -1199,6 +1201,8 @@ def _remediate(gh, repo, pr, config, fix_fn, deficit, rework):
     if key not in state["pr_reviews"]:
         state["pr_reviews"][key] = {}
     rec = state["pr_reviews"][key]
+    if rec.get("human_override"):
+        return False, "human review override awaits a separate merge"
 
     # The PR's changed files, their paths, and the current head commit.
     files = list(pr.get_files())
@@ -1506,7 +1510,8 @@ def _remediate(gh, repo, pr, config, fix_fn, deficit, rework):
 
     # Invoke fix_one_pr
     # Use fix_one_pr unless a fix function was passed in (e.g. by tests).
-    if fix_fn is None:
+    automatic_fix = fix_fn is None
+    if automatic_fix:
         from pr_review import fix_one_pr as default_fix_fn
         fix_fn = default_fix_fn
 
@@ -1521,6 +1526,7 @@ def _remediate(gh, repo, pr, config, fix_fn, deficit, rework):
             requirements=reqs,
             used_model_out=used_model_out,
             **({"rework": True} if rework else {}),
+            **({"automatic": True} if automatic_fix else {}),
         )
     except Exception as e:
         success = False
@@ -1529,7 +1535,8 @@ def _remediate(gh, repo, pr, config, fix_fn, deficit, rework):
     # Which model actually ran.
     used_model = used_model_out.get("model") or used_model_out.get("key")
 
-    if not success and used_model_out.get("local_admission_blocked"):
+    if not success and (used_model_out.get("local_admission_blocked")
+                        or used_model_out.get("override_admission_blocked")):
         if undo_rework:
             update_pr_review(repo_full_name, pr.number, **undo_rework)
         return False, msg
