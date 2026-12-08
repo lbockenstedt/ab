@@ -244,6 +244,16 @@ def test_fix_prompt_advertises_new_file_fixes(monkeypatch, tmp_path, error_conte
     assert "Never use an empty" in prompt
 
 
+@pytest.mark.parametrize("error_context", [None, "Previous attempt returned no edits."])
+def test_fix_prompt_allows_function_replace_only_for_whole_shown_function(monkeypatch, tmp_path, error_context):
+    """Initial and retry prompts allow a function replacement only when the whole original function
+    is shown contiguously, and otherwise require search/replace from a single shown region."""
+    prompt = _capture_fix_prompt(monkeypatch, tmp_path, error_context)
+    assert "is allowed ONLY if the ENTIRE original function" in prompt
+    assert "contiguously in Current Relevant Code" in prompt
+    assert "search/replace edits taken from a single shown region" in prompt
+
+
 def test_mixed_targeted_edit_and_new_file_fix_apply(tmp_path):
     """One response edits an existing file and creates a new one; both land through parse_and_apply."""
     (tmp_path / "m.py").write_text(SRC)
