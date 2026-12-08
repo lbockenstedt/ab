@@ -48,4 +48,9 @@ class FixProgress:
     def cloud_allowed(self, config):
         """Permit a different coding model only after two local non-improving failures."""
         enabled = config.get("fix_frontier_last_attempt", True)
-        return bool(enabled and self.data.get("last_provider") == "lm" and self.data["stagnant"] >= 2)
+        local_failures = 0
+        for event in reversed(self.data["events"]):
+            if event["improved"]:
+                break
+            local_failures += event["provider"] == "lm"
+        return bool(enabled and local_failures >= 2)
