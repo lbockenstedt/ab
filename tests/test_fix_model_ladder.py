@@ -230,6 +230,33 @@ def test_diagnostic_retry_can_leave_exhausted_local_stage(monkeypatch, tmp_path)
     assert cloud["key"] not in selected[0].exclude_models
 
 
+def test_cloud_retry_after_cloud_failure_does_not_repeat_local_coder(monkeypatch, tmp_path):
+    """Local stagnation remains sufficient after a failed cloud attempt."""
+    import main  # noqa: F401
+    import fix_engine
+    import llm_client
+    from fix_progress import FixProgress
+    from model_selection import LlmRequirements
+
+    config = {"lm_pool_only": True}
+    monkeypatch.setattr(fix_engine, "load_config", lambda: config)
+    monkeypatch.setattr(fix_engine, "_ladder_exclusions", lambda *a: None)
+    monkeypatch.setattr(fix_engine, "_fix_model_exclusions", lambda config, existing: tuple(existing))
+    monkeypatch.setattr(llm_client, "lm_complete", lambda *a, **k: pytest.fail("local coder repeated"))
+    selected = []
+    monkeypatch.setattr(fix_engine, "call_llm", lambda *a, **kw: selected.append(kw["requirements"]) or "{}")
+
+    progress = FixProgress("request")
+    for provider in ("lm", "lm", "copilot"):
+        progress.record({"kind": "no_json"}, provider)
+    local_key = ("lm_pool", "", "coding")
+    cloud_key = ("copilot", "", "claude-haiku-4.5")
+    req = LlmRequirements(exclude_models=(local_key, cloud_key))
+    assert fix_engine.apply_ai_fix(str(tmp_path), "bug", files_override=["missing.py"],
+                                   requirements=req, cloud_ok=progress.cloud_allowed(config)) == "{}"
+    assert local_key in selected[0].exclude_models and cloud_key in selected[0].exclude_models
+
+
 @pytest.mark.parametrize("routing", [
     {"restrict": "cloud"}, {"restrict": "claude"}, {"pin_key": ("copilot", "", "model")},
 ])
