@@ -31,7 +31,26 @@ def test_infrastructure_and_identity_do_not_authorize_cloud():
     assert progress.cloud_allowed({})
     assert not FixProgress("changed request", progress.data).cloud_allowed({})
     progress.record({"kind": "no_edits"}, "copilot")
+    assert progress.cloud_allowed({})
+
+
+def test_cloud_failures_preserve_but_do_not_create_local_evidence():
+    """Cloud failures cannot unlock escalation, but cannot undo the local evidence."""
+    progress = FixProgress("request")
+    progress.record({"kind": "no_json"}, "lm")
+    progress.record({"kind": "no_json"}, "copilot")
     assert not progress.cloud_allowed({})
+    progress.record({"kind": "no_json"}, "lm")
+    progress.record({"kind": "no_json"}, "copilot")
+    restored = FixProgress("request", progress.data)
+    assert restored.cloud_allowed({})
+    assert not restored.cloud_allowed({"fix_frontier_last_attempt": False})
+    restored.record({"kind": "qa_failed", "detail": "7 failed"}, "copilot")
+    assert not restored.cloud_allowed({})
+    restored.record({"kind": "qa_failed", "detail": "7 failed"}, "lm")
+    assert not restored.cloud_allowed({})
+    restored.record({"kind": "qa_failed", "detail": "7 failed"}, "lm")
+    assert restored.cloud_allowed({})
 
 
 def test_recovered_receipt_cannot_count_as_a_second_local_failure():
