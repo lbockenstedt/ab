@@ -5228,10 +5228,12 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
         "above — copy it character-for-character INCLUDING indentation, and include "
         "enough surrounding lines that it appears exactly once. Never use an empty "
         "\"search\" to create a file: a new file goes under \"fixes\".\n"
-        + ("- When a change rewrites most of one Python function, PREFER "
-           "{\"file\": <path.py>, \"function\": <name or Class.name>, \"replace\": <the complete "
-           "new def, same name, with its decorators>} with NO \"search\": it needs no exact "
-           "copy of the old code.\n" if config.get("fix_function_edits", True) else "") +
+        + ("- A whole-function replacement {\"file\": <path.py>, \"function\": <name or Class.name>, "
+           "\"replace\": <the complete new def, same name, with its decorators>} with NO \"search\" "
+           "is allowed ONLY if the ENTIRE original function, including its decorators, is shown "
+           "contiguously in Current Relevant Code. Otherwise do NOT use \"function\": make exact "
+           "search/replace edits taken from a single shown region.\n"
+           if config.get("fix_function_edits", True) else "") +
         "- The code above is shown as SEPARATE, NON-CONTIGUOUS regions, each preceded "
         "by a '... (showing lines N-M) ...' marker. Those marker lines are NOT part of "
         "the file, and two regions shown next to each other are NOT adjacent in the "
