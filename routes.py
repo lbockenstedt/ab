@@ -3266,6 +3266,7 @@ async def settings_page(request: Request):
     _curated, _mr_oc_models = _registry.upgrade_ollama_cloud_model_rules(_curated)
     _curated, _mr_oc_tools = _registry.enable_ollama_cloud_tools(_curated)
     _curated, _mr_or_router = _registry.upgrade_openrouter_free_router_rule(_curated)
+    _curated, _mr_or_nemotron = _registry.upgrade_openrouter_nemotron_free_rules(_curated)
     _curated, _mr_cp_tools = _registry.enable_copilot_tools(_curated)
     _curated, _mr_ranks = _registry.backfill_capability_ranks(_curated)
     _curated, _mr_speeds = _registry.backfill_speed_tiers(_curated)
@@ -3848,6 +3849,8 @@ async def save_settings(request: Request):
             config_data["model_registry"], _ = _registry_save.enable_ollama_cloud_tools(
                 config_data["model_registry"])
             config_data["model_registry"], _ = _registry_save.upgrade_openrouter_free_router_rule(
+                config_data["model_registry"])
+            config_data["model_registry"], _ = _registry_save.upgrade_openrouter_nemotron_free_rules(
                 config_data["model_registry"])
             config_data["model_registry"], _ = _registry_save.enable_copilot_tools(
                 config_data["model_registry"])
