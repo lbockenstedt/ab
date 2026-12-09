@@ -3231,25 +3231,21 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
             progress = FixProgress([repo_full_name, number, head_sha, fix_body])
 
             def _record_and_is_last(kind, detail):
-                """Record failure, charge cloud_attempts only for paid calls, and check if loop must stop."""
+                """Record failure, charge cloud_attempts only for paid/unscored calls, and check if loop must stop."""
                 nonlocal cloud_attempts
                 prov = used_model_out.get("provider")
                 mod = used_model_out.get("model")
                 tier = used_model_out.get("cost_tier")
                 is_free = is_free_provider(prov, mod, tier)
-                progress.record({"kind": kind, "detail": detail}, prov or "cloud", model=mod, cost_tier=tier)
-                if not is_free:
+                recorded = progress.record(
+                    {"kind": kind, "detail": detail}, prov or "cloud", model=mod, cost_tier=tier,
+                )
+                if not recorded or not is_free:
                     cloud_attempts += 1
-                if cloud_attempts >= max_attempts:
-                    return True
-                if not progress.cloud_allowed(config) and not progress.should_continue_free(config):
-                    return True
-                return False
+                return not progress.can_continue(config, cloud_attempts, max_attempts)
 
             while True:
-                if cloud_attempts >= max_attempts:
-                    break
-                if not progress.cloud_allowed(config) and not progress.should_continue_free(config):
+                if not progress.can_continue(config, cloud_attempts, max_attempts):
                     break
                 attempt += 1
                 is_last = cloud_attempts + 1 >= max_attempts

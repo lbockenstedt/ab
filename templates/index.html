@@ -2463,6 +2463,10 @@
                                     <label for="fix_frontier_last_attempt" class="text-xs font-medium text-slate-700" title="An advancing validation gate or fewer failing tests resets stagnation. Busy, disconnected or uncertain local requests never authorize cloud coding.">Cloud model when local coding stalls</label>
                                 </div>
                                 <div class="flex items-center gap-3">
+                                    <input type="checkbox" name="openrouter_free_first" id="openrouter_free_first" title="Route coding, scouting, review filters and background LM tasks to OpenRouter :free (Nemotron priority) before LabManager LLM workers" {{ 'checked' if settings.get('openrouter_free_first', True) else '' }} class="w-4 h-4 text-primary-text focus:ring-brand">
+                                    <label for="openrouter_free_first" class="text-xs font-medium text-slate-700" title="Try OpenRouter :free models (Nemotron first) until exhausted or cooling down, then fall back to LabManager LLM workers. Turn off to keep all prompts on local LabManager workers.">Prefer OpenRouter :free (Nemotron) before LM workers</label>
+                                </div>
+                                <div class="flex items-center gap-3">
                                     <input type="checkbox" name="perf_reject_to_ops" id="perf_reject_to_ops" title="Hand a rejected health-check timing finding to ops after the run's final attempt" {{ 'checked' if settings.get('perf_reject_to_ops', True) else '' }} class="w-4 h-4 text-primary-text focus:ring-brand">
                                     <label for="perf_reject_to_ops" class="text-xs font-medium text-slate-700" title="A health-check timeout or slowness finding whose code fix a reviewer rejected goes to ops (ops-alert) instead of more fix attempts.">Hand rejected timeout findings to ops</label>
                                 </div>

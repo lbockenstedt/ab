@@ -590,3 +590,25 @@ def test_failed_clear_after_a_confirmed_push_reports_applied_but_held():
     assert "not pushed" not in msg
     assert [r for r in h.rec if r[0] == "push"], "the push really happened"
     assert h.reviewed == [], "no re-review while the PR is held"
+
+
+def test_fix_one_pr_free_only_loop_terminates_cleanly():
+    """End-to-end PR fix loop terminates cleanly when every attempt is answered by a free provider."""
+    class _FreeOnlyHarness(Harness):
+        def apply_ai_fix(self, repo_path, issue_body, error_context=None, **kw):
+            assert len(self.error_contexts) < 5, "fix_one_pr entered an infinite free-only loop"
+            used = kw.get("used_model_out")
+            if isinstance(used, dict):
+                used.update(provider="openrouter",
+                            model="nvidia/nemotron-3-ultra-550b-a55b:free",
+                            cost_tier="free")
+            return super().apply_ai_fix(repo_path, issue_body, error_context=error_context, **kw)
+
+    h = _FreeOnlyHarness(
+        parse_results=[(False, "no_edits", [])],
+        reviews=[],
+        max_attempts=3,
+    )
+    ok, _msg = h.run()
+    assert ok is False
+    assert len(h.error_contexts) == 3
