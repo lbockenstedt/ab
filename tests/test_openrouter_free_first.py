@@ -69,9 +69,9 @@ def _load_llm_free_helpers(candidates, try_fn, lm_fn=None):
     """Extract OpenRouter :free routing helpers and call_llm from llm_client.py."""
     code = _extract_funcs(
         "llm_client.py",
-        {"_is_openrouter_free_model", "_openrouter_free_cooldown_s",
-         "_openrouter_free_sort_key", "openrouter_free_candidates",
-         "try_openrouter_free", "call_llm"},
+        {"openrouter_free_first_enabled", "_is_openrouter_free_model",
+         "_openrouter_free_cooldown_s", "_openrouter_free_sort_key",
+         "openrouter_free_candidates", "try_openrouter_free", "call_llm"},
         {"_OPENROUTER_FREE_COOLDOWN_SECONDS",
          "_OPENROUTER_FREE_MIN_COOLDOWN_SECONDS",
          "_OPENROUTER_FREE_MAX_COOLDOWN_SECONDS"},
@@ -170,10 +170,21 @@ def _load_review_ladder(cands, policy_path):
          "_frontier_rework_local"},
         {"MODEL_POLICY_FILE", "_REVIEW_PASS_FLOOR", "_LM_REVIEW_PASSES"},
     )
+    llm_code = _extract_funcs(
+        "llm_client.py",
+        {"openrouter_free_first_enabled", "_is_openrouter_free_model", "_openrouter_free_sort_key"},
+    )
+    llm_ns = {"model_registry": model_registry}
+    exec(llm_code, llm_ns)
     ns = {
         "json": json, "os": os, "re": __import__("re"), "fnmatch": __import__("fnmatch"),
         "logger": _NoLog(),
-        "llm_client": types.SimpleNamespace(_enumerate_candidates=lambda cfg: list(cands)),
+        "llm_client": types.SimpleNamespace(
+            _enumerate_candidates=lambda cfg: list(cands),
+            openrouter_free_first_enabled=llm_ns["openrouter_free_first_enabled"],
+            _is_openrouter_free_model=llm_ns["_is_openrouter_free_model"],
+            _openrouter_free_sort_key=llm_ns["_openrouter_free_sort_key"],
+        ),
         "__file__": os.path.abspath("fix_engine.py"),
     }
     exec(code, ns)
@@ -261,3 +272,100 @@ def test_review_ladder_uses_openrouter_nemotron_first_and_lm_only_on_exhaustion(
         {"kind": "review_rejected", "stage": "frontier"},
         {"provider": "anthropic", "model": "claude-sonnet-5.5"},
     )
+
+    # Case 5: openrouter_free_first=False omits OpenRouter :free seats and starts at LM workers.
+    ladder_off = ns["_review_ladder"]({"openrouter_free_first": False})
+    assert [c["model"] for c in ladder_off["filters"]] == ["lm:review", "lm:review_deep"]
+
+
+def test_openrouter_free_first_knob_and_requirements_forwarding():
+    """openrouter_free_first=False opts out cleanly; call_llm honors LlmRequirements."""
+    import model_selection
+
+    cands = [
+        {"provider": "openrouter", "model": "nvidia/nemotron-3-ultra-550b-a55b:free",
+         "key": ("openrouter", "", "nvidia/nemotron-3-ultra-550b-a55b:free"),
+         "available": True,
+         "caps": {"cost_tier": "free", "capability_rank": 88, "max_complexity": "large",
+                  "context_window": 131072, "supports_tools": True}},
+        {"provider": "openrouter", "model": "nvidia/nemotron-3.5-lightning:free",
+         "key": ("openrouter", "", "nvidia/nemotron-3.5-lightning:free"),
+         "available": True,
+         "caps": {"cost_tier": "free", "capability_rank": 82, "max_complexity": "large",
+                  "context_window": 131072, "supports_tools": True}},
+        {"provider": "openrouter", "model": "openrouter/free",
+         "key": ("openrouter", "", "openrouter/free"),
+         "available": True,
+         "caps": {"cost_tier": "free", "capability_rank": 50, "max_complexity": "medium",
+                  "context_window": 32768, "supports_tools": True}},
+    ]
+    tried = []
+    lm_calls = []
+
+    def try_ok(cand, *a, **k):
+        tried.append(cand["model"])
+        return "REPLY:" + cand["model"], None
+
+    ns = _load_llm_free_helpers(
+        cands, try_ok, lm_fn=lambda task, *a, **k: (lm_calls.append(task), "LM:" + task)[1],
+    )
+
+    # 1. openrouter_free_first=False skips OpenRouter completely and uses LM directly.
+    assert ns["openrouter_free_candidates"]({"openrouter_free_first": False}) == []
+    out = ns["call_llm"]("log prompt", lm_task="log_review", config={"openrouter_free_first": False})
+    assert out == "LM:log_review"
+    assert tried == [] and lm_calls == ["log_review"]
+
+    # 2. exclude_models skips the excluded Nemotron Ultra and selects Lightning.
+    lm_calls.clear()
+    reqs_excl = model_selection.LlmRequirements(
+        complexity="large", exclude_models=("nvidia/nemotron-3-ultra-550b-a55b:free",),
+    )
+    out2 = ns["call_llm"]("review prompt", lm_task="review", config={}, requirements=reqs_excl)
+    assert out2 == "REPLY:nvidia/nemotron-3.5-lightning:free"
+    assert tried == ["nvidia/nemotron-3.5-lightning:free"]
+
+    # 3. Large complexity + 60k context skips openrouter/free (medium, 32k) and keeps 128k large models.
+    filtered = [c["model"] for c in ns["openrouter_free_candidates"](
+        {}, requirements=model_selection.LlmRequirements(complexity="large", min_context_tokens=60000),
+    )]
+    assert filtered == [
+        "nvidia/nemotron-3-ultra-550b-a55b:free",
+        "nvidia/nemotron-3.5-lightning:free",
+    ]
+
+    # 4. restrict="local" excludes OpenRouter (cloud) and falls through to LM workers.
+    tried.clear()
+    out3 = ns["call_llm"](
+        "local prompt", lm_task="scout", config={},
+        requirements=model_selection.LlmRequirements(restrict="local"),
+    )
+    assert out3 == "LM:scout"
+    assert tried == [] and lm_calls == ["scout"]
+
+
+def test_try_candidate_openrouter_free_credit_and_429_cool_model_only():
+    """OpenRouter :free quota/429 trips per-model rate CB (5-15m), never the 1h endpoint credit CB."""
+    import tests.test_llm_client_requirements_path as req_tests
+
+    ns = req_tests._load_ns()
+    free_cand = {
+        "key": ("openrouter", "", "nvidia/nemotron-3-ultra-550b-a55b:free"),
+        "provider": "openrouter",
+        "model": "nvidia/nemotron-3-ultra-550b-a55b:free",
+        "base_url": "",
+        "api_key": "k",
+        "caps": {"cost_tier": "free"},
+    }
+    ns["_test_calls"]["raise_exc"] = lambda p, m: ns["LLMCreditExhausted"]("free quota Retry-After: 180")
+    res, err = ns["_try_candidate"](free_cand, [], None, False, None, {})
+    assert res is None and err == "rate_limited"
+    assert 170 <= ns["_cb_remaining"](ns["_MODEL_RATE_CB"], free_cand["key"]) <= 185
+    assert ns["_cb_remaining"](ns["_ENDPOINT_CREDIT_CB"], ns["_endpoint_key"]("openrouter", "")) == 0
+
+    ns["_MODEL_RATE_CB"].clear()
+    ns["_test_calls"]["raise_exc"] = lambda p, m: Exception("429 Too Many Requests")
+    res2, err2 = ns["_try_candidate"](free_cand, [], None, False, None, {})
+    assert res2 is None and err2 == "rate_limited"
+    assert 290 <= ns["_cb_remaining"](ns["_MODEL_RATE_CB"], free_cand["key"]) <= 305
+    assert ns["_cb_remaining"](ns["_ENDPOINT_CREDIT_CB"], ns["_endpoint_key"]("openrouter", "")) == 0
