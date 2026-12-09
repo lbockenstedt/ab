@@ -3007,6 +3007,7 @@ async def settings_page(request: Request):
     config.setdefault("slow_findings_to_ops", True)
     config.setdefault("ops_alerts_auto_dismiss", True)
     config.setdefault("fix_frontier_last_attempt", True)
+    config.setdefault("openrouter_free_first", True)
     config.setdefault("escalation_specific_titles", True)
     # Project skills (skills_loader.py) — repo-committed recipes (add-simulation,
     # dual-copy-guard, ...) AppBuilder follows for fix/build work. Feature
@@ -3982,6 +3983,7 @@ async def save_settings(request: Request):
     config_data["slow_findings_to_ops"] = data.get("slow_findings_to_ops") == "on"
     config_data["ops_alerts_auto_dismiss"] = data.get("ops_alerts_auto_dismiss") == "on"
     config_data["fix_frontier_last_attempt"] = data.get("fix_frontier_last_attempt") == "on"
+    config_data["openrouter_free_first"] = data.get("openrouter_free_first") == "on"
     # Title hub-escalated log issues after the actual problem (log_scan, default on).
     config_data["escalation_specific_titles"] = data.get("escalation_specific_titles") == "on"
     # Hub health check (health_check.py): on/off plus every threshold. A blank or

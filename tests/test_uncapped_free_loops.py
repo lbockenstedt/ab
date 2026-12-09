@@ -92,3 +92,58 @@ def test_pr_remediate_strict_three_turn_cloud_cap_and_free_rounds_uncharged():
     pending, reason = pr_remediate.remediation_pending(rec_fuse, cfg)
     assert pending is False
     assert "safety limit" in reason
+
+
+def test_can_continue_stops_free_only_loop_and_enforces_fuse_even_when_cloud_allowed():
+    """Free-only / closed-spend-gate loops terminate cleanly instead of spinning forever."""
+    cfg = {"fix_frontier_last_attempt": True, "free_stall_limit": 2, "free_max_rounds": 20}
+
+    # Case 1: Free-only setup (every attempt answered by free provider, never improving).
+    # Round 1 (stagnant) -> continue free; Round 2 (stagnant) -> cloud_allowed=True (1 try);
+    # Round 3 (still answered by free, stagnant) -> STOP immediately (never spins to 20 or infinity).
+    p = fix_progress.FixProgress("free-only-stagnant")
+    rounds = 0
+    while p.can_continue(cfg, cloud_attempts=0, max_cloud_attempts=3):
+        rounds += 1
+        assert rounds <= 5, "free-only loop failed to terminate"
+        p.record({"kind": "tests_failed", "detail": "2 failed"}, "openrouter",
+                 model="nvidia/nemotron-3-ultra-550b-a55b:free")
+    assert rounds == 3
+    assert p.data["free_attempts"] == 3
+    assert p.cloud_allowed(cfg) is True
+    assert p.can_continue(cfg, cloud_attempts=0, max_cloud_attempts=3) is False
+
+    # Case 2: Post-unlock free fallback that DOES improve resets stagnation and keeps progressing.
+    p_imp = fix_progress.FixProgress("free-recovers")
+    p_imp.record({"kind": "tests_failed", "detail": "5 failed"}, "lm", model="lm:coding")
+    p_imp.record({"kind": "tests_failed", "detail": "5 failed"}, "lm", model="lm:coding")
+    assert p_imp.cloud_allowed(cfg) is True
+    assert p_imp.can_continue(cfg, cloud_attempts=0, max_cloud_attempts=3) is True
+    p_imp.record({"kind": "tests_failed", "detail": "2 failed"}, "openrouter",
+                 model="nvidia/nemotron-3-ultra-550b-a55b:free")
+    assert p_imp.cloud_allowed(cfg) is False
+    assert p_imp.can_continue(cfg, cloud_attempts=0, max_cloud_attempts=3) is True
+
+    # Case 3: Unconditional free_max_rounds fuse stops even when cloud_allowed is True.
+    cfg_small_fuse = {"fix_frontier_last_attempt": True, "free_stall_limit": 2, "free_max_rounds": 4}
+    p_fuse = fix_progress.FixProgress("fuse-while-cloud-allowed")
+    p_fuse.record({"kind": "invalid_json", "detail": "bad"}, "lm", model="lm:coding")
+    p_fuse.record({"kind": "syntax", "detail": "syntax"}, "lm", model="lm:coding")
+    p_fuse.record({"kind": "syntax", "detail": "syntax"}, "lm", model="lm:coding")
+    p_fuse.record({"kind": "syntax", "detail": "syntax"}, "lm", model="lm:coding")
+    assert p_fuse.data["free_attempts"] == 4
+    assert p_fuse.cloud_allowed(cfg_small_fuse) is True
+    assert p_fuse.free_fuse_reached(cfg_small_fuse) is True
+    assert p_fuse.can_continue(cfg_small_fuse, cloud_attempts=0, max_cloud_attempts=3) is False
+
+    # Case 4: Cloud turns work up to 3, then hard stop; spend gate closing mid-cloud also stops cleanly.
+    p_cloud = fix_progress.FixProgress("cloud-then-gate-closes")
+    p_cloud.record({"kind": "tests_failed", "detail": "3 failed"}, "lm", model="lm:coding")
+    p_cloud.record({"kind": "tests_failed", "detail": "3 failed"}, "lm", model="lm:coding")
+    assert p_cloud.can_continue(cfg, cloud_attempts=0, max_cloud_attempts=3) is True
+    p_cloud.record({"kind": "tests_failed", "detail": "3 failed"}, "anthropic", model="claude-opus-5.5")
+    assert p_cloud.can_continue(cfg, cloud_attempts=1, max_cloud_attempts=3) is True
+    assert p_cloud.can_continue(cfg, cloud_attempts=3, max_cloud_attempts=3) is False
+    # Spend gate closes on turn 2 and falls back to a non-improving free reply -> stops cleanly.
+    p_cloud.record({"kind": "tests_failed", "detail": "3 failed"}, "lm", model="lm:coding")
+    assert p_cloud.can_continue(cfg, cloud_attempts=1, max_cloud_attempts=3) is False

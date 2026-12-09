@@ -107,6 +107,19 @@ class _FakeLlm:
     def _model_key(self, provider, base_url, model):
         return (provider, base_url, model)
 
+    def __getattr__(self, name):
+        if name in ("openrouter_free_first_enabled", "_is_openrouter_free_model", "_openrouter_free_sort_key"):
+            src = open("llm_client.py", encoding="utf-8").read()
+            segs = [
+                ast.get_source_segment(src, node)
+                for node in ast.parse(src).body
+                if isinstance(node, ast.FunctionDef) and node.name == name
+            ]
+            ns = {"model_registry": __import__("model_registry")}
+            exec("\n\n".join(segs), ns)
+            return ns[name]
+        raise AttributeError(name)
+
 
 def _engine(candidates, **extra):
     ns = {"llm_client": _FakeLlm(candidates), "_get_provider_config": lambda n, c: (None,) * 4,

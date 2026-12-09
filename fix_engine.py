@@ -3693,24 +3693,14 @@ def _review_ladder(config, builder_n=None, builder_key=None):
         return ((builder_key is not None and c.get("key") == builder_key)
                 or (builder_model is not None and c.get("model") == builder_model))
 
-    def _or_free_rank(c):
-        """Order OpenRouter :free seats: Nemotron first (highest rank), then *:free, then router."""
-        m = (c.get("model") or "").lower().strip()
-        rank = int(((c.get("caps") or {}).get("capability_rank")) or 0)
-        bucket = 0 if "nemotron" in m else (2 if m == "openrouter/free" else 1)
-        return (bucket, -rank, m)
-
     or_free_filters = []
-    for c in candidates:
-        if not c.get("available", True) or _is_builder(c):
-            continue
-        prov = (c.get("provider") or "").lower().strip()
-        m = (c.get("model") or "").lower().strip()
-        is_free = (((c.get("caps") or {}).get("cost_tier") == "free")
-                   or m.endswith(":free") or m == "openrouter/free")
-        if prov == "openrouter" and is_free:
-            or_free_filters.append({**c, "_review_filter_tier": "openrouter_free"})
-    or_free_filters.sort(key=_or_free_rank)
+    if llm_client.openrouter_free_first_enabled(config):
+        for c in candidates:
+            if not c.get("available", True) or _is_builder(c):
+                continue
+            if llm_client._is_openrouter_free_model(c.get("provider"), c.get("model"), c.get("caps")):
+                or_free_filters.append({**c, "_review_filter_tier": "openrouter_free"})
+        or_free_filters.sort(key=llm_client._openrouter_free_sort_key)
 
     filters = or_free_filters + _lm_review_filters(config)
     for lid in policy.get("ladder", []):
@@ -5338,6 +5328,8 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
             local_first = False
         requirements = dataclasses.replace(
             requirements, min_context_tokens=max(requirements.min_context_tokens, len(prompt) // 4))
+        # Preserve caller exclusions/complexity/context before cloud ladder/allowlist rules narrow the pool.
+        _free_reqs = requirements
         if isinstance(used_model_out, dict):
             used_model_out["prompt_chars"] = len(prompt)  # for the failure log
             # Drop anything the total-context cap cut off the end of the prompt.
@@ -5379,11 +5371,11 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
         # falls through to the cloud picker only when authorized.
         if local_first:
             _try_or_free = getattr(llm_client, "try_openrouter_free", None)
-            if callable(_try_or_free):
+            if callable(_try_or_free) and llm_client.openrouter_free_first_enabled(config):
                 _or_reply = _try_or_free(
                     prompt, "You are a master coder. Only return a JSON object.",
                     config, task_id=task_id, used_model_out=used_model_out,
-                    exclude_models=requirements.exclude_models or (),
+                    requirements=_free_reqs,
                     repo_checkout_path=repo_path if _native else None,
                     enable_native_tools=_native, profile="readonly",
                 )
@@ -6978,9 +6970,9 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
             cloud_attempts = 0
             unscored_errors = 0
             while True:
-                if cloud_attempts >= max_attempts or unscored_errors >= max_attempts:
+                if unscored_errors >= max_attempts:
                     break
-                if not progress.cloud_allowed(config) and not progress.should_continue_free(config):
+                if not progress.can_continue(config, cloud_attempts, max_attempts):
                     break
                 attempt += 1
                 failure_before = last_failure
@@ -7302,6 +7294,7 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                             # this model and raises complexity one rank so the
                             # picker reaches for something stronger.
                             if (escalate and final_confidence < min_conf
+                                    and not progress.free_fuse_reached(config)
                                     and (not progress.cloud_allowed(config) or cloud_attempts + 1 < max_attempts)):
                                 logger.info(
                                     f"Fix verified but confidence {final_confidence:.0%} < "
