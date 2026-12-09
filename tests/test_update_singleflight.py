@@ -16,6 +16,16 @@ import pytest
 
 
 @pytest.fixture
+def activity_guard(monkeypatch):
+    """Isolate the process-local gate from other tests."""
+    import fix_update_guard
+    monkeypatch.setattr(fix_update_guard, "_active", 0)
+    monkeypatch.setattr(fix_update_guard, "_barrier", None)
+    monkeypatch.setattr(fix_update_guard, "_local", threading.local())
+    return fix_update_guard
+
+
+@pytest.fixture
 def updater(tmp_path):
     """Execute the actual updater against fake git/process I/O and a private marker."""
     events, stored, state = [], {"last_known_good_commit": "older", "failed_commits": []}, {}
@@ -110,6 +120,10 @@ def updater(tmp_path):
         "load_update_state": lambda: copy.deepcopy(stored), "save_update_state": save,
         "get_version": lambda: "test", "_UPDATE_CHECK_LOCK": threading.Lock(),
         "_UPDATE_RECOVERY_COMMIT": None,
+        "datetime": N(now=lambda: datetime(2026, 1, 1, 12)),
+        "fix_update_guard": N(begin_update=lambda **kwargs: True,
+                              finish_update=lambda outcome: None),
+        "local_requests": N(unresolved_fix_status=lambda: "clear"),
         "tempfile": N(NamedTemporaryFile=lambda **kwargs: marker_file(
             lambda: tempfile.NamedTemporaryFile(**kwargs))),
         "open": lambda path, mode: marker_file(lambda: open(path, mode)),
@@ -197,14 +211,14 @@ def test_absent_marker_retains_normal_baseline_updates(updater, restart_pending)
     assert updater.stored["last_known_good_commit"] == "old"
 
 
-def test_manual_update_runs_blocking_checker_off_the_event_loop():
+def test_manual_update_runs_blocking_checker_off_the_event_loop(caplog):
     """Check thread ownership directly, without a flaky elapsed-time threshold."""
     loop_thread = threading.get_ident()
     called = []
 
-    def check():
+    def check(*, manual=False):
         """Record the execution thread at the synchronous git-work boundary."""
-        called.append(threading.get_ident())
+        called.append((threading.get_ident(), manual))
         return None, "No updates available."
 
     source = Path(__file__).resolve().parents[1] / "routes.py"
@@ -213,11 +227,343 @@ def test_manual_update_runs_blocking_checker_off_the_event_loop():
     node.decorator_list = []
     ns = {"asyncio": asyncio, "check_for_updates": check, "logger": logging.getLogger("route-test")}
     exec(compile(ast.Module(body=[node], type_ignores=[]), str(source), "exec"), ns)
+    caplog.set_level(logging.INFO, logger="route-test")
     assert asyncio.run(ns["update_now"]()) == {"status": "success", "message": "No updates available.", "restarting": False}
     # An applied update schedules a restart, which the WebUI covers with its splash.
-    ns["check_for_updates"] = lambda: (True, "Update found. Restarting...")
+    ns["check_for_updates"] = lambda **kwargs: (True, "Update found. Restarting...")
     assert asyncio.run(ns["update_now"]())["restarting"] is True
-    assert len(called) == 1 and called[0] != loop_thread
+    assert len(called) == 1 and called[0][0] != loop_thread and called[0][1] is True
+    assert "Manual update check: Update found. Restarting..." in caplog.text
+
+
+def test_active_fix_defers_before_any_checkout_io_then_resumes(updater, activity_guard, caplog):
+    """A running owner blocks the whole transaction, not just its restart."""
+    entered, finish = threading.Event(), threading.Event()
+
+    @activity_guard.track
+    def fix():
+        """Hold an actual admitted owner until the test releases it."""
+        entered.set()
+        assert finish.wait(5)
+
+    updater.ns["fix_update_guard"] = activity_guard
+    updater.scenario.update(kind="success", remote="new")
+    caplog.set_level(logging.INFO, logger="update-test")
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(fix)
+        try:
+            assert entered.wait(5)
+            assert updater.check()[0] is False
+            assert updater.events == [] and not updater.marker.exists()
+            assert [r.getMessage() for r in caplog.records].count(
+                "Update deferred: fix work is active or an update is restarting.") == 1
+        finally:
+            finish.set()
+        future.result(5)
+    assert updater.check()[0] is True
+    assert updater.marker.read_text() == "new"
+
+
+def test_update_reservation_blocks_new_admission_until_safe_exit(updater, activity_guard):
+    """A fix racing the fetch cannot enter while reset and verification run."""
+    fetching, release, attempted, entered = (threading.Event() for _ in range(4))
+
+    def fetch():
+        """Pause the update after admission was reserved."""
+        fetching.set()
+        assert release.wait(5)
+
+    @activity_guard.track
+    def fix():
+        """Record entry into the protected fix body."""
+        entered.set()
+
+    def submit_fix():
+        """Expose the fix attempt before waiting on the barrier."""
+        attempted.set()
+        fix()
+
+    updater.ns["fix_update_guard"] = activity_guard
+    updater.scenario["fetch"] = fetch
+    with ThreadPoolExecutor(2) as pool:
+        update = pool.submit(updater.check)
+        try:
+            assert fetching.wait(5)
+            future = pool.submit(submit_fix)
+            assert attempted.wait(5)
+            assert not entered.is_set()
+        finally:
+            release.set()
+        assert update.result(5) == (None, "No updates available.")
+        future.result(5)
+        assert entered.is_set()
+
+
+def test_fix_cannot_start_during_remote_status_lookup(updater, activity_guard):
+    """The idle observation and receipt lookup share the same admission barrier."""
+    checking, release, attempted, entered = (threading.Event() for _ in range(4))
+
+    def status():
+        """Pause the receipt check while a fix attempts admission."""
+        checking.set()
+        assert release.wait(5)
+        return "clear"
+
+    @activity_guard.track
+    def fix():
+        """Observe actual entry into fix work."""
+        entered.set()
+
+    def attempt():
+        """Announce the attempted admission."""
+        attempted.set()
+        fix()
+
+    updater.ns.update(fix_update_guard=activity_guard,
+                      local_requests=N(unresolved_fix_status=status))
+    with ThreadPoolExecutor(2) as pool:
+        update = pool.submit(updater.check)
+        try:
+            assert checking.wait(5)
+            future = pool.submit(attempt)
+            assert attempted.wait(5)
+            assert not entered.is_set()
+        finally:
+            release.set()
+        assert update.result(5) == (None, "No updates available.")
+        future.result(5)
+    assert entered.is_set()
+
+
+def test_manual_click_waits_for_scheduled_deferral_then_overrides(updater, activity_guard):
+    """A click concurrent with a status lookup is not silently discarded."""
+    checking, release, attempted = (threading.Event() for _ in range(3))
+
+    def status():
+        """Delay and then defer the scheduled check."""
+        checking.set()
+        assert release.wait(5)
+        return "unknown"
+
+    def manual():
+        """Run the click on a separate worker thread."""
+        attempted.set()
+        return updater.check(manual=True)
+
+    updater.ns.update(fix_update_guard=activity_guard,
+                      local_requests=N(unresolved_fix_status=status))
+    updater.scenario.update(kind="success", remote="new")
+    with ThreadPoolExecutor(2) as pool:
+        scheduled = pool.submit(updater.check)
+        try:
+            assert checking.wait(5)
+            click = pool.submit(manual)
+            assert attempted.wait(5)
+        finally:
+            release.set()
+        assert scheduled.result(5)[0] is False
+        assert click.result(5)[0] is True
+    assert updater.marker.read_text() == "new"
+
+
+def test_manual_wait_is_bounded(updater):
+    """A stuck update check cannot hold the manual route's worker indefinitely."""
+    calls = []
+
+    def busy(**kwargs):
+        """Record the lock timeout without a real wait."""
+        calls.append(kwargs)
+        return False
+
+    updater.ns["_UPDATE_CHECK_LOCK"] = N(acquire=busy)
+    assert updater.check(manual=True) == (False, "Update check already in progress.")
+    assert calls == [{"timeout": 60}] and updater.events == []
+
+
+def test_all_concurrent_fixes_must_finish_before_update(updater, activity_guard):
+    """One completed owner cannot hide another concurrent live owner."""
+    entered = [threading.Event(), threading.Event()]
+    finish = [threading.Event(), threading.Event()]
+
+    @activity_guard.track
+    def fix(index):
+        """Hold this particular owner until released."""
+        entered[index].set()
+        assert finish[index].wait(5)
+
+    updater.ns["fix_update_guard"] = activity_guard
+    with ThreadPoolExecutor(2) as pool:
+        futures = [pool.submit(fix, index) for index in range(2)]
+        try:
+            assert all(event.wait(5) for event in entered)
+            finish[0].set()
+            futures[0].result(5)
+            assert updater.check()[0] is False and updater.events == []
+        finally:
+            finish[1].set()
+        futures[1].result(5)
+    assert updater.check() == (None, "No updates available.")
+
+
+def test_success_keeps_admissions_closed_until_restart(updater, activity_guard):
+    """The watchdog may restart immediately after marker publication."""
+    attempted, entered = threading.Event(), threading.Event()
+
+    @activity_guard.track
+    def fix():
+        """Signal only when admitted."""
+        entered.set()
+
+    def attempt():
+        """Attempt admission while the restart marker is durable."""
+        attempted.set()
+        fix()
+
+    updater.ns["fix_update_guard"] = activity_guard
+    updater.scenario.update(kind="success", remote="new")
+    assert updater.check()[0] is True
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(attempt)
+        try:
+            assert attempted.wait(5)
+            assert not entered.is_set()
+            assert activity_guard._barrier == "restart"
+        finally:
+            activity_guard.finish_update("safe")
+        future.result(5)
+    assert entered.is_set()
+
+
+@pytest.mark.parametrize("hour,minute,manual,allowed", [
+    (1, 59, False, False), (2, 0, False, True), (2, 59, False, True),
+    (3, 0, False, False), (12, 0, True, True), (12, 0, False, False),
+])
+def test_overrides_are_only_manual_or_local_two_am(updater, activity_guard, hour, minute, manual, allowed, caplog):
+    """An ordinary scheduled check never inherits the manual override."""
+    entered, finish = threading.Event(), threading.Event()
+
+    @activity_guard.track
+    def fix():
+        """Keep an owner active during the check."""
+        entered.set()
+        assert finish.wait(5)
+
+    updater.ns.update(fix_update_guard=activity_guard,
+                      datetime=N(now=lambda: datetime(2026, 1, 1, hour, minute)))
+    updater.scenario.update(kind="success", remote="new")
+    updater.ns["local_requests"] = N(unresolved_fix_status=lambda: "unknown")
+    caplog.set_level(logging.INFO, logger="update-test")
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(fix)
+        try:
+            assert entered.wait(5)
+            result = updater.check(manual=manual)
+            assert result[0] is (True if allowed else False)
+            assert bool(updater.events) is allowed
+            messages = [r.getMessage() for r in caplog.records]
+            assert ("Update deferred: fix work is active or an update is restarting." in messages) is not allowed
+            if allowed:
+                assert any("New version detected" in msg for msg in messages)
+        finally:
+            finish.set()
+        future.result(5)
+
+
+@pytest.mark.parametrize("status", ["running", "unknown", "unavailable", "checking"])
+def test_uncertain_remote_fix_fails_closed_and_later_resumes(updater, activity_guard, status):
+    """Receipt uncertainty does not mutate disk, and a later clear status resumes."""
+    updater.ns["fix_update_guard"] = activity_guard
+    updater.ns["local_requests"] = N(unresolved_fix_status=lambda: status)
+    updater.scenario.update(kind="success", remote="new")
+    assert updater.check()[0] is False
+    assert updater.events == [] and not updater.marker.exists()
+    updater.ns["local_requests"].unresolved_fix_status = lambda: "clear"
+    assert updater.check()[0] is True
+
+
+def test_receipt_read_exception_fails_closed(updater, activity_guard):
+    """An unreadable receipt journal cannot be interpreted as no work."""
+    def broken():
+        """Simulate a corrupt or unavailable journal."""
+        raise OSError("receipt unavailable")
+    updater.ns.update(fix_update_guard=activity_guard,
+                      local_requests=N(unresolved_fix_status=broken))
+    assert updater.check()[0] is False
+    assert updater.events == [] and activity_guard._barrier is None
+
+
+def test_failed_rollback_retains_barrier_until_recovered(updater, activity_guard):
+    """A failed reset is not safe to reopen to new owners."""
+    updater.ns["fix_update_guard"] = activity_guard
+    updater.scenario.update(kind="syntax", remote="new", rollback_fail=True)
+    assert updater.check()[0] is None
+    assert activity_guard._barrier == "recovery"
+    updater.scenario.update(kind="no_change", remote="old", rollback_fail=False)
+    assert updater.check() == (None, "No updates available.")
+    assert activity_guard._barrier is None
+
+
+def test_nested_and_exceptional_fix_owners_release(activity_guard):
+    """Nested work counts once and exceptions always release the admission."""
+    @activity_guard.track
+    def inner():
+        """Check nesting and raise through both owners."""
+        assert activity_guard._active == 1
+        raise ValueError("failure")
+
+    @activity_guard.track
+    def outer():
+        """Exercise reentrant admission."""
+        inner()
+
+    with pytest.raises(ValueError):
+        outer()
+    assert activity_guard._active == 0
+    assert activity_guard.begin_update()
+    activity_guard.finish_update("safe")
+
+
+def test_stale_processing_history_does_not_block_idle_update(updater, activity_guard):
+    """Persisted processing labels do not imply an in-process owner."""
+    updater.ns["fix_update_guard"] = activity_guard
+    updater.state["processed"] = {"a/b:1": {"status": "processing"}}
+    updater.scenario.update(kind="success", remote="new")
+    assert updater.check()[0] is True
+
+
+@pytest.mark.parametrize("module,name", [
+    ("fix_engine", "process_single_issue"),
+    ("pr_review", "fix_one_pr"),
+    ("pr_review", "fix_pr_description"),
+    ("pr_remediate", "auto_remediate_pr"),
+    ("feature_build", "build_feature"),
+])
+def test_real_fix_entry_points_obey_barrier(activity_guard, module, name):
+    """Every real fix admission waits before reaching its underlying function."""
+    import importlib
+    import main  # noqa: F401 - initialise the application's existing import cycle
+    function = getattr(importlib.import_module(module), name)
+    assert hasattr(function, "__wrapped__")
+    attempted, finished = threading.Event(), threading.Event()
+
+    def invoke():
+        """Missing arguments raise only after the actual admission barrier."""
+        attempted.set()
+        try:
+            function()
+        except TypeError:
+            finished.set()
+
+    assert activity_guard.begin_update()
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(invoke)
+        try:
+            assert attempted.wait(5)
+            assert not finished.is_set()
+        finally:
+            activity_guard.finish_update("safe")
+        future.result(5)
+    assert finished.is_set() and activity_guard._active == 0
 
 
 @pytest.mark.parametrize("stage", ["open", "write", "close", "replace"])
@@ -311,11 +657,28 @@ def _run_worker_once(updater, check):
              and node.name in ("updater_worker", "_log_restart_event")]
     ns = updater.ns
     ns.update(check_for_updates=check,
-              datetime=datetime, time=N(sleep=stop), UPDATER_INTERVAL_SECONDS=1)
+              time=N(sleep=stop), UPDATER_INTERVAL_SECONDS=1)
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), "exec"), ns)
     with pytest.raises(StopLoop):
         ns["updater_worker"]()
     assert updater.stored["last_update_check_ts"]
+
+
+def test_worker_logs_active_fix_deferral_without_restart_failure(updater, activity_guard, caplog):
+    """A suppressed False result still has one INFO log and keeps its heartbeat."""
+    updater.ns["fix_update_guard"] = activity_guard
+    caplog.set_level(logging.INFO, logger="update-test")
+
+    @activity_guard.track
+    def fix():
+        """Run one worker cycle while an actual fix owner is active."""
+        _run_worker_once(updater, updater.check)
+
+    fix()
+    assert [r.getMessage() for r in caplog.records].count(
+        "Update deferred: fix work is active or an update is restarting.") == 1
+    assert not updater.state.get("restart_log")
+    assert "repo" not in updater.events and "fetch" not in updater.events
 
 
 @pytest.mark.parametrize("updated, expected", [(False, []), (None, ["failed"]), (True, ["ok"])])

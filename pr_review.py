@@ -80,6 +80,7 @@ from app_state import (ReviewPersistenceError, update_task_state, set_task_step,
 import feature_boundary
 import feature_allowlist
 import fix_failures
+import fix_update_guard
 import pr_panel_receipts
 from branch_policy import AUTO_BRANCH_PREFIXES_BY_KIND, DEFAULT_AUTO_PREFIXES, DEFAULT_PROTECTED, is_release_locked, parse_names
 from pr_actions import approve_pr, merge_pr
@@ -2729,6 +2730,9 @@ def fix_pr_description(repo_full_name, number, config=None, used_model_out=None)
         _release_issue(lock_id)
 
 
+fix_pr_description = fix_update_guard.track(fix_pr_description)
+
+
 def _fix_pr_description_locked(repo_full_name, number, config=None, used_model_out=None):
     """Repair a PR's DESCRIPTION when that is what the panel is objecting to.
 
@@ -3551,6 +3555,9 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
         finally:
             _release_issue(lock_id)
 
+
+# Track the entire fix, including its marker and publication cleanup.
+fix_one_pr = fix_update_guard.track(fix_one_pr)
 
 # Held while a scan reviews PRs, so the hourly scan_open_prs and the promotion
 # fast lane (scan_promotion_prs) never review the same PR at the same time.
