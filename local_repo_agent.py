@@ -56,8 +56,10 @@ class PoolToolAdapter:
             if self._changes_existing_files(final) and not self._has_source_read(messages):
                 if not tools:
                     raise LocalAgentResponseError("Local fix returned edits without a successful repository read")
+                # host_nudge is set only here, never copied from model JSON, so callers can
+                # tell this host-generated prompt apart from a final answer.
                 return {"text": "I must read the source file with read_file before proposing edits.",
-                        "tool_calls": None}
+                        "tool_calls": None, "host_nudge": True}
         return result
 
     def _changes_existing_files(self, final):

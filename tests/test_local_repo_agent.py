@@ -4,7 +4,7 @@ import json
 import pytest
 
 import repo_tools
-from local_repo_agent import PoolToolAdapter, run_pool_repo_agent
+from local_repo_agent import LocalAgentResponseError, PoolToolAdapter, run_pool_repo_agent
 
 
 def _call(name="read_file", arguments=None):
@@ -394,3 +394,64 @@ def test_iteration_cap_exhausted_without_read_raises_valueerror(tmp_path):
         run_pool_repo_agent(complete, [], str(tmp_path), max_iterations=3)
     # The model was given bounded attempts before the ValueError was raised.
     assert len(turns) >= 2
+
+
+PREMATURE_EDITS = {"edits": [{"file": "app.py", "search": "VALUE = 1", "replace": "VALUE = 2"}]}
+
+
+def test_fix_edit_invalid_final_is_a_local_fix_error(tmp_path):
+    """Malformed final output is classified as a retryable local response error."""
+    with pytest.raises(repo_tools.LocalFixError, match="not valid JSON"):
+        repo_tools.run_local_fix_agent(lambda *_: {"text": "not JSON"}, [], str(tmp_path))
+
+
+def test_fix_edit_premature_final_is_nudged_then_reads_and_finishes(tmp_path):
+    """A real premature final JSON gets a read_file nudge, then the valid final is returned."""
+    (tmp_path / "app.py").write_text("VALUE = 1\n")
+    replies = iter([PREMATURE_EDITS, _call("read_file"), PREMATURE_EDITS])
+    prompts = []
+
+    def complete(prompt):
+        """Return the scripted model turns and keep each prompt for inspection."""
+        prompts.append(json.loads(prompt))
+        return json.dumps(next(replies))
+
+    out = run_pool_repo_agent(complete, [{"role": "user", "content": "Fix app.py"}],
+                              str(tmp_path), profile="fix_edit", max_iterations=4)
+    assert json.loads(out) == PREMATURE_EDITS
+    assert (tmp_path / "app.py").read_text() == "VALUE = 1\n"
+    assert len(prompts) == 3
+    nudge_turn = prompts[1]["conversation"]
+    assert nudge_turn[-1]["role"] == "user" and "read_file" in nudge_turn[-1]["content"]
+
+
+def test_fix_edit_repeated_premature_final_stops_at_step_limit(tmp_path):
+    """Repeated premature finals are bounded by max_iterations and never change the checkout."""
+    (tmp_path / "app.py").write_text("VALUE = 1\n")
+    calls = []
+
+    def complete(prompt):
+        """Always return the same premature final JSON without reading."""
+        calls.append(prompt)
+        return json.dumps(PREMATURE_EDITS)
+
+    with pytest.raises(LocalAgentResponseError, match="tool-step limit"):
+        run_pool_repo_agent(complete, [], str(tmp_path), profile="fix_edit", max_iterations=3)
+    assert len(calls) == 3
+    assert (tmp_path / "app.py").read_text() == "VALUE = 1\n"
+
+
+def test_model_supplied_host_nudge_marker_is_not_a_protocol_envelope(tmp_path):
+    """A host_nudge key in model JSON is ordinary final output, not a nudge request."""
+    (tmp_path / "app.py").write_text("VALUE = 1\n")
+    final = {"host_nudge": True, "no_change": "already correct", "edits": []}
+    calls = []
+
+    def complete(prompt):
+        """Return the marker-bearing final answer on the first turn."""
+        calls.append(prompt)
+        return json.dumps(final)
+
+    out = run_pool_repo_agent(complete, [], str(tmp_path), profile="fix_edit", max_iterations=3)
+    assert json.loads(out) == final
+    assert len(calls) == 1

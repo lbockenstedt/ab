@@ -735,10 +735,21 @@ def run_local_fix_agent(call_llm_fn, messages, repo_checkout_path, *, max_iterat
             result = call_llm_fn(conversation, BUILD_TOOLS)
             if not isinstance(result, dict):
                 raise LocalFixError("Local fix agent returned an invalid response")
+            # Host nudge: the model proposed edits before reading. Ask for a read and
+            # loop; each nudge uses one iteration, so the step limit bounds repeats.
+            if result.get("host_nudge") is True:
+                conversation.append({"role": "assistant", "content":
+                                     "Final JSON not accepted: it proposes edits before a successful read_file."})
+                conversation.append({"role": "user", "content":
+                                     "Call read_file on each existing file you will change, then return the final JSON."})
+                continue
             calls = result.get("tool_calls") or []
             if not calls:
                 # Translate only a complete, error-free tool session into fix edits.
-                final = json.loads(result.get("text") or "")
+                try:
+                    final = json.loads(result.get("text") or "")
+                except ValueError as exc:
+                    raise LocalFixError("Local fix final output is not valid JSON") from exc
                 if not isinstance(final, dict):
                     raise LocalFixError("Local fix agent must return a JSON object")
                 if failures or syntax_errors:
