@@ -4033,6 +4033,8 @@ async def save_settings(request: Request):
     config_data["REVIEW_MODEL_LADDER"] = data.get("REVIEW_MODEL_LADDER") == "on"
     if "LM_REPO_TOOLS_present" in data:
         config_data["LM_REPO_TOOLS"] = data.get("LM_REPO_TOOLS") == "on"
+    if "LOCAL_FIX_EDIT_TOOLS_present" in data:
+        config_data["LOCAL_FIX_EDIT_TOOLS"] = data.get("LOCAL_FIX_EDIT_TOOLS") == "on"
     # Model-policy overrides (blank = use .github/model-policy.json): who reviews, who
     # writes, and the bar. A bad confidence is dropped, never saved.
     for _k in ("REVIEW_LADDER_MODELS", "REVIEW_FRONTIER_FOR_CLAUDE", "REVIEW_FRONTIER_FOR_OTHER",
