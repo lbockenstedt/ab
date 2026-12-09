@@ -1422,6 +1422,7 @@ async def get_task_details(task_id: str = None):
             "elapsed_seconds": int(duration.total_seconds()),
             "phase": task["name"],
             "step": current_step,
+            "log": mission_control.task_log(task),
             "stream": task["stream"]
         }
 
