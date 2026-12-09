@@ -202,6 +202,12 @@ def upgrade_registry(config, *, log=None):
         changed = True
         log.info("LLM registry: added the OpenRouter Free Models Router rule "
                     "(openrouter/free -> free tier).")
+    # Add OpenRouter free Nemotron capability rules.
+    _topped, _added_nemotron = model_registry.upgrade_openrouter_nemotron_free_rules(config["model_registry"])
+    if _added_nemotron:
+        config["model_registry"] = _topped
+        changed = True
+        log.info("LLM registry: added OpenRouter free Nemotron rules %s.", _added_nemotron)
 
     # Add per-model ollama_cloud rules.
     _topped, _added_oc = model_registry.upgrade_ollama_cloud_model_rules(config["model_registry"])

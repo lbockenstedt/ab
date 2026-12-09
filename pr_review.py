@@ -3222,14 +3222,37 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
                 fix_outcomes.record(repo_full_name, number, attempt, used_model_out.get("model"),
                                     result, reasons, ai_spend.tally(), from_feedback, note)
 
-            # Try up to the attempt limit, feeding each failure back to the model.
+            # Try free/local rounds while making progress; strict max_attempts (default 3)
+            # ceiling applies to paid cloud turns only.
             attempt = 0
+            cloud_attempts = 0
             last_stage = None  # ladder stage that rejected the last fix (fix_engine._ladder_result)
-            from fix_progress import FixProgress
+            from fix_progress import FixProgress, is_free_provider
             progress = FixProgress([repo_full_name, number, head_sha, fix_body])
-            while attempt < max_attempts:
+
+            def _record_and_is_last(kind, detail):
+                """Record failure, charge cloud_attempts only for paid calls, and check if loop must stop."""
+                nonlocal cloud_attempts
+                prov = used_model_out.get("provider")
+                mod = used_model_out.get("model")
+                tier = used_model_out.get("cost_tier")
+                is_free = is_free_provider(prov, mod, tier)
+                progress.record({"kind": kind, "detail": detail}, prov or "cloud", model=mod, cost_tier=tier)
+                if not is_free:
+                    cloud_attempts += 1
+                if cloud_attempts >= max_attempts:
+                    return True
+                if not progress.cloud_allowed(config) and not progress.should_continue_free(config):
+                    return True
+                return False
+
+            while True:
+                if cloud_attempts >= max_attempts:
+                    break
+                if not progress.cloud_allowed(config) and not progress.should_continue_free(config):
+                    break
                 attempt += 1
-                is_last = attempt == max_attempts
+                is_last = cloud_attempts + 1 >= max_attempts
                 if attempt > 1:
                     # Discard the rejected attempt's edits — every retry must
                     # start from the PR head, never from a half-applied fix.
@@ -3252,7 +3275,10 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
                 # later failure of another kind does not repeat it.
                 # (Same rule as fix_engine._frontier_rework_local, inlined: the helper is
                 # not in the module stubs the retry tests install.)
-                _local_first = last_stage == "frontier" and used_model_out.get("provider") != "lm"
+                _local_first = (last_stage == "frontier"
+                                and not is_free_provider(used_model_out.get("provider"),
+                                                         used_model_out.get("model"),
+                                                         used_model_out.get("cost_tier")))
                 last_stage = None
                 try:
                     fix_code = apply_ai_fix(path, fix_body, error_context, files_override=changed,
@@ -3294,9 +3320,10 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
                             "budget: %s", repo_full_name, number, barren, max_barren, last_failure)
                         continue
                     # Out of attempts: give up.
+                    _stop_now = _record_and_is_last("invalid_json", last_failure)
                     _outcome("fail", ["crash"], last_failure)
                     from_feedback = False
-                    if is_last:
+                    if _stop_now:
                         return False, last_failure
                     continue
 
@@ -3316,9 +3343,8 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
                     # model to "fix its JSON" when the JSON was valid but the
                     # search anchors missed is what stops retries converging.
                     _reason = parse_feedback.get("last_reason") or "invalid_json"
-                    progress.record({"kind": "empty_response" if _reason == "empty" else
-                                     "edit_anchor_miss" if _reason == "partial_edit_rejected" else _reason},
-                                    used_model_out.get("provider", "lm"))
+                    _kind = ("empty_response" if _reason == "empty" else
+                             "edit_anchor_miss" if _reason == "partial_edit_rejected" else _reason)
                     _misses = parse_feedback.get("last_failures") or []
                     if _reason == "partial_edit_rejected":
                         last_failure = (
@@ -3359,11 +3385,12 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
                             max_barren, last_failure,
                             parse_feedback.get("last_raw_prefix") or "<nothing>")
                         continue
+                    _stop_now = _record_and_is_last(_kind, last_failure)
                     _outcome("fail", [{"edit_anchor_miss": "tool_misuse", "partial_edit_rejected": "tool_misuse",
                                        "no_edits": "incomplete"}.get(_reason, "crash")],
                              last_failure)
                     from_feedback = False
-                    if is_last:
+                    if _stop_now:
                         return False, last_failure
                     continue
 
@@ -3371,15 +3398,14 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
                 from fix_engine import fleet_gate, FLEET_FEEDBACK
                 _fleet = fleet_gate(path, repo_full_name, config)
                 if _fleet:
-                    progress.record({"kind": "fleet_rules", "detail": _fleet},
-                                    used_model_out.get("provider", "lm"))
+                    _stop_now = _record_and_is_last("fleet_rules", _fleet)
                     logger.warning("fix_one_pr: fleet rules failed for %s#%s (attempt %s/%s): %s",
                                    repo_full_name, number, attempt, max_attempts, _fleet[:400])
                     last_failure = "Generated fix broke fleet code rules: %s" % _fleet
                     error_context = FLEET_FEEDBACK % _fleet
                     _outcome("fail", ["off_spec"], last_failure)
                     from_feedback = False
-                    if is_last:
+                    if _stop_now:
                         return False, last_failure
                     continue
                 # Have the review panel judge the fix; an offline panel stops here.
@@ -3403,8 +3429,7 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
                 local_requests.retire_completed(lock_id)
                 # Rejected: feed the critique back; on the last attempt comment on the PR and stop.
                 if review_verdict != "Approve":
-                    progress.record({"kind": "review_rejected", "detail": critique},
-                                    used_model_out.get("provider", "lm"))
+                    _stop_now = _record_and_is_last("review_rejected", critique)
                     logger.warning("fix_one_pr: panel REJECTED fix for %s#%s (attempt %s/%s): %s",
                                    repo_full_name, number, attempt, max_attempts, critique)
                     last_stage = review.get("ladder_stage") if isinstance(review, dict) else None
@@ -3414,12 +3439,12 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
                                      "Address this critique specifically and do not repeat the same "
                                      "approach:\n%s" % (critique or "no critique given"))
                     from_feedback = True
-                    if is_last:
+                    if _stop_now:
                         try:
                             pr.create_issue_comment(
                                 "\U0001F916 **AppBuilder — Fix attempt rejected**\n\nGenerated a fix for the "
                                 "findings above, but the skeptical reviewer panel rejected it after %s "
-                                "attempt(s) (not pushed):\n\n%s" % (max_attempts, critique or "no critique given"))
+                                "attempt(s) (not pushed):\n\n%s" % (attempt, critique or "no critique given"))
                         except Exception:  # noqa: BLE001
                             pass
                         return False, last_failure
@@ -3451,14 +3476,13 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
                         return False, "Fix not pushed: %s" % failure_msg
                     # Tests failed: feed that back; on the last attempt comment on the PR and stop.
                     if not verified:
-                        progress.record({"kind": "qa_failed", "detail": failure_msg},
-                                        used_model_out.get("provider", "lm"))
+                        _stop_now = _record_and_is_last("qa_failed", failure_msg)
                         last_failure = "Fix failed verification: %s" % failure_msg
                         error_context = ("Your previous fix was approved by review but FAILED "
                                          "verification:\n%s" % (failure_msg or "unknown failure"))
                         _outcome("fail", ["corrupt_code"], last_failure)
                         from_feedback = False
-                        if is_last:
+                        if _stop_now:
                             try:
                                 pr.create_issue_comment(
                                     "\U0001F916 **AppBuilder — Fix attempt failed verification**\n\nA fix was "

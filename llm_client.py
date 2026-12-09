@@ -980,6 +980,32 @@ _PROVIDER_CREDIT_CB = {
 # Cooldown lengths.
 _CREDIT_COOLDOWN_SECONDS = 3600   # 1 hour for credit exhaustion
 _RATELIMIT_COOLDOWN_SECONDS = 600  # 10 minutes for sustained 429 storms
+_OPENROUTER_FREE_COOLDOWN_SECONDS = 300      # 5 minutes default for exhausted OpenRouter :free model
+_OPENROUTER_FREE_MIN_COOLDOWN_SECONDS = 60   # 1 minute floor
+_OPENROUTER_FREE_MAX_COOLDOWN_SECONDS = 900  # 15 minute cap so AB retries OpenRouter :free promptly
+
+
+def _is_openrouter_free_model(provider, model, caps=None):
+    """True when (provider, model) is an OpenRouter free-tier model."""
+    if (provider or "").lower().strip() != "openrouter":
+        return False
+    if isinstance(caps, dict) and caps.get("cost_tier") == "free":
+        return True
+    m = (model or "").lower().strip()
+    return m.endswith(":free") or m == "openrouter/free"
+
+
+def _openrouter_free_cooldown_s(err_str=""):
+    """Short bounded cooldown for an exhausted OpenRouter :free model (Retry-After or 5m, capped 15m)."""
+    m = re.search(r"retry[- ]?after[\"' :=]+(\d+(?:\.\d+)?)", str(err_str or ""), re.IGNORECASE)
+    if m:
+        try:
+            secs = float(m.group(1))
+            return max(_OPENROUTER_FREE_MIN_COOLDOWN_SECONDS,
+                       min(secs, _OPENROUTER_FREE_MAX_COOLDOWN_SECONDS))
+        except (TypeError, ValueError):
+            pass
+    return _OPENROUTER_FREE_COOLDOWN_SECONDS
 
 
 def _provider_credit_cb_trip(n, reason, duration_s=None, cause="credit", provider=None):
@@ -3302,8 +3328,22 @@ def _try_candidate(candidate, messages, tools, effective_stream, task_id, config
         # and a person's Continue takes effect at once.
         except ai_spend.GateClosed:
             return None, "spend_gate"
-        # Out of credit: pause the whole account.
+        # Out of credit: pause the whole account (except OpenRouter :free models,
+        # where an upstream free quota error should cool only that model so AB
+        # rotates to the next :free model and retries within 5-15 min).
         except LLMCreditExhausted as ce:
+            _p_low = (provider or "").lower().strip()
+            _m_low = (model or "").lower().strip()
+            _is_or_free = (_p_low == "openrouter" and (
+                ((candidate.get("caps") or {}).get("cost_tier") == "free")
+                or _m_low.endswith(":free") or _m_low == "openrouter/free"
+            ))
+            if _is_or_free:
+                _cd_fn = globals().get("_openrouter_free_cooldown_s")
+                cd_s = _cd_fn(str(ce)) if callable(_cd_fn) else 300
+                _cb_trip(_MODEL_RATE_CB, mk, f"Free-model quota: {str(ce)[:120]}",
+                         cd_s, "rate_limit", provider)
+                return None, "rate_limited"
             _cb_trip(_ENDPOINT_CREDIT_CB, _endpoint_key(provider, base_url), str(ce), None, "credit", provider)
             return None, "credit_exhausted"
         except LmPoolDispatchUnknown:
@@ -3315,10 +3355,18 @@ def _try_candidate(candidate, messages, tools, effective_stream, task_id, config
                 reason = err_str[len("claude_cli_rate_limit:"):]
                 _cb_trip(_MODEL_RATE_CB, mk, reason, 900, "rate_limit", provider)
                 return None, "rate_limited"
-            # 429: pause this model.
+            # 429: pause this model (short bounded cooldown for OpenRouter :free).
             if "429" in err_str:
+                _p_low = (provider or "").lower().strip()
+                _m_low = (model or "").lower().strip()
+                _is_or_free = (_p_low == "openrouter" and (
+                    ((candidate.get("caps") or {}).get("cost_tier") == "free")
+                    or _m_low.endswith(":free") or _m_low == "openrouter/free"
+                ))
+                _cd_fn = globals().get("_openrouter_free_cooldown_s")
+                cd_s = (_cd_fn(err_str) if callable(_cd_fn) else 300) if _is_or_free else _RATELIMIT_COOLDOWN_SECONDS
                 _cb_trip(_MODEL_RATE_CB, mk, f"Rate-limited: {err_str[:120]}",
-                         _RATELIMIT_COOLDOWN_SECONDS, "rate_limit", provider)
+                         cd_s, "rate_limit", provider)
                 return None, "rate_limited"
             if tools and _is_tool_unsupported_400(err_str):
                 # One retry without the tools payload. Better a usable plain
@@ -3770,6 +3818,82 @@ def lm_complete(lm_task, prompt, system_prompt, config, defer_local=False,
         time.sleep(max(1.0, float((config or {}).get("lm_pool_poll_s", 15))))
 
 
+def _openrouter_free_sort_key(candidate):
+    """Order OpenRouter :free candidates: Nemotron first (highest capability rank),
+    then other *:free models, then the generic openrouter/free router last."""
+    model = (candidate.get("model") or "").lower().strip()
+    caps = candidate.get("caps") or {}
+    rank = model_registry.capability_rank(caps)
+    if "nemotron" in model:
+        bucket = 0
+    elif model == "openrouter/free":
+        bucket = 2
+    else:
+        bucket = 1
+    return (bucket, -rank, model)
+
+
+def openrouter_free_candidates(config, exclude_models=()):
+    """Return available OpenRouter free-tier candidates ordered Nemotron-first."""
+    try:
+        candidates = _enumerate_candidates(config)
+    except Exception as e:  # noqa: BLE001 - discovery failure must not block fallback
+        logger.debug("openrouter_free_candidates: enumeration failed: %s", e)
+        return []
+    out = []
+    for c in candidates:
+        if not c.get("available", True):
+            continue
+        if not _is_openrouter_free_model(c.get("provider"), c.get("model"), c.get("caps")):
+            continue
+        if exclude_models and model_selection.is_excluded(c, exclude_models):
+            continue
+        out.append(c)
+    out.sort(key=_openrouter_free_sort_key)
+    return out
+
+
+def try_openrouter_free(prompt, system_prompt, config, *, messages=None, tools=None,
+                        task_id=None, used_model_out=None, exclude_models=(),
+                        repo_checkout_path=None, enable_native_tools=False,
+                        profile="readonly", json_schema=None, stream=False):
+    """Try OpenRouter :free (Nemotron-first), rotating on exhaustion/429 until
+    one succeeds or all :free candidates are exhausted/cooling down (returns None)."""
+    # Enumerate available OpenRouter :free candidates ordered Nemotron-first.
+    cands = openrouter_free_candidates(config, exclude_models=exclude_models)
+    if not cands:
+        return None
+    # Build chat messages when callers supply plain system/user prompts.
+    if messages is None:
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": prompt},
+        ]
+    # Try each :free candidate in order, rotating on rate-limit/exhaustion.
+    for c in cands:
+        res, err = _try_candidate(
+            c, messages, tools, bool(stream), task_id, config,
+            repo_checkout_path=repo_checkout_path,
+            enable_native_tools=enable_native_tools,
+            profile=profile, json_schema=json_schema,
+        )
+        # Return immediately on a usable reply and record the winning model.
+        if err is None and res is not None and (not isinstance(res, str) or res.strip()):
+            if isinstance(used_model_out, dict):
+                used_model_out.update(
+                    key=c["key"], provider=c["provider"],
+                    model=c["model"], base_url=c.get("base_url") or "",
+                    cost_tier="free",
+                )
+            return res
+        # Record the failed candidate key and continue to the next :free option.
+        if isinstance(used_model_out, dict):
+            used_model_out.setdefault("failed_keys", []).append(c["key"])
+        logger.info("OpenRouter free candidate %s unavailable (%s); rotating.",
+                    c.get("model"), str(err)[:120])
+    return None
+
+
 def call_llm(prompt, system_prompt="You are a helpful AI assistant.", task_id=None, messages=None, tools=None, stream=None,
              repo_checkout_path=None, json_schema=None, enable_native_tools=False, search_model=None, profile="readonly",
              extra_add_dirs=None, requirements=None, batch_kind=None, batch_context=None, used_model_out=None,
@@ -3808,8 +3932,12 @@ def call_llm(prompt, system_prompt="You are a helpful AI assistant.", task_id=No
     # autonomous-engine defaults (LLM_TIMEOUT=900, LLM_MAX_RETRIES=5). Defaults
     # to the on-disk config for every existing caller.
     config = config if config is not None else load_config()
-    # Opt-in local models first, for plain prompts only; any miss falls through.
+    # Free-first for LM-routed tasks: try OpenRouter :free (Nemotron priority)
+    # until exhausted/cooling down, then fall back to LabManager LLM workers.
     if lm_task and not (messages or tools or repo_checkout_path or enable_native_tools or stream):
+        text = try_openrouter_free(prompt, system_prompt, config, task_id=task_id, used_model_out=used_model_out)
+        if text is not None:
+            return text
         text = lm_complete(lm_task, prompt, system_prompt, config, defer_local=defer_local)
         if text is not None:
             if isinstance(used_model_out, dict):

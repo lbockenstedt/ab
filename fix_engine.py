@@ -3650,7 +3650,8 @@ def _lm_review_filters(config):
     if not isinstance(mapping, dict):
         mapping = {"review": "review", "review_deep": "review_deep"}
     return [{"key": "lm|%s" % task, "provider": "lm", "model": "lm:%s" % task,
-             "label": label, "lm_task": mapping[task], "available": True}
+             "label": label, "lm_task": mapping[task], "available": True,
+             "_review_filter_tier": "lm_fallback"}
             for task, label in _LM_REVIEW_PASSES if mapping.get(task)]
 
 
@@ -3684,8 +3685,34 @@ def _review_ladder(config, builder_n=None, builder_key=None):
         frontier_id = str(frontier.get("anthropic_author", ""))
     else:
         frontier_id = str(frontier.get("other_author", ""))
-    # Select filter candidates: first matching candidate for each ladder id.
-    filters = _lm_review_filters(config)
+    # Select filter candidates: OpenRouter :free (Nemotron priority) first,
+    # then LM workers as free fallback when OpenRouter :free is exhausted,
+    # then any configured cheap ladder models.
+    def _is_builder(c):
+        """True when candidate ``c`` is the model that wrote the change."""
+        return ((builder_key is not None and c.get("key") == builder_key)
+                or (builder_model is not None and c.get("model") == builder_model))
+
+    def _or_free_rank(c):
+        """Order OpenRouter :free seats: Nemotron first (highest rank), then *:free, then router."""
+        m = (c.get("model") or "").lower().strip()
+        rank = int(((c.get("caps") or {}).get("capability_rank")) or 0)
+        bucket = 0 if "nemotron" in m else (2 if m == "openrouter/free" else 1)
+        return (bucket, -rank, m)
+
+    or_free_filters = []
+    for c in candidates:
+        if not c.get("available", True) or _is_builder(c):
+            continue
+        prov = (c.get("provider") or "").lower().strip()
+        m = (c.get("model") or "").lower().strip()
+        is_free = (((c.get("caps") or {}).get("cost_tier") == "free")
+                   or m.endswith(":free") or m == "openrouter/free")
+        if prov == "openrouter" and is_free:
+            or_free_filters.append({**c, "_review_filter_tier": "openrouter_free"})
+    or_free_filters.sort(key=_or_free_rank)
+
+    filters = or_free_filters + _lm_review_filters(config)
     for lid in policy.get("ladder", []):
         lid = str(lid)
         for c in candidates:
@@ -3693,19 +3720,13 @@ def _review_ladder(config, builder_n=None, builder_key=None):
                     and c.get("available", True):
                 # Skip a candidate whose key equals the builder's key
                 # or whose model equals the builder model.
-                if builder_key is not None and c.get("key") == builder_key:
-                    continue
-                if builder_model is not None and c.get("model") == builder_model:
+                if _is_builder(c):
                     continue
                 filters.append(c)
                 break
     # Select the frontier candidate. It is never the builder and never the
     # other vendor's model: cross-vendor review is the point, so when the
     # chosen frontier is unavailable the existing panel is used instead.
-    def _is_builder(c):
-        """True when candidate ``c`` is the model that wrote the change."""
-        return ((builder_key is not None and c.get("key") == builder_key)
-                or (builder_model is not None and c.get("model") == builder_model))
     frontier_cand = None
     for c in candidates:
         if _model_allowed(c.get("model"), (frontier_id.lower(), frontier_id.lower() + "-20*")) \
@@ -4077,9 +4098,19 @@ def _ladder_result(votes, reviewers, failed_reviewers, verdict, confidence, stag
 
 
 def _run_review_filters(filters, reviewers, review_one, pass_confidence):
-    """Run filter seats in order, returning their votes, failures and any rejection."""
+    """Run filter seats in order, returning their votes, failures and any rejection.
+
+    OpenRouter :free seats (``_review_filter_tier == 'openrouter_free'``) run
+    first, rotating on rate-limit/exhaustion until one succeeds. Once an
+    OpenRouter :free seat approves, remaining OpenRouter :free seats and
+    LM-worker fallback seats (``_review_filter_tier == 'lm_fallback'``) are
+    skipped. When all OpenRouter :free seats fail/exhaust, LM-worker seats run."""
     votes, failed_reviewers = [], []
+    or_free_approved = False
     for r in filters:
+        tier = (r.get("candidate") or {}).get("_review_filter_tier")
+        if or_free_approved and tier in ("openrouter_free", "lm_fallback"):
+            continue
         vote, failed = review_one(r)
         if failed is not None or vote is None or "escalated_to" in vote:
             failed_reviewers.append(failed or r["name"])
@@ -4090,6 +4121,8 @@ def _run_review_filters(filters, reviewers, review_one, pass_confidence):
                                     float(vote.get("confidence") or 0), "filter",
                                     pass_confidence)
             return votes, failed_reviewers, result
+        if tier == "openrouter_free":
+            or_free_approved = True
     return votes, failed_reviewers, None
 
 
@@ -4124,17 +4157,20 @@ def _run_review_ladder(reviewers, review_one, pass_confidence):
 
 
 def _frontier_rework_local(last_failure, used_model_out):
-    """True when the coder should be the local model: the last attempt was
+    """True when the coder should be the free/local tier: the last attempt was
     rejected (or approved below the bar) by the FRONTIER seat, and was not
-    already written by a local model. The findings then get one local try;
-    the review ladder restarts at its local seats either way, because the next
-    review_fix call always begins at the first seat."""
+    already written by a free/local model. The findings then get a free/local
+    try; the review ladder restarts at its free seats either way."""
     used = used_model_out or {}
     key = used.get("key")
-    provider = used.get("provider") or (key[0] if isinstance(key, (tuple, list)) and key else None)
+    provider = (used.get("provider") or (key[0] if isinstance(key, (tuple, list)) and key else "") or "").lower()
+    model = (used.get("model") or "").lower()
+    already_free = (provider in ("lm", "lm_pool")
+                    or used.get("cost_tier") == "free"
+                    or (provider == "openrouter" and (model.endswith(":free") or model == "openrouter/free")))
     return (isinstance(last_failure, dict) and last_failure.get("kind") == "review_rejected"
             and last_failure.get("stage") == "frontier"
-            and provider not in ("lm", "lm_pool"))
+            and not already_free)
 
 
 def review_fix(repo_path, issue_body, proposed_fixes, force_cloud=None, task_id=None,
@@ -5338,9 +5374,23 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
                                                     fallback=_fix_excl)
             if _fix_excl != tuple(requirements.exclude_models or ()):
                 requirements = dataclasses.replace(requirements, exclude_models=_fix_excl)
-        # Frontier findings go to the local coder first; a miss (or an unusable
-        # reply, which the caller's retry handles) falls through to the cloud.
+        # Free-first for coding: try OpenRouter :free (Nemotron priority, rotating
+        # until exhausted) first, then fall back to the LM pool workers; a miss
+        # falls through to the cloud picker only when authorized.
         if local_first:
+            _try_or_free = getattr(llm_client, "try_openrouter_free", None)
+            if callable(_try_or_free):
+                _or_reply = _try_or_free(
+                    prompt, "You are a master coder. Only return a JSON object.",
+                    config, task_id=task_id, used_model_out=used_model_out,
+                    exclude_models=requirements.exclude_models or (),
+                    repo_checkout_path=repo_path if _native else None,
+                    enable_native_tools=_native, profile="readonly",
+                )
+                if _or_reply is not None:
+                    logger.info("Fix generated by OpenRouter free (%s); no paid cloud model used.",
+                                (used_model_out or {}).get("model"))
+                    return _or_reply
             if isinstance(used_model_out, dict):
                 mapping = config.get("lm_llm_tasks")
                 target = (mapping if isinstance(mapping, dict) else llm_client.DEFAULT_LM_TASKS).get("fix")
@@ -6918,20 +6968,30 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                 except Exception as _pe:  # noqa: BLE001 - never block a real fix
                     logger.debug("landed-fix pre-check skipped for %s: %s", issue_id, _pe)
 
-            # Fix attempts: generate, apply, review and test, escalating between attempts.
-            from fix_progress import FixProgress
+            # Fix attempts: free/local rounds continue while making progress (up to
+            # free_max_rounds fuse); paid cloud turns are strictly capped at max_attempts (3).
+            from fix_progress import FixProgress, is_free_provider
             progress = FixProgress([issue.body or "", repo_git.head.commit.hexsha],
                                    issue_info.get("fix_progress"))
             previous_model_out = {}
-            for attempt in range(1, max_attempts + 1):
+            attempt = 0
+            cloud_attempts = 0
+            unscored_errors = 0
+            while True:
+                if cloud_attempts >= max_attempts or unscored_errors >= max_attempts:
+                    break
+                if not progress.cloud_allowed(config) and not progress.should_continue_free(config):
+                    break
+                attempt += 1
                 failure_before = last_failure
                 attempt_receipts = []
+                used_model_out = {}
                 try:
                     # Show progress for this attempt.
-                    update_task_state(task_id=issue_id, task_name=f"Fix Attempt {attempt}/{max_attempts} for {issue_id}", action="start", stage="fix")
-                    _progress(issue_id, "attempt %d/%d: generating the fix" % (attempt, max_attempts))
-                    logger.info(f"AI Fix Attempt {attempt}/{max_attempts} for {repo_name}:{issue_num}...")
-                    logger.info(f"Attempt {attempt}/{max_attempts}: requirements = {reqs!r}.")
+                    update_task_state(task_id=issue_id, task_name=f"Fix Attempt {attempt} for {issue_id}", action="start", stage="fix")
+                    _progress(issue_id, "attempt %d (cloud %d/%d): generating the fix" % (attempt, cloud_attempts, max_attempts))
+                    logger.info(f"AI Fix Attempt {attempt} (cloud {cloud_attempts}/{max_attempts}) for {repo_name}:{issue_num}...")
+                    logger.info(f"Attempt {attempt}: requirements = {reqs!r}.")
                     # A fresh attempt has not built anything yet.
                     built_key = None
                     used_model_out = {}
@@ -7165,7 +7225,7 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                                 # to a slow host, not code; hand it to ops instead of burning more pool attempts.
                                 import log_scan
                                 if (config.get("perf_reject_to_ops", True) and review_rejections >= 2
-                                        and attempt == max_attempts
+                                        and progress.cloud_allowed(config) and cloud_attempts + 1 >= max_attempts
                                         and log_scan.is_performance_finding(getattr(issue, "title", ""),
                                                                 config.get("slow_findings_to_ops", True))):
                                     return _stop_no_code_change(
@@ -7242,7 +7302,7 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                             # this model and raises complexity one rank so the
                             # picker reaches for something stronger.
                             if (escalate and final_confidence < min_conf
-                                    and attempt < max_attempts):
+                                    and (not progress.cloud_allowed(config) or cloud_attempts + 1 < max_attempts)):
                                 logger.info(
                                     f"Fix verified but confidence {final_confidence:.0%} < "
                                     f"{min_conf:.0%} — escalating to the next provider.")
@@ -7363,7 +7423,18 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                     if last_failure is not failure_before:
                         last_failure["receipt_ids"] = sorted(set(
                             attempt_receipts + local_requests.evidence(issue_id)))
-                        progress.record(last_failure, (used_model_out or {}).get("provider", "lm"))
+                        _used = used_model_out or {}
+                        _prov = _used.get("provider")
+                        _mod = _used.get("model")
+                        _tier = _used.get("cost_tier")
+                        _effective_prov = _prov if _prov is not None else ("lm" if not progress.cloud_allowed(config) else "cloud")
+                        recorded = progress.record(last_failure, _effective_prov, model=_mod, cost_tier=_tier)
+                        if not recorded:
+                            # Unscored infrastructure errors (e.g. kind=="error") do not
+                            # authorize cloud, so bound them separately to avoid looping.
+                            unscored_errors += 1
+                        elif not is_free_provider(_effective_prov, _mod, _tier):
+                            cloud_attempts += 1
                         def save_progress(current):
                             """Carry stall evidence across capacity waits and later scans."""
                             if issue_id in current:

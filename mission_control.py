@@ -347,6 +347,14 @@ def _pr_kind(pr):
     return "PR review"
 
 
+def task_log(task):
+    """Recorded output only when it adds information beyond the visible Now line."""
+    stream = str(task.get("stream") or "").strip()
+    step = str(task.get("step") or _last_line(stream)).strip()
+    visible = (step, f"{task.get('scope') or ''} — {step}")
+    return stream if stream.lower() not in ("", "none", "null") and stream not in visible else ""
+
+
 def task_card(tid, task, processed=None, pr_reviews=None, now=None):
     """One running task as a Working on now card.
 
@@ -382,6 +390,7 @@ def task_card(tid, task, processed=None, pr_reviews=None, now=None):
     scope = task.get("scope") or ""
     card["now"] = "%s — %s" % (scope, step) if scope and step else step or scope or "starting"
     card["models"] = " → ".join(task.get("models") or [])
+    card["has_log"] = bool(task_log(task))
     done = [s for s in (task.get("stages") or []) if s != stage]
     if subject and stage != "pr":
         done.append("pr")  # a PR being reviewed or improved already exists

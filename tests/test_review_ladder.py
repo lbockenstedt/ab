@@ -914,7 +914,8 @@ def test_issue_cloud_coding_requires_two_completed_stagnant_failures(monkeypatch
     _run_issue_with_fake_pool(monkeypatch, records, _hold_issue(), generate,
                               review=lambda *a, **k: {"verdict": "Reject", "confidence": 0.95,
                                                      "critique": "same concrete failure"})
-    assert flags == [False, False, True]
+    # Two stagnant free rounds unlock cloud without consuming the 3-turn cloud cap.
+    assert flags == [False, False, True, True, True]
 
 
 @pytest.mark.parametrize("error,status,notified", [
