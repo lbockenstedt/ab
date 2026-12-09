@@ -67,6 +67,13 @@ class FixProgress:
             self.data["free_attempts"] = int(self.data.get("free_attempts") or 0) + 1
         else:
             self.data["cloud_attempts"] = int(self.data.get("cloud_attempts") or 0) + 1
+        prev_stagnant_free = self._trailing_stagnant_free()
+        if improved:
+            self.data["stagnant_free"] = 0
+        elif is_free:
+            self.data["stagnant_free"] = prev_stagnant_free + 1
+        else:
+            self.data["stagnant_free"] = prev_stagnant_free
         self.data["last_provider"] = provider
         event = {"kind": kind, "provider": provider, "free": is_free,
                  "signature": hashlib.sha256(detail.encode()).hexdigest(), "improved": improved,
@@ -74,8 +81,28 @@ class FixProgress:
         self.data["events"] = (self.data["events"] + [event])[-8:]
         return True
 
+    @staticmethod
+    def _stall_limit(config=None):
+        """Consecutive non-improving free/local failures before escalating or stopping."""
+        cfg = config or {}
+        try:
+            return max(1, int(cfg.get("free_stall_limit", FREE_STALL_LIMIT)))
+        except (TypeError, ValueError):
+            return FREE_STALL_LIMIT
+
+    @staticmethod
+    def _max_free_rounds(config=None):
+        """Hard safety fuse on total free/local rounds per head."""
+        cfg = config or {}
+        try:
+            return max(1, int(cfg.get("free_max_rounds", FREE_MAX_ROUNDS)))
+        except (TypeError, ValueError):
+            return FREE_MAX_ROUNDS
+
     def _trailing_stagnant_free(self):
         """Count consecutive trailing non-improving free/local failures."""
+        if "stagnant_free" in self.data:
+            return int(self.data.get("stagnant_free") or 0)
         count = 0
         for event in reversed(self.data["events"]):
             if event["improved"]:
@@ -84,27 +111,49 @@ class FixProgress:
                 count += 1
         return count
 
+    def free_fuse_reached(self, config=None):
+        """True once total free/local rounds hit the hard free_max_rounds safety fuse."""
+        return int(self.data.get("free_attempts") or 0) >= self._max_free_rounds(config)
+
     def should_continue_free(self, config=None):
         """True while free/local rounds are making progress and below the runaway fuse."""
-        cfg = config or {}
-        try:
-            stall_limit = max(1, int(cfg.get("free_stall_limit", FREE_STALL_LIMIT)))
-        except (TypeError, ValueError):
-            stall_limit = FREE_STALL_LIMIT
-        try:
-            max_rounds = max(1, int(cfg.get("free_max_rounds", FREE_MAX_ROUNDS)))
-        except (TypeError, ValueError):
-            max_rounds = FREE_MAX_ROUNDS
-        if int(self.data.get("free_attempts") or 0) >= max_rounds:
+        if self.free_fuse_reached(config):
             return False
-        return self._trailing_stagnant_free() < stall_limit
+        return self._trailing_stagnant_free() < self._stall_limit(config)
 
     def cloud_allowed(self, config):
         """Permit a paid cloud coding model only after free_stall_limit non-improving free failures."""
         cfg = config or {}
         enabled = cfg.get("fix_frontier_last_attempt", True)
-        try:
-            stall_limit = max(1, int(cfg.get("free_stall_limit", FREE_STALL_LIMIT)))
-        except (TypeError, ValueError):
-            stall_limit = FREE_STALL_LIMIT
-        return bool(enabled and self._trailing_stagnant_free() >= stall_limit)
+        return bool(enabled and self._trailing_stagnant_free() >= self._stall_limit(config))
+
+    def _free_stalled_after_unlock(self, config=None):
+        """True when cloud was already unlocked yet the latest attempt still ran on a
+        free provider without improving (free-only setup, closed spend gate, or cooling
+        paid models), so continuing would spin free rounds without progress."""
+        if not self.cloud_allowed(config):
+            return False
+        events = self.data.get("events") or []
+        if not events:
+            return False
+        last = events[-1]
+        if last.get("improved"):
+            return False
+        if not last.get("free", last.get("provider") == "lm"):
+            return False
+        return self._trailing_stagnant_free() > self._stall_limit(config)
+
+    def can_continue(self, config, cloud_attempts, max_cloud_attempts):
+        """Shared loop gate for issue and PR fix loops.
+
+        Stops when paid cloud attempts reach ``max_cloud_attempts``, when total
+        free/local rounds hit ``free_max_rounds`` regardless of ``cloud_allowed``,
+        when a post-unlock free fallback fails to improve, or when neither cloud
+        nor free continuation is allowed."""
+        if cloud_attempts >= max_cloud_attempts:
+            return False
+        if self.free_fuse_reached(config):
+            return False
+        if self._free_stalled_after_unlock(config):
+            return False
+        return bool(self.cloud_allowed(config) or self.should_continue_free(config))
