@@ -222,6 +222,34 @@ def _run_lm(task, repo, head_sha, fetch=None, fetch_log=None):
     return out, lm_calls, try_calls
 
 
+def test_local_review_accepts_witnessed_file_request_shapes(tmp_path):
+    """Flat function calls and path-only read_file use the bounded review fetch."""
+    fetched = []
+    ns, _ = _build([], config={"LM_REPO_TOOLS": True}, fetch_log=fetched)
+    requests = []
+
+    def complete(task, prompt, *args, **kwargs):
+        """Return the two live response shapes before a final review verdict."""
+        request = json.loads(prompt)
+        requests.append(request)
+        if len(requests) == 1:
+            return json.dumps({"type": "function", "name": "fetch_repo_file",
+                               "parameters": {"path": "core/src/console.py"}})
+        assert request["conversation"][-1]["role"] == "tool"
+        if len(requests) == 2:
+            return json.dumps({"tool_calls": [{"function": {
+                "name": "read_file", "arguments": {"path": "core/src/threat_monitor.py"},
+            }}]})
+        return VERDICT
+
+    ns["llm_client"].lm_complete = complete
+    result = ns["_run_reviewer_turn"](
+        "Review the change", "Review", {"provider": "lm", "model": "local", "lm_task": "review"},
+        "issue", None, None, repo_checkout_path=str(tmp_path))
+    assert json.loads(result)["verdict"] == "Approve"
+    assert fetched == ["core/src/console.py", "core/src/threat_monitor.py"]
+
+
 @pytest.mark.parametrize("task", ["review", "review_deep"])
 def test_lm_reviewer_receives_the_touched_files(task):
     """lm reviewers get the full touched files up front, deferred to local dispatch."""
