@@ -726,7 +726,7 @@ def run_local_fix_agent(call_llm_fn, messages, repo_checkout_path, *, max_iterat
     executor = MutatingRepoToolExecutor(repo_checkout_path, max_output_chars=max_result_chars)
     conversation = [dict(message) for message in messages]
     conversation.insert(0, {"role": "system", "content": _LOCAL_FIX_EDIT_INSTRUCTIONS})
-    read_paths, failures, syntax_errors = set(), {}, {}
+    read_paths, syntax_errors = set(), {}
     created_dirs = set()
     try:
         # Run bounded pool turns against the temporary checkout.
@@ -752,8 +752,8 @@ def run_local_fix_agent(call_llm_fn, messages, repo_checkout_path, *, max_iterat
                     raise LocalFixError("Local fix final output is not valid JSON") from exc
                 if not isinstance(final, dict):
                     raise LocalFixError("Local fix agent must return a JSON object")
-                if failures or syntax_errors:
-                    raise LocalFixError("Local fix has unresolved tool or syntax errors")
+                if syntax_errors:
+                    raise LocalFixError("Local fix has unresolved syntax errors")
                 changed = {}
                 for path, original in executor._originals.items():
                     with open(path, "rb") as source:
@@ -777,7 +777,8 @@ def run_local_fix_agent(call_llm_fn, messages, repo_checkout_path, *, max_iterat
 
             conversation.append({"role": "assistant", "content": result.get("text") or "",
                                  "tool_calls": calls})
-            # Enforce a fresh source read and track failed writes and syntax.
+            # Enforce a fresh source read and track syntax failures.
+            # Abort immediately on any failed edit to avoid losing earlier failures.
             for call in calls:
                 name, args = _tool_name_and_args(call)
                 path = args.get("path")
@@ -785,15 +786,23 @@ def run_local_fix_agent(call_llm_fn, messages, repo_checkout_path, *, max_iterat
                     target = executor._resolve(path) if path else None
                 except (TypeError, ValueError):
                     target = None
-                key = target or str(path or "")
-                if name == "edit_file" and target not in read_paths:
-                    content = json.dumps({"error": "Read this file before editing it", "tool": name})
-                else:
-                    if name == "create_file" and target:
+                if name == "edit_file":
+                    if target not in read_paths:
+                        content = json.dumps({"error": "Read this file before editing it", "tool": name})
+                        # Consume read authorization for this edit attempt.
+                        read_paths.discard(target)
+                    else:
+                        # Consume read authorization before executing.
+                        read_paths.discard(target)
+                        content = executor.execute(name, args)
+                elif name == "create_file":
+                    if target:
                         parent = os.path.dirname(target)
                         while parent != executor.root and not os.path.exists(parent):
                             created_dirs.add(parent)
                             parent = os.path.dirname(parent)
+                    content = executor.execute(name, args)
+                else:
                     content = executor.execute(name, args)
                 try:
                     outcome = json.loads(content)
@@ -805,14 +814,13 @@ def run_local_fix_agent(call_llm_fn, messages, repo_checkout_path, *, max_iterat
                     read_paths.add(target)
                 if name in ("edit_file", "create_file"):
                     if not isinstance(outcome, dict) or "error" in outcome:
-                        failures[key] = True
+                        detail = outcome.get("error", "unknown") if isinstance(outcome, dict) else "invalid tool response"
+                        raise LocalFixError(
+                            f"Tool '{name}' failed on '{path or target}': {detail}")
+                    if not outcome.get("syntax", {}).get("ok", False):
+                        syntax_errors[target] = True
                     else:
-                        failures.pop(key, None)
-                        read_paths.discard(target)
-                        if not outcome.get("syntax", {}).get("ok", False):
-                            syntax_errors[key] = True
-                        else:
-                            syntax_errors.pop(key, None)
+                        syntax_errors.pop(target, None)
                 conversation.append({"role": "tool", "tool_call_id": call.get("id") or name,
                                      "name": name, "content": content})
         raise LocalFixError("Local fix reached its tool-step limit before completing")

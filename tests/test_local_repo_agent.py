@@ -455,3 +455,92 @@ def test_model_supplied_host_nudge_marker_is_not_a_protocol_envelope(tmp_path):
     out = run_pool_repo_agent(complete, [], str(tmp_path), profile="fix_edit", max_iterations=3)
     assert json.loads(out) == final
     assert len(calls) == 1
+
+
+# ---------------------------------------------------------------------------
+# New requirement: abort immediately on any failed edit_file or create_file
+# (the old per-path `failures` dict is removed; syntax_errors stays).
+# ---------------------------------------------------------------------------
+
+def test_bad_anchor_aborts_before_next_unrelated_edit(tmp_path):
+    """A failed edit_file aborts immediately; the model never sees a third turn.
+
+    Turn 1: read_file succeeds (app.py added to read_paths).
+    Turn 2: edit_file with bad anchor fails → LocalFixError raised immediately.
+    The model never gets a chance to attempt a second edit to the same file.
+    """
+    source = "VALUE = 1\n"
+    (tmp_path / "app.py").write_text(source)
+
+    turns = []
+
+    def complete(prompt):
+        turns.append(len(turns))
+        if len(turns) == 1:
+            # First turn: read app.py (succeeds, adds to read_paths).
+            return json.dumps(_call("read_file"))
+        if len(turns) == 2:
+            # Second turn: edit with a bad anchor that will fail.
+            return json.dumps(_call("edit_file", {
+                "path": "app.py", "search": "MISSING_ANCHOR", "replace": "VALUE = 2"}))
+        # Third turn: model should never reach here because the bad anchor
+        # caused LocalFixError to be raised immediately in turn 2.
+        pytest.fail("Should not reach third turn after bad anchor abort")
+
+    with pytest.raises(LocalAgentResponseError) as exc_info:
+        run_pool_repo_agent(complete, [], str(tmp_path), profile="fix_edit", max_iterations=3)
+    # The error should mention the tool failure.
+    assert "edit_file" in str(exc_info.value)
+    # The file must be unchanged (rollback restored it).
+    assert (tmp_path / "app.py").read_text() == source
+    # Only two turns: read succeeded, edit failed and aborted.
+    assert len(turns) == 2
+
+
+def test_failed_create_after_successful_edit_aborts_and_restores(tmp_path):
+    """A failed create_file after a successful edit aborts and restores all touched files."""
+    (tmp_path / "app.py").write_text("VALUE = 1\n")
+
+    turns = []
+
+    def complete(prompt):
+        turns.append(len(turns))
+        if len(turns) == 1:
+            # First turn: read app.py (succeeds).
+            return json.dumps(_call("read_file"))
+        if len(turns) == 2:
+            # Second turn: successful edit to app.py.
+            return json.dumps(_call("edit_file", {
+                "path": "app.py", "search": "VALUE = 1", "replace": "VALUE = 2"}))
+        if len(turns) == 3:
+            return json.dumps(_call("create_file", {"path": "new/created.py", "content": "VALUE = 1\n"}))
+        # A create_file targeting an existing file fails.
+        return json.dumps(_call("create_file", {
+            "path": "app.py", "content": "VALUE = 3\n"}))
+
+    with pytest.raises(LocalAgentResponseError) as exc_info:
+        run_pool_repo_agent(complete, [], str(tmp_path), profile="fix_edit", max_iterations=4)
+    # The error should mention create_file failure.
+    assert "create_file" in str(exc_info.value)
+    # The original file must be restored (rollback).
+    assert (tmp_path / "app.py").read_text() == "VALUE = 1\n"
+    assert not (tmp_path / "new").exists()
+
+
+def test_invalid_tool_response_aborts_and_restores(tmp_path, monkeypatch):
+    """Malformed write results are retryable local errors, not generic exceptions."""
+    (tmp_path / "app.py").write_text("VALUE = 1\n")
+    execute = repo_tools.MutatingRepoToolExecutor.execute
+
+    def malformed(self, name, args):
+        """Return a truncated write result after the executor mutates the file."""
+        result = execute(self, name, args)
+        return "invalid" if name == "edit_file" else result
+
+    monkeypatch.setattr(repo_tools.MutatingRepoToolExecutor, "execute", malformed)
+    replies = iter([_call("read_file"), _call("edit_file", {
+        "path": "app.py", "search": "VALUE = 1", "replace": "VALUE = 2"})])
+    with pytest.raises(LocalAgentResponseError, match="invalid tool response"):
+        run_pool_repo_agent(lambda prompt: json.dumps(next(replies)), [], str(tmp_path),
+                            profile="fix_edit")
+    assert (tmp_path / "app.py").read_text() == "VALUE = 1\n"
