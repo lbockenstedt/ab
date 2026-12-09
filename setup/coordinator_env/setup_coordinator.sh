@@ -30,7 +30,7 @@ chmod +x "${PR_LOOP_DIR}/pr_loop.py"
 
 if [ ! -f "${REGISTRY_DIR}/providers.json" ]; then
     cp "${SCRIPT_DIR}/providers.json.example" "${REGISTRY_DIR}/providers.json"
-    echo "✓ Created template ${REGISTRY_DIR}/providers.json (fill in API keys if using cloud models)"
+    echo "✓ Created template ${REGISTRY_DIR}/providers.json (configure local/remote Ollama hosts and optional provider keys here)"
 fi
 
 echo "=== 3. Initializing SQLite Databases ==="
@@ -69,7 +69,7 @@ print('✓ Initialized reliability.db')
 "
 
 echo "=== 4. Verifying Router & Environment ==="
-python3 "${REGISTRY_DIR}/router.py" status
+python3 "${REGISTRY_DIR}/router.py" stats
 
 echo ""
 echo "=============================================================================="
