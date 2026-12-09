@@ -76,8 +76,15 @@ _PROMOTION_HEAD_RE = re.compile(r"^(promote|backmerge)/", re.IGNORECASE)
 # as synced only when fleet-rules.md changes in the same PR. A repo counts as a
 # fleet repo only when its base branch has lm's synced fleet-rules.md
 # (_is_fleet_repo), since AB also watches repos outside the fleet.
-_FLEET_OWNED_FILES = (".github/fleet-rules.md", ".github/ai-budget.json",
-                      ".github/model-policy.json", ".github/copilot-instructions.md")
+_FLEET_OWNED_FILES = (
+    ".github/fleet-rules.md",
+    ".github/ai-rules.md",
+    ".github/ai-budget.json",
+    ".github/model-policy.json",
+    ".github/copilot-instructions.md",
+    ".agents/skills.json",
+    ".agents/rules/ai-rules.md",
+)
 _FLEET_OWNED_DIRS = (".github/agents/", ".claude/skills/", ".github/hooks/")
 # Every synced copy of fleet-rules.md carries this line (lm/.github/fleet-rules.md).
 _FLEET_RULES_MARKER = "Edit ONLY lm/.github/fleet-rules.md"

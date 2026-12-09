@@ -59,6 +59,14 @@ def test_shared_agent_is_fleet_owned():
         "lbockenstedt/truenas", [".github/agents/tenant-scope-auditor.agent.md"]) is True
 
 
+def test_generic_ai_rules_and_harness_loaders_are_fleet_owned():
+    """Synced ai-rules.md and generated harness loaders are fleet owned outside lm."""
+    # Verify all new synced paths are protected in spoke repos but editable in lm.
+    synced = [".github/ai-rules.md", ".agents/skills.json", ".agents/rules/ai-rules.md"]
+    assert pr_remediate._only_fleet_owned("lbockenstedt/truenas", synced) is True
+    assert pr_remediate._only_fleet_owned("lbockenstedt/lm", synced) is False
+
+
 class _Head:
     def __init__(self, ref, sha):
         self.ref = ref
