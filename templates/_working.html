@@ -30,7 +30,7 @@
             <p class="mt-3 text-sm"><span class="text-slate-500">Now:</span> <span class="text-slate-800">{{ c.now }}</span></p>
             <div class="mt-3 flex items-center gap-3 text-xs">
                 <span class="text-slate-500 truncate" title="Models used so far">{{ c.models }}</span>
-                <button type="button" data-wk-log="{{ c.id }}" class="ml-auto text-primary-text hover:underline" title="Show what the model is writing for this task">Show log</button>
+                {% if c.has_log %}<button type="button" data-wk-log="{{ c.id }}" class="ml-auto text-primary-text hover:underline"                 title="Show recorded model output beyond the Now line">Show log</button>{% endif %}
             </div>
             <pre class="wk-log hidden mt-2 text-xs bg-navy text-slate-100 rounded-md p-3 whitespace-pre-wrap max-h-64 overflow-y-auto"></pre>
         </div>

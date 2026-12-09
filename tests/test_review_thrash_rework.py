@@ -169,11 +169,11 @@ def pr_state(monkeypatch):
 
 
 def test_the_attempt_cap_runs_one_rework_instead_of_handing_off(pr_state):
-    """Budget spent but no rework yet: one consolidated rework on the top
-    tier, not charged as an attempt, counted and announced before it runs."""
-    rec = pr_state(remediation_attempts=3, premium_attempts=1)
+    """Strict 3-turn cloud cap: rework runs inside the 3-turn ceiling (e.g. on stall at
+    turn 3/3) and counts as a paid turn; once 3 cloud turns are spent, hand off to a human."""
+    rec = pr_state(remediation_attempts=2, remediation_stalls=2)
     fix, pr = _Fix(), _PR()
-    ok, _ = pr_remediate.auto_remediate_pr(None, _Repo(), pr, CAP, fix_fn=fix)
+    ok, _ = pr_remediate.auto_remediate_pr(None, _Repo(), pr, CAP, fix_fn=fix, rework=True)
     assert ok is True and fix.calls[0]["rework"] is True
     assert fix.calls[0]["requirements"].complexity == "large"
     assert rec["remediation_attempts"] == 3
@@ -182,6 +182,13 @@ def test_the_attempt_cap_runs_one_rework_instead_of_handing_off(pr_state):
     assert len(pr.comments) == 1 and "Consolidated Rework" in pr.comments[0]
     assert "[0, 0.7] → [0, 0.71] → [0, 0.72]" in pr.comments[0]
     assert "3 round(s) of panel findings (rework 1 of 1)" in pr.comments[0]
+
+    # At 3 cloud turns spent, no extra rework turn is granted past the cap.
+    rec_cap = pr_state(remediation_attempts=3, premium_attempts=0)
+    fix2, pr2 = _Fix(), _PR()
+    ok2, msg2 = pr_remediate.auto_remediate_pr(None, _Repo(), pr2, CAP, fix_fn=fix2)
+    assert (ok2, msg2) == (False, "Remediation attempt limit reached")
+    assert fix2.calls == [] and rec_cap["auto_remediate_status"] == "exhausted_human_review"
 
 
 def test_after_the_rework_the_cap_hands_off_saying_so(pr_state):
@@ -246,7 +253,7 @@ def test_a_rework_never_falls_back_to_a_premium_model(pr_state, monkeypatch, mod
     assert rec["auto_remediate_reason"] == msg and "remediation_reworks" not in rec
     rec = pr_state(remediation_attempts=3, premium_attempts=1, excluded_models=failed)
     ok, msg = pr_remediate.auto_remediate_pr(None, _Repo(), _PR(), CAP, fix_fn=fix)
-    assert (ok, msg) == (False, "Remediation attempt limit reached" + why)
+    assert (ok, msg) == (False, "Remediation attempt limit reached")
     assert rec["auto_remediate_status"] == "exhausted_human_review"
     assert "remediation_reworks" not in rec and rec["premium_attempts"] == 1
     assert fix.calls == []
@@ -299,12 +306,12 @@ def test_a_rework_is_not_spent_on_a_model_the_fix_floor_bars(pr_state, monkeypat
 def test_a_rework_that_did_no_work_is_given_back(pr_state, msg):
     """Lock contention and a barren reply are not a rework; the next scan
     retries it, without a second announcement."""
-    rec = pr_state(remediation_attempts=3, premium_attempts=1)
+    rec = pr_state(remediation_attempts=2, remediation_stalls=2)
     pr = _PR()
-    pr_remediate.auto_remediate_pr(None, _Repo(), pr, CAP, fix_fn=_Fix((False, msg)))
+    pr_remediate.auto_remediate_pr(None, _Repo(), pr, CAP, fix_fn=_Fix((False, msg)), rework=True)
     assert (rec["remediation_reworks"], rec["remediation_rework_head"]) == (0, None)
     fix = _Fix()
-    pr_remediate.auto_remediate_pr(None, _Repo(), pr, CAP, fix_fn=fix)
+    pr_remediate.auto_remediate_pr(None, _Repo(), pr, CAP, fix_fn=fix, rework=True)
     assert fix.calls[0]["rework"] is True and rec["remediation_reworks"] == 1
     assert len(pr.comments) == 1
 
@@ -317,28 +324,27 @@ def test_a_given_back_rework_is_announced_once_across_a_rescan(pr_state, monkeyp
     # Imported before main, pr_remediate keeps its own state dict (its
     # fallback); the rebuild must land in the dict it reads, whatever the order.
     monkeypatch.setattr(app_state, "state", pr_remediate.state)
-    pr_state(remediation_attempts=3, premium_attempts=1)
+    pr_state(remediation_attempts=2, remediation_stalls=2)
     pr = _PR()
     pr_remediate.auto_remediate_pr(None, _Repo(), pr, CAP,
-                                   fix_fn=_Fix((False, fix_failures.CONTENDED_LOCK)))
+                                   fix_fn=_Fix((False, fix_failures.CONTENDED_LOCK)), rework=True)
     before = pr_remediate.state["pr_reviews"][KEY]
     app_state.record_pr_review("o/r", 7, "t", "u", [], "h1",
                                review={"verdict": "Reject", "confidence": 0.72},
                                review2={"verdict": "Reject", "confidence": 0.72})
     rec = pr_remediate.state["pr_reviews"][KEY]
-    assert rec is not before and rec["remediation_attempts"] == 3
+    assert rec is not before and rec["remediation_attempts"] == 2
     fix = _Fix()
-    pr_remediate.auto_remediate_pr(None, _Repo(), pr, CAP, fix_fn=fix)
+    pr_remediate.auto_remediate_pr(None, _Repo(), pr, CAP, fix_fn=fix, rework=True)
     assert fix.calls[0]["rework"] is True and len(pr.comments) == 1
 
 
 def test_a_stall_at_the_cap_never_hands_off_an_unused_premium_turn(pr_state, monkeypatch):
-    """Out of ordinary attempts with the premium turn unused, a stalled PR
-    whose rework has no model (Opus failed, Fable is premium) waits for a new
-    head, unlatched, instead of going to a human. The next head that is not
-    stalled takes the premium turn."""
+    """On the final allowed cloud turn (2/3) with the premium turn unused, a
+    stalled PR whose rework has no model waits unlatched; the next non-stalled
+    head takes the final turn with premium escalation inside the 3-turn cap."""
     _configure(monkeypatch, _cand("claude-opus-5.5"), _cand("claude-fable-5"))
-    rec = pr_state(remediation_attempts=3, premium_attempts=0, remediation_stalls=2,
+    rec = pr_state(remediation_attempts=2, premium_attempts=0, remediation_stalls=2,
                    excluded_models=["claude-opus-5.5"])
     fix = _Fix(model="c/claude-fable-5")
     ok, msg = pr_remediate.auto_remediate_pr(None, _Repo(), _PR(), CAP, fix_fn=fix, rework=True)
@@ -348,13 +354,13 @@ def test_a_stall_at_the_cap_never_hands_off_an_unused_premium_turn(pr_state, mon
     assert fix.calls == []
     ok, _ = pr_remediate.auto_remediate_pr(None, _Repo(), _PR("h2"), CAP, fix_fn=fix)
     assert ok is True and len(fix.calls) == 1 and rec["premium_attempts"] == 1
+    assert rec["remediation_attempts"] == 3
 
 
 def test_a_rework_whose_models_cannot_be_listed_is_deferred_not_handed_off(pr_state, monkeypatch):
     """Models that cannot be listed say nothing about the rework pool
-    ("couldn't ask" is not "nothing there"). On the stall path and at the
-    attempt cap alike the rework is deferred, uncounted and unannounced, and
-    the PR is not handed to a human; once the models list again it runs."""
+    ("couldn't ask" is not "nothing there"). On the stall path inside the cap
+    the rework is deferred, uncounted and unannounced; once models list again it runs."""
     import llm_client
 
     def _down(config):
@@ -362,17 +368,13 @@ def test_a_rework_whose_models_cannot_be_listed_is_deferred_not_handed_off(pr_st
     monkeypatch.setattr(llm_client, "_enumerate_candidates", _down)
     deferred = (False, "consolidated rework deferred: the configured models could not be listed")
     fix, pr = _Fix(), _PR()
-    stalled = pr_state(remediation_attempts=0, remediation_stalls=2)
+    stalled = pr_state(remediation_attempts=1, remediation_stalls=2)
     assert pr_remediate.auto_remediate_pr(None, _Repo(), pr, CAP, fix_fn=fix, rework=True) == deferred
     assert stalled["auto_remediate_reason"] == deferred[1] and "remediation_reworks" not in stalled
-    rec = pr_state(remediation_attempts=3, premium_attempts=1)
-    assert pr_remediate.auto_remediate_pr(None, _Repo(), pr, CAP, fix_fn=fix) == deferred
-    assert rec.get("auto_remediate_status") is None and rec["auto_remediate_reason"] == deferred[1]
-    assert "remediation_reworks" not in rec and rec["premium_attempts"] == 1
     assert fix.calls == [] and pr.comments == []
     _configure(monkeypatch, _cand("claude-opus-5.5"), _cand("gpt-5.6-sol"))
-    ok, _ = pr_remediate.auto_remediate_pr(None, _Repo(), pr, CAP, fix_fn=fix)
-    assert ok is True and fix.calls[0]["rework"] is True and rec["remediation_reworks"] == 1
+    ok, _ = pr_remediate.auto_remediate_pr(None, _Repo(), pr, CAP, fix_fn=fix, rework=True)
+    assert ok is True and fix.calls[0]["rework"] is True and stalled["remediation_reworks"] == 1
 
 
 _TOP = {"cost_tier": "frontier", "max_complexity": "large", "context_window": 200000}
@@ -398,7 +400,7 @@ def test_a_rework_no_model_can_run_is_not_counted(pr_state, monkeypatch, fields,
     assert (ok, msg) == (False, "remediation stalled" + why) and "remediation_reworks" not in rec
     rec = pr_state(remediation_attempts=3, premium_attempts=1)
     ok, msg = pr_remediate.auto_remediate_pr(None, _Repo(), _PR(), cfg, fix_fn=fix)
-    assert (ok, msg) == (False, "Remediation attempt limit reached" + why)
+    assert (ok, msg) == (False, "Remediation attempt limit reached")
     assert rec["auto_remediate_status"] == "exhausted_human_review"
     assert "remediation_reworks" not in rec and fix.calls == []
 
@@ -420,9 +422,6 @@ def test_a_rework_whose_models_are_cooling_down_is_deferred(pr_state, monkeypatc
     stalled = pr_state(remediation_attempts=0, remediation_stalls=2)
     assert pr_remediate.auto_remediate_pr(None, _Repo(), pr, CAP, fix_fn=fix, rework=True) == deferred
     assert stalled["auto_remediate_reason"] == deferred[1] and "remediation_reworks" not in stalled
-    rec = pr_state(remediation_attempts=3, premium_attempts=1)
-    assert pr_remediate.auto_remediate_pr(None, _Repo(), pr, CAP, fix_fn=fix) == deferred
-    assert rec.get("auto_remediate_status") is None and "remediation_reworks" not in rec
     assert fix.calls == [] and pr.comments == []
 
 
@@ -456,9 +455,9 @@ def test_a_deferred_rework_waits_a_bounded_time(pr_state, monkeypatch):
     capped = pr_state(remediation_attempts=3, premium_attempts=1,
                       remediation_rework_deferred={"head": "h1", "at": day_ago})
     assert pr_remediate.auto_remediate_pr(None, _Repo(), pr, CAP, fix_fn=fix) == (
-        False, "Remediation attempt limit reached" + why)
+        False, "Remediation attempt limit reached")
     assert capped["auto_remediate_status"] == "exhausted_human_review"
-    assert len(pr.comments) == 1 and why.strip() in pr.comments[0]
+    assert len(pr.comments) == 1
     pr_state(remediation_attempts=0, remediation_stalls=2)
     no_wait = dict(CAP, pr_remediate_rework_defer_hours=0)
     assert pr_remediate.auto_remediate_pr(None, _Repo(), pr, no_wait, fix_fn=fix, rework=True) == (
@@ -473,14 +472,14 @@ def test_a_rework_waits_for_a_cooling_opus_model(pr_state, monkeypatch):
     _configure(monkeypatch, _cand("claude-opus-5.5", available=False,
                                   unavailable_reason="rate_limited"),
                _cand("gpt-5.6-sol"), _cand("claude-fable-5"))
-    rec = pr_state(remediation_attempts=3, premium_attempts=1)
+    rec = pr_state(remediation_attempts=2, remediation_stalls=2)
     fix, pr = _Fix(), _PR()
-    assert pr_remediate.auto_remediate_pr(None, _Repo(), pr, CAP, fix_fn=fix) == (
+    assert pr_remediate.auto_remediate_pr(None, _Repo(), pr, CAP, fix_fn=fix, rework=True) == (
         False, "consolidated rework deferred: the Opus-class models it prefers are in a "
                "timed cooldown")
     assert fix.calls == [] and "remediation_reworks" not in rec
     _configure(monkeypatch, _cand("claude-opus-5.5"), _cand("gpt-5.6-sol"), _cand("claude-fable-5"))
-    ok, _ = pr_remediate.auto_remediate_pr(None, _Repo(), pr, CAP, fix_fn=fix)
+    ok, _ = pr_remediate.auto_remediate_pr(None, _Repo(), pr, CAP, fix_fn=fix, rework=True)
     assert ok is True and fix.calls[0]["rework"] is True
     assert set(fix.calls[0]["requirements"].exclude_models) == {"c/gpt-5.6-sol", "c/claude-fable-5"}
 
@@ -491,9 +490,9 @@ def test_a_rework_does_not_wait_for_a_model_removed_until_restart(pr_state, monk
     _configure(monkeypatch, _cand("claude-opus-5.5", available=False,
                                   unavailable_reason="dead_model"),
                _cand("gpt-5.6-sol"), _cand("claude-fable-5"))
-    pr_state(remediation_attempts=3, premium_attempts=1)
+    pr_state(remediation_attempts=2, remediation_stalls=2)
     fix = _Fix()
-    ok, _ = pr_remediate.auto_remediate_pr(None, _Repo(), _PR(), CAP, fix_fn=fix)
+    ok, _ = pr_remediate.auto_remediate_pr(None, _Repo(), _PR(), CAP, fix_fn=fix, rework=True)
     assert ok is True and fix.calls[0]["rework"] is True
     assert set(fix.calls[0]["requirements"].exclude_models) == {"c/claude-fable-5"}
 
@@ -503,13 +502,13 @@ def test_a_rework_with_no_model_at_call_time_is_given_back_within_the_barren_all
     (fix_failures.NO_MODEL). Nothing ran, so the rework is given back, like a
     barren reply and within the same allowance; past it the rework is spent,
     so a pool that stays empty cannot hold the PR forever."""
-    rec = pr_state(remediation_attempts=3, premium_attempts=1)
+    rec = pr_state(remediation_attempts=2, remediation_stalls=2)
     cfg = dict(CAP, pr_remediate_max_barren_retries=1)
     fix, pr = _Fix((False, fix_failures.NO_MODEL + " No candidate satisfies requirements")), _PR()
-    assert pr_remediate.auto_remediate_pr(None, _Repo(), pr, cfg, fix_fn=fix)[0] is False
+    assert pr_remediate.auto_remediate_pr(None, _Repo(), pr, cfg, fix_fn=fix, rework=True)[0] is False
     assert (rec["auto_remediate_status"], rec["remediation_barren"]) == ("no_model", 1)
     assert (rec["remediation_reworks"], rec["remediation_rework_head"]) == (0, None)
-    pr_remediate.auto_remediate_pr(None, _Repo(), pr, cfg, fix_fn=fix)
+    pr_remediate.auto_remediate_pr(None, _Repo(), pr, cfg, fix_fn=fix, rework=True)
     assert (rec["remediation_reworks"], rec["auto_remediate_status"]) == (1, "failed")
     assert rec["remediation_attempts"] == 3 and len(fix.calls) == 2 and len(pr.comments) == 1
 
@@ -569,10 +568,10 @@ def test_a_second_worker_cannot_take_or_give_back_a_running_rework(pr_state):
 
 def test_a_rejected_rework_is_spent_so_it_never_loops(pr_state):
     """Rule 10.3: a rework the panel rejected changed nothing; it is not run
-    again on the same code, the PR goes to a human."""
-    rec = pr_state(remediation_attempts=3, premium_attempts=1)
+    again on the same code, and at 3 cloud turns the PR goes to a human."""
+    rec = pr_state(remediation_attempts=2, remediation_stalls=2)
     pr = _PR()
-    pr_remediate.auto_remediate_pr(None, _Repo(), pr, CAP, fix_fn=_Fix((False, "rejected")))
+    pr_remediate.auto_remediate_pr(None, _Repo(), pr, CAP, fix_fn=_Fix((False, "rejected")), rework=True)
     assert (rec["remediation_reworks"], rec["remediation_attempts"]) == (1, 3)
     fix = _Fix()
     ok, msg = pr_remediate.auto_remediate_pr(None, _Repo(), pr, CAP, fix_fn=fix)
@@ -658,7 +657,8 @@ def test_a_rework_still_to_run_holds_the_merge(pr_state, monkeypatch):
     stalled = pr_state(head="h1", remediation_stalls=2)
     capped = pr_state(head="h1", remediation_attempts=3, premium_attempts=1)
     assert pr_remediate.remediation_pending(stalled, CAP)[0] is True
-    assert pr_remediate.remediation_pending(capped, CAP)[0] is True
+    # Strict 3-turn cloud cap: once 3 cloud turns are spent, merge is no longer held.
+    assert pr_remediate.remediation_pending(capped, CAP)[0] is False
     ran = pr_state(head="h1", remediation_stalls=2, remediation_reworks=1,
                    remediation_rework_head="h1")
     assert pr_remediate.remediation_pending(ran, dict(CAP, pr_remediate_rework_limit=2))[0] is False
@@ -670,10 +670,10 @@ def test_a_rework_still_to_run_holds_the_merge(pr_state, monkeypatch):
         raise RuntimeError("model registry unavailable")
     monkeypatch.setattr(llm_client, "_enumerate_candidates", _down)
     assert pr_remediate.remediation_pending(stalled, CAP)[0] is True
-    assert pr_remediate.remediation_pending(capped, CAP)[0] is True
+    assert pr_remediate.remediation_pending(capped, CAP)[0] is False
     # A stamp for another head starts no wait; 0 hours never waits.
     day_ago = time.time() - 25 * 3600
-    for rec in (stalled, capped):
+    for rec in (stalled,):
         rec["remediation_rework_deferred"] = {"head": "h0", "at": day_ago}
         assert pr_remediate.remediation_pending(rec, CAP)[0] is True
         assert pr_remediate.remediation_pending(

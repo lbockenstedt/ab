@@ -1,7 +1,25 @@
-"""Cloud coding requires measured local stagnation, not an attempt number."""
+"""Free/local progress tracking and strict cloud turn gating."""
 import hashlib
 import json
 import re
+
+FREE_STALL_LIMIT = 2   # consecutive non-improving free/local rounds before escalating or stopping
+FREE_MAX_ROUNDS = 20   # hard safety fuse on free/local rounds per head so oscillation cannot spin forever
+
+
+def is_free_provider(provider, model=None, cost_tier=None):
+    """True for zero-cost providers: OpenRouter :free, LM workers, local Ollama/LM Studio."""
+    if (cost_tier or "").lower().strip() == "free":
+        return True
+    p = (provider or "").lower().strip()
+    if p in ("lm", "lm_pool", "lmstudio"):
+        return True
+    if p.startswith("ollama") and p != "ollama_cloud":
+        return True
+    m = (model or "").lower().strip()
+    if p == "openrouter" and (m.endswith(":free") or m == "openrouter/free"):
+        return True
+    return False
 
 
 class FixProgress:
@@ -10,11 +28,17 @@ class FixProgress:
     def __init__(self, identity, saved=None):
         """Invalidate stale evidence when the request or base tree changes."""
         key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
-        self.data = dict(saved) if saved and saved.get("identity") == key else {
-            "identity": key, "best": None, "stagnant": 0, "events": [],
-        }
+        if saved and saved.get("identity") == key:
+            self.data = dict(saved)
+            self.data.setdefault("free_attempts", 0)
+            self.data.setdefault("cloud_attempts", 0)
+        else:
+            self.data = {
+                "identity": key, "best": None, "stagnant": 0, "events": [],
+                "free_attempts": 0, "cloud_attempts": 0,
+            }
 
-    def record(self, failure, provider="lm"):
+    def record(self, failure, provider="lm", model=None, cost_tier=None):
         """Count completed model failures only; capacity, dispatch and infrastructure are not progress."""
         kind = failure.get("kind")
         ranks = {
@@ -38,19 +62,49 @@ class FixProgress:
         self.data["stagnant"] = 0 if improved else self.data["stagnant"] + 1
         if best is None or score > best:
             self.data["best"] = score
+        is_free = is_free_provider(provider, model, cost_tier)
+        if is_free:
+            self.data["free_attempts"] = int(self.data.get("free_attempts") or 0) + 1
+        else:
+            self.data["cloud_attempts"] = int(self.data.get("cloud_attempts") or 0) + 1
         self.data["last_provider"] = provider
-        event = {"kind": kind, "provider": provider,
+        event = {"kind": kind, "provider": provider, "free": is_free,
                  "signature": hashlib.sha256(detail.encode()).hexdigest(), "improved": improved,
                  "receipt_ids": receipts}
         self.data["events"] = (self.data["events"] + [event])[-8:]
         return True
 
-    def cloud_allowed(self, config):
-        """Permit a different coding model only after two local non-improving failures."""
-        enabled = config.get("fix_frontier_last_attempt", True)
-        local_failures = 0
+    def _trailing_stagnant_free(self):
+        """Count consecutive trailing non-improving free/local failures."""
+        count = 0
         for event in reversed(self.data["events"]):
             if event["improved"]:
                 break
-            local_failures += event["provider"] == "lm"
-        return bool(enabled and local_failures >= 2)
+            if event.get("free", event.get("provider") == "lm"):
+                count += 1
+        return count
+
+    def should_continue_free(self, config=None):
+        """True while free/local rounds are making progress and below the runaway fuse."""
+        cfg = config or {}
+        try:
+            stall_limit = max(1, int(cfg.get("free_stall_limit", FREE_STALL_LIMIT)))
+        except (TypeError, ValueError):
+            stall_limit = FREE_STALL_LIMIT
+        try:
+            max_rounds = max(1, int(cfg.get("free_max_rounds", FREE_MAX_ROUNDS)))
+        except (TypeError, ValueError):
+            max_rounds = FREE_MAX_ROUNDS
+        if int(self.data.get("free_attempts") or 0) >= max_rounds:
+            return False
+        return self._trailing_stagnant_free() < stall_limit
+
+    def cloud_allowed(self, config):
+        """Permit a paid cloud coding model only after free_stall_limit non-improving free failures."""
+        cfg = config or {}
+        enabled = cfg.get("fix_frontier_last_attempt", True)
+        try:
+            stall_limit = max(1, int(cfg.get("free_stall_limit", FREE_STALL_LIMIT)))
+        except (TypeError, ValueError):
+            stall_limit = FREE_STALL_LIMIT
+        return bool(enabled and self._trailing_stagnant_free() >= stall_limit)
