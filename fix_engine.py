@@ -2783,7 +2783,7 @@ def _run_reviewer_turn(prompt, system_prompt, reviewer_candidate, task_id, repo,
                 {**config, "lm_llm_tasks": {task: task}, "lm_pool_only": True, "lm_pool_wait_s": 0},
                 defer_local=True, response_format="json", request_scope=task_id)
 
-        local_adapter = PoolToolAdapter(complete_turn)
+        local_adapter = PoolToolAdapter(complete_turn, review_file_alias=True)
 
     def _dispatch(messages, tools=None, **kwargs):
         """Run this exact turn: against reviewer_candidate directly (no

@@ -25,10 +25,11 @@ POOL_TOOL_SYSTEM = (
 class PoolToolAdapter:
     """Translate bounded JSON tool requests; execution stays in the existing host."""
 
-    def __init__(self, complete, *, max_prompt_bytes=156000):
+    def __init__(self, complete, *, max_prompt_bytes=156000, review_file_alias=False):
         """Keep the local completion callback and its serialized-input budget."""
         self.complete = complete
         self.max_prompt_bytes = max_prompt_bytes
+        self.review_file_alias = review_file_alias
         self.turn = 0
 
     def __call__(self, messages, tools):
@@ -52,6 +53,13 @@ class PoolToolAdapter:
             raise LocalAgentResponseError("Local repository agent returned invalid JSON") from exc
         if not isinstance(result, dict):
             raise LocalAgentResponseError("Local repository agent must return a JSON object")
+        # Some pool models return an offered function directly rather than in tool_calls.
+        if result.get("type") == "function":
+            if set(result) != {"type", "name", "parameters"}:
+                raise LocalAgentResponseError("Local repository agent returned an invalid tool-call envelope")
+            result = {"tool_calls": [{"function": {
+                "name": result["name"], "arguments": result["parameters"],
+            }}]}
         if "tool_calls" not in result:
             return {"text": json.dumps(result), "tool_calls": None}
 
@@ -64,6 +72,13 @@ class PoolToolAdapter:
         normalized = []
         for index, call in enumerate(calls):
             function = call.get("function") if isinstance(call, dict) else None
+            # Reviewers sometimes use the other repository agent's path-only read name.
+            if (self.review_file_alias and isinstance(function, dict)
+                    and function.get("name") == "read_file" and "read_file" not in allowed
+                    and "fetch_repo_file" in allowed and isinstance(function.get("arguments"), dict)
+                    and set(function["arguments"]) == {"path"}
+                    and isinstance(function["arguments"]["path"], str)):
+                function = {"name": "fetch_repo_file", "arguments": function["arguments"]}
             if (not isinstance(function, dict) or not isinstance(function.get("name"), str)
                     or function["name"] not in allowed
                     or not isinstance(function.get("arguments"), dict)):
