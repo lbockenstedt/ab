@@ -729,6 +729,7 @@ def run_local_fix_agent(call_llm_fn, messages, repo_checkout_path, *, max_iterat
     read_paths, failures, syntax_errors = set(), {}, {}
     created_dirs = set()
     try:
+        # Run bounded pool turns against the temporary checkout.
         for _ in range(max(1, int(max_iterations))):
             _compact_history(conversation, 78000, keep_recent=2)
             result = call_llm_fn(conversation, BUILD_TOOLS)
@@ -736,6 +737,7 @@ def run_local_fix_agent(call_llm_fn, messages, repo_checkout_path, *, max_iterat
                 raise LocalFixError("Local fix agent returned an invalid response")
             calls = result.get("tool_calls") or []
             if not calls:
+                # Translate only a complete, error-free tool session into fix edits.
                 final = json.loads(result.get("text") or "")
                 if not isinstance(final, dict):
                     raise LocalFixError("Local fix agent must return a JSON object")
@@ -764,6 +766,7 @@ def run_local_fix_agent(call_llm_fn, messages, repo_checkout_path, *, max_iterat
 
             conversation.append({"role": "assistant", "content": result.get("text") or "",
                                  "tool_calls": calls})
+            # Enforce a fresh source read and track failed writes and syntax.
             for call in calls:
                 name, args = _tool_name_and_args(call)
                 path = args.get("path")
@@ -803,6 +806,7 @@ def run_local_fix_agent(call_llm_fn, messages, repo_checkout_path, *, max_iterat
                                      "name": name, "content": content})
         raise LocalFixError("Local fix reached its tool-step limit before completing")
     finally:
+        # Restore files and remove directories created by this temporary session.
         rollback_errors = []
         try:
             executor.rollback(strict=True)
