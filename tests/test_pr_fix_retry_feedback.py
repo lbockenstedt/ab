@@ -361,7 +361,8 @@ def test_pr_cloud_coding_requires_completed_local_stagnation():
 
     h.apply_ai_fix = record
     assert h.run()[0] is False
-    assert flags == [False, False, True]
+    # Two non-improving local rounds unlock cloud without consuming the 3-turn cloud cap.
+    assert flags == [False, False, True, True, True]
 
 
 def test_only_one_rejection_comment_is_posted():
