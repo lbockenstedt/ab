@@ -91,6 +91,78 @@ def test_fix_checkout_drives_local_tools_and_no_shell(tmp_path):
     assert len(client.sent) == 2
 
 
+def test_fix_edit_profile_executes_pool_tool_turns_and_restores_checkout(tmp_path):
+    """Pool requests carry each tool result and the final fix is not left applied."""
+    (tmp_path / "app.py").write_text("VALUE = 1\n")
+    replies = iter([
+        {"tool_calls": [{"function": {"name": "read_file", "arguments": {"path": "app.py"}}}]},
+        {"path": "app.py", "search": "VALUE = 1", "replace": "VALUE = 2"},
+        {"confidence": 0.9},
+    ])
+
+    class Client(_Client):
+        """Return one local model reply per request."""
+        def request_sync(self, kind, data, **kwargs):
+            """Record the task and JSON format for every turn."""
+            self.sent.append((kind, data))
+            assert kind == "LLM_COMPLETE" and data["task"] == "coding" and data["format"] == "json"
+            return {"status": "SUCCESS", "text": json.dumps(next(replies))}
+
+    client = Client(None)
+    run, _ = _load(client)
+    result = json.loads(run("fix", "change the value", "sys", {},
+                            repo_checkout_path=str(tmp_path), profile="fix_edit"))
+    assert result["edits"] == [{"file": "app.py", "search": "VALUE = 1", "replace": "VALUE = 2"}]
+    assert (tmp_path / "app.py").read_text() == "VALUE = 1\n"
+    assert len(client.sent) == 3
+
+
+def test_local_fix_full_rewrite_requires_source_read(tmp_path):
+    """The legacy fixes map cannot bypass source inspection for existing files."""
+    (tmp_path / "app.py").write_text("VALUE = 42\n")
+    final = {"fixes": {"app.py": "VALUE = 43\n"}, "edits": []}
+
+    class Client(_Client):
+        """Return a premature rewrite, then read the file and retry."""
+
+        def request_sync(self, kind, data, **kwargs):
+            self.sent.append((kind, data))
+            if len(self.sent) == 1:
+                return {"status": "SUCCESS", "text": json.dumps(final)}
+            if len(self.sent) == 2:
+                return {"status": "SUCCESS", "text": json.dumps({"tool_calls": [{
+                    "function": {"name": "read_file", "arguments": {"path": "app.py"}},
+                }]})}
+            return {"status": "SUCCESS", "text": json.dumps(final)}
+
+    client = Client(None)
+    run, _ = _load(client)
+    assert json.loads(run("fix", "inspect", "", {}, repo_checkout_path=str(tmp_path))) == final
+    assert len(client.sent) == 3
+
+
+def test_long_tool_read_counts_as_source_inspection(tmp_path):
+    """An executor-truncated read still supplies source, despite its incomplete JSON."""
+    (tmp_path / "app.py").write_text("VALUE = 42\n" * 2000)
+    final = {"edits": [{"file": "app.py", "search": "VALUE = 42", "replace": "VALUE = 43"}]}
+
+    class Client(_Client):
+        """Read a large file before returning the final edit."""
+
+        def request_sync(self, kind, data, **kwargs):
+            self.sent.append((kind, data))
+            if len(self.sent) == 1:
+                return {"status": "SUCCESS", "text": json.dumps({"tool_calls": [{
+                    "function": {"name": "read_file", "arguments": {"path": "app.py"}},
+                }]})}
+            return {"status": "SUCCESS", "text": json.dumps(final)}
+
+    client = Client(None)
+    run, _ = _load(client)
+    assert json.loads(run("fix", "inspect", "", {}, repo_checkout_path=str(tmp_path))) == final
+    assert len(client.sent) == 2
+
+
 @pytest.mark.parametrize("code", [
     "no_capacity", "no_hub", "request_running", "request_status_unavailable",
     "dispatch_outcome_unknown", "invalid_response"])

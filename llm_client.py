@@ -3703,7 +3703,7 @@ def _lm_try(target, prompt, response_format=None, request_scope=None):
 def lm_complete(lm_task, prompt, system_prompt, config, defer_local=False,
                 *, response_format=None, repo_checkout_path=None, profile="readonly",
                 checkpoint=None, resume_state=None, request_scope=None):
-    """Run a local job, optionally using guarded read-only checkout tools.
+    """Run a local job, optionally using guarded checkout tools.
 
     The AB task maps through config["lm_llm_tasks"] ({ab_task: lm_task}); the hub
     decides the tenant and the allowed tasks from the AppBuilder client certificate.
@@ -3718,7 +3718,7 @@ def lm_complete(lm_task, prompt, system_prompt, config, defer_local=False,
     LmPoolDeferred instead of holding the caller in the polling loop.
     A checkout enables the existing bounded repository loop (LM_REPO_TOOLS
     defaults on). Its JSON turns never trim structured input, retry a failed
-    completion, or fall back to cloud. Busy turns defer the whole read-only job.
+    completion, or fall back to cloud. Busy turns defer the whole local job.
     """
     mapping = (config or {}).get("lm_llm_tasks")
     if not isinstance(mapping, dict):
@@ -3742,7 +3742,7 @@ def lm_complete(lm_task, prompt, system_prompt, config, defer_local=False,
                     {"role": "user", "content": prompt}]
         return run_pool_repo_agent(
             complete_turn, messages, repo_checkout_path, logger=logger, profile=profile,
-            max_iterations=40 if profile == "build" else 8,
+            max_iterations=40 if profile in ("build", "fix_edit") else 8,
             checkpoint=checkpoint, resume_state=resume_state)
     full = ("%s\n\n%s" % (system_prompt, prompt)) if system_prompt else prompt
     if response_format and len(full.encode("utf-8")) > LM_PROMPT_MAX_BYTES:

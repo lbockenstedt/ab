@@ -173,13 +173,14 @@ def test_local_repo_tools_settings_roundtrip(tmp_path):
     """The checkbox is reversible and an older form cannot erase its value."""
     ns = _load_ns(env_path=str(tmp_path / "ab.env"))
     holder = ns["_config_holder"]
-    holder["config"] = {"LM_REPO_TOOLS": False}
-    _run(ns["save_settings"](_FakeRequest(_base_pairs())))
-    assert holder["config"]["LM_REPO_TOOLS"] is False
-    _run(ns["save_settings"](_FakeRequest(_base_pairs(LM_REPO_TOOLS_present="1", LM_REPO_TOOLS="on"))))
-    assert holder["config"]["LM_REPO_TOOLS"] is True
-    _run(ns["save_settings"](_FakeRequest(_base_pairs(LM_REPO_TOOLS_present="1"))))
-    assert holder["config"]["LM_REPO_TOOLS"] is False
+    for key in ("LM_REPO_TOOLS", "LOCAL_FIX_EDIT_TOOLS"):
+        holder["config"] = {key: False}
+        _run(ns["save_settings"](_FakeRequest(_base_pairs())))
+        assert holder["config"][key] is False
+        _run(ns["save_settings"](_FakeRequest(_base_pairs(**{key + "_present": "1", key: "on"}))))
+        assert holder["config"][key] is True
+        _run(ns["save_settings"](_FakeRequest(_base_pairs(**{key + "_present": "1"}))))
+        assert holder["config"][key] is False
 
 
 def test_human_override_setting_roundtrip_and_old_form(tmp_path):
