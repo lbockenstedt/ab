@@ -226,6 +226,31 @@ def test_working_on_now_renders_the_live_card_and_its_fragment_endpoint(client, 
     assert "lm #4" in frag and "held: CI is failing" in frag
 
 
+def test_working_log_endpoint_returns_recorded_details_not_a_none_reply(client, mc_state, monkeypatch):
+    """The real route and button require output beyond the already-visible step."""
+    task = routes.state["active_tasks"]["o/lm:5"]
+    monkeypatch.setitem(task, "stream", "none")
+    assert "data-wk-log=" not in client.get("/api/mission-control/working").text
+    data = client.get("/api/task-details", params={"task_id": "o/lm:5"}).json()
+    assert data["log"] == "" and data["step"] == task["step"]
+    assert data["stream"] == "none"
+    monkeypatch.setitem(task, "stream", "")
+    assert "data-wk-log=" not in client.get("/api/mission-control/working").text
+    assert client.get("/api/task-details", params={"task_id": "o/lm:5"}).json()["log"] == ""
+    monkeypatch.setitem(task, "stream", "Read src/a.py\nApplied the patch")
+    assert 'data-wk-log="o/lm:5"' in client.get("/api/mission-control/working").text
+    assert client.get("/api/task-details", params={"task_id": "o/lm:5"}).json()["log"] == task["stream"]
+
+
+@pytest.mark.parametrize("path", ["/api/task-details?task_id=o/lm:5", "/api/mission-control/working"])
+def test_working_details_remain_session_protected(client, mc_state, monkeypatch, path):
+    """Neither details nor the fragment becomes accessible without the existing session."""
+    monkeypatch.setattr(auth, "verify_session", lambda token: None)
+    response = client.get(path)
+    assert response.status_code == 401
+    assert "generating the fix" not in response.text
+
+
 def test_a_stopped_app_shows_no_next_poll(client, monkeypatch):
     import time
     stub = sys.modules.get("fix_engine")

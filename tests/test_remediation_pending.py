@@ -105,17 +105,14 @@ def test_attempt_ceiling_bounds_the_delay():
 
 
 def test_premium_turn_extends_the_ceiling_exactly_once():
-    """The premium tier adds one rung past the ordinary ceiling -- and the
-    ladder must still terminate, at max_attempts + the premium budget (the
-    consolidated rework spent too)."""
+    """Premium runs inside the strict 3-turn cloud cap (turn 3/3); at 3+ cloud turns, stop hard."""
+    rec_final = _rec(panel_verdict="Deny", remediation_attempts=2, premium_attempts=0)
+    assert remediation_pending(rec_final, CONFIG)[0] is True
     for attempts in [3, 4, 9]:
         rec = _rec(panel_verdict="Deny", remediation_attempts=attempts,
                    premium_attempts=0)
-        assert remediation_pending(rec, CONFIG)[0] is True, attempts
-        spent = _rec(panel_verdict="Deny", remediation_attempts=attempts,
-                     premium_attempts=1, remediation_reworks=1)
-        pending, why = remediation_pending(spent, CONFIG)
-        assert pending is False and "exhausted" in why
+        pending, why = remediation_pending(rec, CONFIG)
+        assert pending is False and "exhausted" in why, attempts
 
 
 def test_premium_turn_can_be_switched_off():

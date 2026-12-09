@@ -1018,11 +1018,22 @@ def remediation_pending(rec, config, pr_files=None):
     except (TypeError, ValueError):
         max_attempts = 3
 
-    # Out of attempts: only the premium turn or a consolidated rework, if
-    # still to run, keeps going.
+    # Out of paid cloud attempts: strict hard cap (rework & premium turns live
+    # inside this ceiling, never on top of it).
     if attempts >= max_attempts:
-        if not premium_turn_available(rec, config) and not rework_pending(rec, config, head):
-            return False, "remediation attempts exhausted (%d/%d)" % (attempts, max_attempts)
+        return False, "remediation attempts exhausted (%d/%d)" % (attempts, max_attempts)
+
+    # Safety fuse on free/local remediation rounds so oscillation cannot spin forever.
+    try:
+        local_attempts = int(rec.get("local_remediation_attempts") or 0)
+    except (TypeError, ValueError):
+        local_attempts = 0
+    try:
+        free_max = max(1, int(config.get("free_max_rounds", 20)))
+    except (TypeError, ValueError):
+        free_max = 20
+    if local_attempts >= free_max:
+        return False, "free remediation safety limit reached (%d/%d)" % (local_attempts, free_max)
 
     # Otherwise the remediation objective decides.
     should, reason, _deficit = should_remediate(rec, config)
@@ -1043,18 +1054,25 @@ def _premium_budget(config):
 
 
 def premium_turn_available(rec, config):
-    """True when the ordinary remediation budget is spent but this PR still
-    has an unused premium escalation attempt.
+    """True when this PR still has an unused premium escalation turn INSIDE
+    the strict cloud remediation cap (``pr_auto_remediate_max_attempts``, default 3).
 
-    This grants the premium turn IN ADDITION to
-    `pr_auto_remediate_max_attempts` rather than inside it: the premium tier
-    exists to escalate a PR the ordinary ladder has already failed, so
-    carving its attempt out of that same budget would just replace the
-    Opus-class last turn instead of following it."""
+    Premium escalation is folded inside the 3-turn cloud ceiling (running on
+    the final allowed cloud turn) rather than adding an extra 4th turn on top."""
     # No record, or the premium tier disabled: no premium turn.
     if not rec:
         return False
     if _premium_budget(config) <= 0:
+        return False
+    try:
+        attempts = int(rec.get("remediation_attempts") or 0)
+    except (TypeError, ValueError):
+        attempts = 0
+    try:
+        max_attempts = int((config or {}).get("pr_auto_remediate_max_attempts", 3))
+    except (TypeError, ValueError):
+        max_attempts = 3
+    if attempts >= max_attempts:
         return False
     # Compare premium attempts used against the budget.
     try:
@@ -1317,27 +1335,22 @@ def _remediate(gh, repo, pr, config, fix_fn, deficit, rework):
                    auto_remediate_reason=f"Guardrail violation: {violation}")
         return False, f"Guardrail violation: {violation}"
 
-    # Attempt ceiling check
-    # Attempts so far and the ceiling.
-    attempts = rec.get("remediation_attempts", 0)
+    # Attempt ceiling check (strict 3-turn cloud cap; free/local rounds tracked separately).
+    attempts = int(rec.get("remediation_attempts") or 0)
+    local_attempts = int(rec.get("local_remediation_attempts") or 0)
     max_attempts = int(config.get("pr_auto_remediate_max_attempts", 3))
-    # The premium tier buys ONE more turn past the ordinary ceiling, once per
-    # PR -- see premium_turn_available. Everything below (the exhausted
-    # comment, the human hand-off) still fires when that turn is also spent.
-    # A consolidated rework is never that turn; it has its own budget.
-    premium_turn = not rework and attempts >= max_attempts and premium_turn_available(rec, config)
-    if premium_turn:
-        logger.info("auto_remediate_pr: %s — ordinary budget spent (%d/%d); taking the single "
-                    "premium escalation attempt", key, attempts, max_attempts)
-    # Out of attempts with no premium turn left: one consolidated rework while
-    # its budget lasts (it is not charged as an attempt, so the cap cannot
-    # strand it), then post guidance once and hand to a human. Asks whether the
-    # turn is left, not whether this run takes it: a stalled run reworks
-    # instead, and with no rework pool it must wait for a new head rather than
-    # hand off a PR whose premium turn was never used.
-    exhausted = attempts >= max_attempts and not premium_turn_available(rec, config)
+    free_max = max(1, int(config.get("free_max_rounds", 20)))
+    # Strict hard ceiling: paid cloud turns (including rework and premium) never exceed
+    # max_attempts, and free rounds stop at the free_max safety fuse.
+    exhausted = attempts >= max_attempts or local_attempts >= free_max
     if exhausted:
-        rework = rework or rework_available(rec, config, head_sha)
+        rework = False
+    # On the final allowed cloud turn (e.g. turn 3/3), allow premium escalation inside the cap.
+    premium_turn = (not exhausted and not rework and attempts == max_attempts - 1
+                    and max_attempts >= 2 and premium_turn_available(rec, config))
+    if premium_turn:
+        logger.info("auto_remediate_pr: %s — taking final cloud turn (%d/%d) with premium escalation",
+                    key, attempts + 1, max_attempts)
     # A rework runs only on models outside the premium tier
     # (_rework_requirements). One that cannot start yet -- the models cannot
     # be listed, or every model that can run it is cooling down -- is
@@ -1585,8 +1598,14 @@ def _remediate(gh, repo, pr, config, fix_fn, deficit, rework):
             "not charged to the remediation budget, retrying next scan", key)
         return False, msg
 
-    # This run counts as one more attempt; a rework has its own budget instead.
-    new_attempts = attempts if rework else attempts + 1
+    # Free/local remediation rounds (OpenRouter :free or LM workers) never burn
+    # the 3-turn paid cloud cap; every paid cloud turn (including rework and
+    # premium) counts strictly against remediation_attempts.
+    import fix_progress as _fp
+    _used_is_free = _fp.is_free_provider(
+        used_model_out.get("provider"), used_model, used_model_out.get("cost_tier"))
+    new_attempts = attempts if _used_is_free else attempts + 1
+    new_local_attempts = local_attempts + 1 if _used_is_free else local_attempts
 
     # Charge the premium budget when the premium TURN IS TAKEN, whatever model
     # ended up answering. "turn granted" and "premium call made" used to be
@@ -1626,6 +1645,7 @@ def _remediate(gh, repo, pr, config, fix_fn, deficit, rework):
             repo_full_name,
             pr.number,
             remediation_attempts=new_attempts,
+            local_remediation_attempts=new_local_attempts,
             premium_attempts=_premium_used,
             remediation_fail_streak=0,
             auto_remediate_status="success",
@@ -1692,6 +1712,7 @@ def _remediate(gh, repo, pr, config, fix_fn, deficit, rework):
                 "are rejected (read the panel critiques and the last failure above), then push a "
                 "fix or close the PR.",
                 remediation_attempts=new_attempts,
+                local_remediation_attempts=new_local_attempts,
                 premium_attempts=_premium_used,
                 remediation_fail_streak=fail_streak,
                 auto_remediate_failure=msg,
@@ -1706,6 +1727,7 @@ def _remediate(gh, repo, pr, config, fix_fn, deficit, rework):
             repo_full_name,
             pr.number,
             remediation_attempts=new_attempts,
+            local_remediation_attempts=new_local_attempts,
             premium_attempts=_premium_used,
             remediation_fail_streak=fail_streak,
             auto_remediate_status="failed",
