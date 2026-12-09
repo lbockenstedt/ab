@@ -1,8 +1,26 @@
 {
+  "ollama": {
+    "hosts": [
+      {
+        "name": "local",
+        "url": "http://localhost:11434",
+        "priority": 1
+      },
+      {
+        "name": "remote-gpu",
+        "url": "http://192.0.2.10:11434",
+        "priority": 2
+      }
+    ]
+  },
   "providers": {
     "openrouter": {
       "api_key": "YOUR_OPENROUTER_API_KEY",
       "base_url": "https://openrouter.ai/api/v1"
+    },
+    "lm_gateway": {
+      "base_url": "https://hub.example.com/api/llm/openai/my-tenant/v1",
+      "api_key": "YOUR_LM_API_KEY"
     },
     "anthropic": {
       "api_key": "YOUR_ANTHROPIC_API_KEY"
