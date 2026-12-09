@@ -58,6 +58,46 @@ def test_bad_tool_requests_never_reach_an_executor(reply, tools):
         PoolToolAdapter(lambda _: reply)([], tools)
 
 
+def test_flat_tool_call_respects_offered_tools():
+    """A model's flat function envelope must still pass the tool allowlist."""
+    reply = json.dumps({"type": "function", "name": "read_file", "parameters": {"path": "app.py"}})
+    result = PoolToolAdapter(lambda _: reply)([], repo_tools.REPO_TOOLS)
+    assert result["tool_calls"][0]["function"] == {"name": "read_file", "arguments": {"path": "app.py"}}
+    with pytest.raises(ValueError):
+        PoolToolAdapter(lambda _: reply)([], None)
+
+
+@pytest.mark.parametrize("reply", [
+    {"type": "function", "name": "edit_file", "parameters": {"path": "app.py"}},
+    {"type": "function", "name": "read_file", "parameters": []},
+    {"type": "function", "name": "read_file", "parameters": {"path": "app.py"}, "edits": []},
+])
+def test_flat_tool_call_rejects_ambiguous_or_unavailable_requests(reply):
+    """Alternate envelopes do not permit mixed answers or unoffered tools."""
+    with pytest.raises(ValueError):
+        PoolToolAdapter(lambda _: json.dumps(reply))([], repo_tools.REPO_TOOLS)
+
+
+@pytest.mark.parametrize("arguments", [
+    {"path": "app.py", "start_line": 1},
+    {"path": 42},
+    {},
+])
+def test_review_read_alias_rejects_unrepresentable_requests(arguments):
+    """A review alias must not silently discard arguments or run outside review."""
+    tools = [{"function": {"name": "fetch_repo_file"}}]
+    reply = json.dumps(_call(arguments=arguments))
+    with pytest.raises(ValueError):
+        PoolToolAdapter(lambda _: reply, review_file_alias=True)([], tools)
+
+
+def test_review_read_alias_is_not_enabled_by_default():
+    """The read alias cannot expand the tools offered to other local agents."""
+    tools = [{"function": {"name": "fetch_repo_file"}}]
+    with pytest.raises(ValueError):
+        PoolToolAdapter(lambda _: json.dumps(_call()))([], tools)
+
+
 def test_serialized_budget_is_checked_before_dispatch():
     """Escaped JSON, not just raw message text, counts against the pool limit."""
     dispatched = []
