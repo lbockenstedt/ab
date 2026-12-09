@@ -262,6 +262,56 @@ class TestCoordinatorRouter(unittest.TestCase):
             self.assertIsNone(res["model_name"])
             self.assertEqual(res.get("status"), "UNAVAILABLE")
 
+    def test_llm_timeout_defaults_to_30_minutes_and_honors_overrides(self):
+        """LLM dispatch defaults to 1800s (30m) and lm_gateway honors valid env/file overrides."""
+        # Default timeout is 1800s when neither env nor providers.json sets one.
+        with mock.patch.dict(os.environ, {"LM_LLM_TIMEOUT_S": ""}, clear=False):
+            self.assertEqual(self.router.get_lm_gateway_credentials()["timeout_s"], 1800)
+
+        # providers.json timeout_s is used when env is unset or invalid (non-numeric/nan/bool).
+        providers_file = self.router.PROVIDERS_PATH
+        with open(providers_file, "w", encoding="utf-8") as fh:
+            json.dump({
+                "providers": {
+                    "lm_gateway": {
+                        "base_url": "https://hub.example.com/api/llm/openai/acme/v1",
+                        "api_key": "test-lm-key",
+                        "timeout_s": 2400,
+                    }
+                }
+            }, fh)
+        with mock.patch.dict(os.environ, {"LM_LLM_TIMEOUT_S": "nan"}, clear=False):
+            self.assertEqual(self.router.get_lm_gateway_credentials()["timeout_s"], 2400)
+        self.assertIsNone(self.router._parse_timeout_s(True))
+        self.assertIsNone(self.router._parse_timeout_s("inf"))
+
+        # Valid env override wins and clamps values below 30s up to 30s.
+        with mock.patch.dict(os.environ, {"LM_LLM_TIMEOUT_S": "5"}, clear=False):
+            self.assertEqual(self.router.get_lm_gateway_credentials()["timeout_s"], 30)
+
+        # dispatch_task forwards the resolved timeout to urlopen for lm_gateway.
+        seen_timeouts = []
+
+        class _Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return json.dumps({"choices": [{"message": {"content": "OK"}}]}).encode("utf-8")
+
+        def fake_urlopen(req, timeout=None, context=None):
+            seen_timeouts.append(timeout)
+            return _Resp()
+
+        with mock.patch.dict(os.environ, {"LM_LLM_TIMEOUT_S": ""}, clear=False), \
+                mock.patch.object(self.router.urllib.request, "urlopen", side_effect=fake_urlopen):
+            res = self.router.dispatch_task("hi", model_name="task:summary", provider="lm_gateway")
+            self.assertEqual(res["status"], "SUCCESS")
+            self.assertEqual(seen_timeouts, [2400])
+
 
 if __name__ == "__main__":
     unittest.main()

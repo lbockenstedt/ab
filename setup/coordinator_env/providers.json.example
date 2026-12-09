@@ -20,7 +20,8 @@
     },
     "lm_gateway": {
       "base_url": "https://hub.example.com/api/llm/openai/my-tenant/v1",
-      "api_key": "YOUR_LM_API_KEY"
+      "api_key": "YOUR_LM_API_KEY",
+      "timeout_s": 1800
     },
     "anthropic": {
       "api_key": "YOUR_ANTHROPIC_API_KEY"

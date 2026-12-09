@@ -16,6 +16,7 @@ import datetime
 import fcntl
 import hashlib
 import json
+import math
 import os
 import sqlite3
 import ssl
@@ -30,6 +31,7 @@ CONFIG_DIR = os.path.expanduser("~/.gemini/config/registry")
 PROVIDERS_PATH = os.path.expanduser("~/.gemini/config/registry/providers.json")
 ACTIVE_JOB_PATH = "/tmp/agy_job.active"
 COORDINATOR_STATE_PATH = "/tmp/agy_coordinator_state.json"
+DEFAULT_LLM_TIMEOUT_S = 1800  # 30 minutes (accommodates CPU-backed remote LLMs)
 
 
 def _normalize_ollama_url(raw: str) -> str:
@@ -220,11 +222,26 @@ def get_openrouter_credentials() -> dict:
     return {"api_key": api_key, "base_url": base_url}
 
 
+def _parse_timeout_s(raw):
+    """Parse a positive timeout in seconds (minimum 30s), returning None when invalid."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val):
+        return None
+    return max(30, int(val))
+
+
 def get_lm_gateway_credentials() -> dict:
-    """Return Lab Manager OpenAI-gateway API key (LM_API_KEY) and base URL from env or providers.json."""
-    # Prefer env vars (LM_API_KEY / LM_LLM_BASE_URL), falling back to providers.json 'providers.lm_gateway'.
+    """Return Lab Manager OpenAI-gateway API key (LM_API_KEY), base URL, and timeout from env or providers.json."""
+    # 1. Read credentials and optional timeout override from environment variables first.
     api_key = _clean_secret(os.environ.get("LM_API_KEY", ""))
     base_url = (os.environ.get("LM_LLM_BASE_URL", "") or "").strip().rstrip("/")
+    timeout_s = _parse_timeout_s(os.environ.get("LM_LLM_TIMEOUT_S"))
+    # 2. Fall back to providers.lm_gateway in providers.json for any unset or unparsed field.
     if os.path.exists(PROVIDERS_PATH):
         try:
             with open(PROVIDERS_PATH, "r", encoding="utf-8") as f:
@@ -234,9 +251,16 @@ def get_lm_gateway_credentials() -> dict:
                     api_key = _clean_secret(lm_conf.get("api_key", ""))
                 if not base_url:
                     base_url = (lm_conf.get("base_url") or "").strip().rstrip("/")
+                if timeout_s is None:
+                    timeout_s = _parse_timeout_s(lm_conf.get("timeout_s"))
         except Exception:
             pass
-    return {"api_key": api_key, "base_url": base_url}
+    # 3. Default to 30 minutes so CPU-backed Lab Manager LLM workers do not time out prematurely.
+    return {
+        "api_key": api_key,
+        "base_url": base_url,
+        "timeout_s": timeout_s if timeout_s is not None else DEFAULT_LLM_TIMEOUT_S,
+    }
 
 
 def get_coordinator_state() -> dict:
@@ -970,7 +994,7 @@ def dispatch_task(task_text: str, model_name: str = None, provider: str = None,
             fcntl.flock(lock_file, fcntl.LOCK_EX)
             try:
                 req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"})
-                with urllib.request.urlopen(req, timeout=600) as resp:
+                with urllib.request.urlopen(req, timeout=DEFAULT_LLM_TIMEOUT_S) as resp:
                     res = json.loads(resp.read().decode("utf-8"))
                     output = res.get("message", {}).get("content", "")
                     dur = round(time.time() - start, 2)
@@ -1009,9 +1033,10 @@ def dispatch_task(task_text: str, model_name: str = None, provider: str = None,
                 {"role": "user", "content": task_text},
             ],
         }
+        timeout_s = creds.get("timeout_s", DEFAULT_LLM_TIMEOUT_S)
         try:
             req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers)
-            with urllib.request.urlopen(req, timeout=300, context=_https_ssl_context()) as resp:
+            with urllib.request.urlopen(req, timeout=timeout_s, context=_https_ssl_context()) as resp:
                 res = json.loads(resp.read().decode("utf-8"))
                 output = res.get("choices", [{}])[0].get("message", {}).get("content", "")
                 dur = round(time.time() - start, 2)
@@ -1061,7 +1086,7 @@ def dispatch_task(task_text: str, model_name: str = None, provider: str = None,
 
         try:
             req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers)
-            with urllib.request.urlopen(req, timeout=120, context=_https_ssl_context()) as resp:
+            with urllib.request.urlopen(req, timeout=DEFAULT_LLM_TIMEOUT_S, context=_https_ssl_context()) as resp:
                 res = json.loads(resp.read().decode("utf-8"))
                 output = res.get("choices", [{}])[0].get("message", {}).get("content", "")
                 dur = round(time.time() - start, 2)
@@ -1083,7 +1108,7 @@ def dispatch_task(task_text: str, model_name: str = None, provider: str = None,
                     start_swap = time.time()
                     try:
                         req_swap = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers)
-                        with urllib.request.urlopen(req_swap, timeout=120, context=_https_ssl_context()) as resp_swap:
+                        with urllib.request.urlopen(req_swap, timeout=DEFAULT_LLM_TIMEOUT_S, context=_https_ssl_context()) as resp_swap:
                             res_swap = json.loads(resp_swap.read().decode("utf-8"))
                             output_swap = res_swap.get("choices", [{}])[0].get("message", {}).get("content", "")
                             dur_swap = round(time.time() - start_swap, 2)
@@ -1121,7 +1146,7 @@ def dispatch_task(task_text: str, model_name: str = None, provider: str = None,
                 cmd,
                 capture_output=True,
                 text=True,
-                timeout=600
+                timeout=DEFAULT_LLM_TIMEOUT_S
             )
             dur = round(time.time() - start, 2)
             if res.returncode == 0:
