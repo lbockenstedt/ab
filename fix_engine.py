@@ -64,6 +64,10 @@ class QueueLocalException(Exception):
     pass
 
 
+class FixCheckoutResetError(RuntimeError):
+    """A failed reset prevents another attempt in the same checkout."""
+
+
 # Hidden bug-report id in an issue body, and the commit hash in a fix comment.
 _BUG_REPORT_ID_RE = re.compile(r'<!--\s*bug-report-id:\s*([0-9a-fA-F]+)\s*-->')
 _FIX_COMMIT_RE = re.compile(r'Commit:\s*`?([0-9a-f]{7,40})`?')
@@ -5152,6 +5156,7 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
     place with the winning candidate's identity so the caller
     (process_single_issue's retry loop) can exclude it from the next attempt
     and from the reviewer panel."""
+    from repo_tools import LocalFixRollbackError
     # Load the size limits from settings (with defaults).
     config = load_config()
     max_files = int(config.get("FIX_MAX_FILES", CHAT_CONFIG_DEFAULTS["FIX_MAX_FILES"]) or CHAT_CONFIG_DEFAULTS["FIX_MAX_FILES"])
@@ -5345,6 +5350,7 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
             _local = llm_client.lm_complete("fix", prompt, "You are a master coder. Only return a JSON object.",
                                             config, defer_local=True,
                                             repo_checkout_path=repo_path if _native else None,
+                                            profile="fix_edit" if config.get("LOCAL_FIX_EDIT_TOOLS", True) else "readonly",
                                             request_scope=task_id)
             if _local is not None:
                 if isinstance(used_model_out, dict):
@@ -5378,6 +5384,8 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
         # generic per-attempt error path, was retried, and finally surfaced as a
         # raw, truncated "No candidate satisfies requirements (reqs=LlmRequire…"
         # repr dumped onto the issue. Re-raise unchanged.
+        raise
+    except LocalFixRollbackError:
         raise
     # Any other error becomes a generic fix-generation failure.
     except Exception as e:
@@ -6157,7 +6165,7 @@ def parse_and_apply(content, repo_path, *, feedback_out=None, repo_full_name=Non
             # 28-line stub). Abort the WHOLE fix if the new content is a truncation
             # placeholder or drops a large fraction of an existing non-trivial file
             # — a truncated rewrite means the model's output can't be trusted.
-            new_code = code.strip()
+            new_code = code if not os.path.exists(full_path) else code.strip()
             existing = ""
             if os.path.isfile(full_path):
                 try:
@@ -6544,6 +6552,7 @@ def _notify_human_hold(repo_obj, issue, issue_id):
 def process_single_issue(repo_name, issue_num, llm_preference=None):
     """Core logic to fix a single issue. Used by poller and manual triggers."""
     global state
+    from repo_tools import LocalFixRollbackError
     # Claim the issue so no other worker processes it at the same time.
     import local_requests
     issue_id = local_requests.ReceiptScope(f"{repo_name}:{issue_num}")
@@ -6961,6 +6970,9 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                             fix_code, path, feedback_out=parse_feedback, repo_full_name=_fleet_guard_repo,
                             function_edits=_func_edits,
                             shown_text=used_model_out.get("shown_text"))
+                    if success_applied and parse_feedback.get("last_failures"):
+                        success_applied = False
+                        parse_feedback["last_reason"] = "partial_edit_rejected"
                     # Remember which model built this fix.
                     if success_applied:
                         # The durable unfinished-host marker now protects the parsed proposal.
@@ -6972,15 +6984,6 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                     _fail_state["prev"], _fail_state["cur"] = _fail_state.get("cur"), parse_feedback.get("last_raw_sha")
                     if isinstance(built_key, tuple) and built_key:
                         _progress(issue_id, model=built_key[-1])
-                    # Some edits applied but others missed their anchor: still evidence worth keeping.
-                    if success_applied and parse_feedback.get("last_failures"):
-                        _pk = ("partial_anchor_miss" if any("not found" in f for f in parse_feedback["last_failures"])
-                               else "partial_edit_rejected")  # an edit rejected for other reasons, e.g. bad Python
-                        _n = _log_fix_failure(config, issue_id, attempt, max_attempts, _pk,
-                                              _fix_model_label(built_key, used_model_out), parse_feedback,
-                                              used_model_out, "; ".join(parse_feedback["last_failures"]), _fail_state)
-                        logger.info(f"Fix failure tally since start: {_FIX_FAIL_TALLY} ({_pk} #{_n})")
-
                     # The fix could not be applied: explain why to the next attempt.
                     if not success_applied:
                         verified = False
@@ -6995,7 +6998,13 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                         _misses = parse_feedback.get("last_failures") or []
                         if _reason == "no_change_needed":
                             return _stop_no_code_change(issue, issue_id, parse_feedback["no_change"], repo_git)
-                        if _reason == "edit_anchor_miss":
+                        if _reason == "partial_edit_rejected":
+                            failure_msg = (
+                                "Only part of the proposed fix applied; the partial changes were discarded. "
+                                "Read the current files and return the complete fix. Rejected edits: "
+                                + "; ".join(_misses)[:800])
+                            _kind = "edit_anchor_miss"
+                        elif _reason == "edit_anchor_miss":
                             _detail = "; ".join(_misses)[:800]
                             failure_msg = (
                                 "The JSON was valid, but an edit named a file that does not exist or its "
@@ -7077,8 +7086,8 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                         try:
                             repo_git.git.reset("--hard", "HEAD")
                             repo_git.git.clean("-fd")
-                        except Exception:  # noqa: BLE001
-                            pass
+                        except Exception as e:  # noqa: BLE001
+                            raise FixCheckoutResetError("Could not reset the failed fix checkout; no retry was run") from e
                         # Next attempt: exclude this model (and escalate if needed).
                         reqs = next_attempt_requirements(reqs, last_failure["kind"], built_key, config)
                     # The fix applied: review it (unless review is turned off).
@@ -7316,8 +7325,8 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                     update_task_state(task_id=issue_id, action="end")
                     return False, "Held for human review (no model meets this fix's requirements)"
                 # Other errors: stop if no LLM providers exist at all.
-                except ProcessedStoreError:
-                    # A storage failure cannot be repaired by another LLM attempt.
+                except (ProcessedStoreError, FixCheckoutResetError, LocalFixRollbackError):
+                    # A storage or checkout failure cannot be repaired by another LLM attempt.
                     raise
                 except (llm_client.LmPoolDeferred, llm_client.LmPoolDispatchUnknown):
                     # Known capacity waits and uncertain dispatches stop the run; plain
