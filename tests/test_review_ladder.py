@@ -51,7 +51,22 @@ def _load(enumerate_fn, policy_data):
         if isinstance(node, ast.Assign) and any(
                 getattr(t, "id", None) in _FIX_ASSIGNS for t in node.targets):
             segs.append(ast.get_source_segment(src, node))
-    llm = types.SimpleNamespace(_enumerate_candidates=enumerate_fn)
+    llm_src = open("llm_client.py", encoding="utf-8").read()
+    llm_segs = [
+        ast.get_source_segment(llm_src, node)
+        for node in ast.parse(llm_src).body
+        if isinstance(node, ast.FunctionDef) and node.name in {
+            "openrouter_free_first_enabled", "_is_openrouter_free_model", "_openrouter_free_sort_key",
+        }
+    ]
+    llm_ns = {"model_registry": __import__("model_registry")}
+    exec("\n\n".join(llm_segs), llm_ns)
+    llm = types.SimpleNamespace(
+        _enumerate_candidates=enumerate_fn,
+        openrouter_free_first_enabled=llm_ns["openrouter_free_first_enabled"],
+        _is_openrouter_free_model=llm_ns["_is_openrouter_free_model"],
+        _openrouter_free_sort_key=llm_ns["_openrouter_free_sort_key"],
+    )
     ns = {"json": json, "os": os, "re": __import__("re"), "fnmatch": __import__("fnmatch"),
           "logger": _NoLog(), "llm_client": llm,
           "__file__": os.path.abspath("fix_engine.py")}
@@ -875,6 +890,34 @@ def test_issue_partial_fix_stops_if_reset_fails(monkeypatch):
         review=lambda *a, **kw: reviewed.append(True), parse=parse, reset=reset)
     assert result[0] is False and "Could not reset" in result[1]
     assert len(generated) == 1 and not reviewed
+
+
+def test_issue_free_only_loop_terminates_cleanly(monkeypatch):
+    """End-to-end issue fix loop stops cleanly when every attempt is answered by a free provider."""
+    records = {"o/r:1": {"status": "failed", "auto_retries": 0}}
+    attempts = []
+
+    def generate(path, body, error_context, **kwargs):
+        attempts.append(kwargs.get("cloud_ok"))
+        assert len(attempts) <= 5, "process_single_issue entered an infinite free-only loop"
+        used = kwargs.get("used_model_out")
+        if isinstance(used, dict):
+            used.update(provider="openrouter",
+                        model="nvidia/nemotron-3-ultra-550b-a55b:free",
+                        cost_tier="free")
+        return "{}"
+
+    def parse(*args, feedback_out, **kwargs):
+        feedback_out["last_reason"] = "no_edits"
+        return False, {}, 0.0
+
+    result = _run_issue_with_fake_pool(
+        monkeypatch, records, _hold_issue(), generate,
+        review=lambda *a, **kw: {"verdict": "Approve", "confidence": 0.95},
+        parse=parse,
+    )
+    assert result[0] is False
+    assert attempts == [False, False, True]
     assert records["o/r:1"]["status"] == "failed"
 
 
