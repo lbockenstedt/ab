@@ -276,6 +276,24 @@ def test_explicit_coder_routing_is_not_overridden_by_local_first(monkeypatch, tm
         str(tmp_path), "bug", files_override=["missing.py"], requirements=req, local_first=True) == "cloud"
 
 
+@pytest.mark.parametrize("enabled,profile", [(True, "fix_edit"), (False, "readonly")])
+def test_local_fix_edit_setting_selects_the_pool_profile(monkeypatch, tmp_path, enabled, profile):
+    """The local editing switch can restore the previous read-only fix loop."""
+    import main  # noqa: F401
+    import fix_engine
+    import llm_client
+
+    monkeypatch.setattr(fix_engine, "load_config", lambda: {
+        "lm_pool_only": True, "LOCAL_FIX_EDIT_TOOLS": enabled})
+    monkeypatch.setattr(fix_engine, "_ladder_exclusions", lambda *a: None)
+    monkeypatch.setattr(fix_engine, "_fix_model_exclusions", lambda config, existing: tuple(existing))
+    calls = []
+    monkeypatch.setattr(llm_client, "lm_complete", lambda *a, **k: calls.append(k) or "{}")
+    assert fix_engine.apply_ai_fix(str(tmp_path), "bug", files_override=["missing.py"]) == "{}"
+    assert calls[0]["profile"] == profile
+    assert calls[0]["repo_checkout_path"] == str(tmp_path)
+
+
 def test_tried_dated_endpoint_uses_the_whole_rung(tmp_path, monkeypatch):
     """Two providers with different dated Sonnet ids: once one is tried, the rung is used and Opus is seated."""
     policy = tmp_path / "model-policy.json"

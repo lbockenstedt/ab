@@ -303,6 +303,25 @@ def _reject(critique="the fix ignores the null check"):
 # Panel rejection must be fed back, not discarded
 # --------------------------------------------------------------------------
 
+def test_failed_local_edit_rollback_aborts_before_retry():
+    """A PR fix never retries or publishes from a checkout that could not be restored."""
+    from repo_tools import LocalFixRollbackError
+
+    h = Harness(parse_results=[True], reviews=[])
+    calls = []
+
+    def failed_generation(*args, **kwargs):
+        """Report an unusable temporary checkout."""
+        calls.append(True)
+        raise LocalFixRollbackError("restore failed")
+
+    h.apply_ai_fix = failed_generation
+    with pytest.raises(LocalFixRollbackError, match="restore failed"):
+        h.run()
+    assert len(calls) == 1
+    assert not h.parse_kw
+
+
 def test_panel_rejection_is_fed_into_the_next_attempt():
     h = Harness(parse_results=[True], reviews=[_reject("missing bounds check"), APPROVE])
     ok, msg = h.run()
@@ -383,6 +402,19 @@ def test_anchor_miss_message_is_not_mislabelled_as_invalid_json():
     ok, msg = h.run()
     assert ok is False
     assert "invalid JSON" not in msg
+
+
+def test_partial_fix_is_reset_and_retried_before_review():
+    """A missing source edit cannot leave a test-only fix for the reviewer."""
+    h = Harness(parse_results=[(True, None, ["app.py: search snippet not found"]), True],
+                reviews=[APPROVE])
+    reviewed = []
+    review = h.review_fix
+    h.review_fix = lambda *a, **kw: reviewed.append(len(h.error_contexts)) or review(*a, **kw)
+    assert h.run()[0] is True
+    assert reviewed == [2]
+    assert "app.py: search snippet not found" in h.error_contexts[1]
+    assert ("reset", "--hard") in h.rec and ("clean", "-fd") in h.rec
 
 
 @pytest.mark.parametrize("reason,expected", [
