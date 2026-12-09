@@ -199,11 +199,14 @@ def test_premium_turn_tolerates_a_junk_counter():
 
 
 def test_exhausted_gate_grants_the_premium_turn_then_stops():
-    """The ordinary ceiling must yield exactly once, not indefinitely."""
+    """Premium escalation is available inside the 3-turn cap (turn 3/3) and stops hard at 3."""
     cfg = {"pr_auto_remediate_max_attempts": 3}
+    inside = {"remediation_attempts": 2, "premium_attempts": 0}
+    assert pr_remediate.premium_turn_available(inside, cfg) is True
+    inside["premium_attempts"] = 1
+    assert pr_remediate.premium_turn_available(inside, cfg) is False
+    # Strict hard ceiling: once 3 cloud turns are spent, no extra premium turn is granted.
     spent = {"remediation_attempts": 3, "premium_attempts": 0}
-    assert pr_remediate.premium_turn_available(spent, cfg) is True
-    spent["premium_attempts"] = 1
     assert pr_remediate.premium_turn_available(spent, cfg) is False
 
 
@@ -253,10 +256,9 @@ def test_charge_is_keyed_on_the_model_actually_used():
 
 def test_premium_turn_is_gated_on_the_ordinary_budget_being_spent():
     body = _auto_remediate_source()
-    assert "attempts >= max_attempts and premium_turn_available(rec, config)" in body
-    # Whether the turn is left, not whether this run takes it (a stalled run
-    # reworks instead): test_a_stall_at_the_cap_never_hands_off_an_unused_premium_turn.
-    assert "exhausted = attempts >= max_attempts and not premium_turn_available(rec, config)" in body
+    assert "attempts == max_attempts - 1" in body
+    assert "premium_turn_available(rec, config)" in body
+    assert "exhausted = attempts >= max_attempts" in body
     assert "if exhausted and not rework:" in body
 
 
@@ -266,11 +268,10 @@ def test_premium_flag_reaches_the_requirements_builder():
 
 
 def test_can_remediate_gate_honours_the_premium_turn():
-    # The cap gate holds for the premium turn, and for a consolidated rework
-    # still to run: test_a_rework_still_to_run_holds_the_merge.
+    # Strict 3-turn cloud cap: attempts >= max_attempts stops remediation cleanly.
     src = open("pr_remediate.py").read()
-    assert ("if not premium_turn_available(rec, config) and not rework_pending(rec, config, head):"
-            in src)
+    assert "if attempts >= max_attempts:" in src
+    assert "premium_turn_available" in src
 
 
 # --------------------------------------------------------------------------

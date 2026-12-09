@@ -243,6 +243,34 @@ DEFAULT_MODEL_RULES = [
      "supports_tools": True, "native_agentic_tools": False, "supports_mutating_agent": False,
      "supports_structured_output": False, "supports_batch": False, "supports_streaming": True,
      "speed_tier": "fast", "enabled": True, "notes": ""},
+    {"id": "openrouter-nemotron-ultra-free", "provider": "openrouter", "match": "*nemotron*ultra*:free",
+     "label": "OpenRouter Nemotron Ultra (free)",
+     "cost_tier": "free", "max_complexity": "large", "context_window": 131072,
+     "supports_tools": True, "native_agentic_tools": False, "supports_mutating_agent": False,
+     "supports_structured_output": False, "supports_batch": False, "supports_streaming": True,
+     "capability_rank": 88, "speed_tier": "standard", "enabled": True,
+     "notes": "Flagship free Nemotron tier on OpenRouter; preferred first for free-tier coding, scouting and review."},
+    {"id": "openrouter-nemotron-lightning-free", "provider": "openrouter", "match": "*nemotron*lightning*:free",
+     "label": "OpenRouter Nemotron Lightning (free)",
+     "cost_tier": "free", "max_complexity": "large", "context_window": 131072,
+     "supports_tools": True, "native_agentic_tools": False, "supports_mutating_agent": False,
+     "supports_structured_output": False, "supports_batch": False, "supports_streaming": True,
+     "capability_rank": 82, "speed_tier": "fast", "enabled": True,
+     "notes": "Fast high-capability free Nemotron tier on OpenRouter."},
+    {"id": "openrouter-nemotron-super-free", "provider": "openrouter", "match": "*nemotron*super*:free",
+     "label": "OpenRouter Nemotron Super (free)",
+     "cost_tier": "free", "max_complexity": "large", "context_window": 131072,
+     "supports_tools": True, "native_agentic_tools": False, "supports_mutating_agent": False,
+     "supports_structured_output": False, "supports_batch": False, "supports_streaming": True,
+     "capability_rank": 80, "speed_tier": "standard", "enabled": True,
+     "notes": "Capable free Nemotron Super tier on OpenRouter."},
+    {"id": "openrouter-nemotron-nano-free", "provider": "openrouter", "match": "*nemotron*nano*:free",
+     "label": "OpenRouter Nemotron Nano (free)",
+     "cost_tier": "free", "max_complexity": "medium", "context_window": 131072,
+     "supports_tools": True, "native_agentic_tools": False, "supports_mutating_agent": False,
+     "supports_structured_output": False, "supports_batch": False, "supports_streaming": True,
+     "capability_rank": 65, "speed_tier": "fast", "enabled": True,
+     "notes": "Fast medium-tier free Nemotron Nano model on OpenRouter."},
     {"id": "openrouter-free-router", "provider": "openrouter", "match": "openrouter/free",
      "label": "OpenRouter Free Models Router",
      "cost_tier": "free", "max_complexity": "medium", "context_window": 32768,
@@ -951,6 +979,46 @@ def upgrade_openrouter_free_router_rule(rules):
     # Otherwise append a copy.
     rules.append(dict(default))
     return rules, True
+
+
+_OPENROUTER_NEMOTRON_FREE_RULE_IDS = (
+    "openrouter-nemotron-ultra-free",
+    "openrouter-nemotron-lightning-free",
+    "openrouter-nemotron-super-free",
+    "openrouter-nemotron-nano-free",
+)
+
+
+def upgrade_openrouter_nemotron_free_rules(rules):
+    """Return (new_rules, added_ids): a COPY of `rules` with OpenRouter free
+    Nemotron capability rules appended when missing.
+
+    Without these rules, OpenRouter `:free` Nemotron models inherit generic
+    `openrouter-free` (`*:free`, medium / 32k context), excluding them from
+    large coding and review work. Append-only + idempotent: skips any rule
+    whose id or exact (provider, match) pair is already present."""
+    # Copy existing rules and index present ids and (provider, match) pairs.
+    rules = list(rules or [])
+    existing_ids = {r.get("id") for r in rules if isinstance(r, dict)}
+    existing_pairs = {
+        ((r.get("provider") or "").lower().strip(), (r.get("match") or "").lower().strip())
+        for r in rules if isinstance(r, dict)
+    }
+    # Append each missing shipped Nemotron :free rule without mutating operator entries.
+    added = []
+    for rid in _OPENROUTER_NEMOTRON_FREE_RULE_IDS:
+        default = next((d for d in DEFAULT_MODEL_RULES if d.get("id") == rid), None)
+        if default is None or rid in existing_ids:
+            continue
+        pair = ((default.get("provider") or "").lower().strip(),
+                (default.get("match") or "").lower().strip())
+        if pair in existing_pairs:
+            continue
+        rules.append(dict(default))
+        existing_ids.add(rid)
+        existing_pairs.add(pair)
+        added.append(rid)
+    return rules, added
 
 
 def _model_param_b(name):

@@ -4145,13 +4145,18 @@
                 });
             }
 
-            // Fill one card's log box with the task's streamed output (textContent only).
+            // Show recorded model output beyond the Now line, as text only.
             function loadLog(card) {
                 const pre = card.querySelector('.wk-log');
                 fetch('/api/task-details?task_id=' + encodeURIComponent(card.dataset.tid)).then(function (r) {
-                    return r.ok ? r.json() : { stream: '(the task has finished)' };
+                    return r.ok ? r.json() : { log: '(the task has finished)' };
                 }).then(function (d) {
-                    pre.textContent = (d.stream || '').trim() || '(no output yet)';
+                    pre.textContent = (d.log || '').trim();
+                    // Details can disappear between the fragment and this request.
+                    if (!pre.textContent) {
+                        pre.classList.add('hidden');
+                        card.querySelector('[data-wk-log]')?.remove();
+                    }
                     pre.scrollTop = pre.scrollHeight;
                 }).catch(function () { pre.textContent = '(could not load the log)'; });
             }
@@ -4165,7 +4170,7 @@
                     if (!html) return;
                     host.innerHTML = html;  // server-rendered and autoescaped by Jinja
                     host.querySelectorAll('.wk-card').forEach(function (c) {
-                        if (open.indexOf(c.dataset.tid) === -1) return;
+                        if (open.indexOf(c.dataset.tid) === -1 || !c.querySelector('[data-wk-log]')) return;
                         c.querySelector('.wk-log').classList.remove('hidden');
                         c.querySelector('[data-wk-log]').textContent = 'Hide log';
                         loadLog(c);

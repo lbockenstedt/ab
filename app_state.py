@@ -572,6 +572,9 @@ def record_pr_review(repo, number, title, url, findings, head_sha, summary="", r
                 # `pr_remediate.maybe_auto_remediate` compares against the new head to
                 # re-evaluate guardrails when a commit changes.
                 "remediation_attempts": int(prev.get("remediation_attempts") or 0),
+                # Free/local remediation rounds are tracked separately so they never
+                # consume or reset the 3-turn paid cloud cap (remediation_attempts).
+                "local_remediation_attempts": int(prev.get("local_remediation_attempts") or 0),
                 # Carried for the same reason and with the same urgency: this
                 # function REBUILDS the record on every scan, so a premium
                 # attempt counter left out here would reset on every poll and
