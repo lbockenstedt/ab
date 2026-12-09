@@ -779,7 +779,8 @@ def _hold_issue(**overrides):
     return issue
 
 
-def _run_issue_with_fake_pool(monkeypatch, records, issue, apply_fn=None, review=None, config=None):
+def _run_issue_with_fake_pool(monkeypatch, records, issue, apply_fn=None, review=None, config=None,
+                              parse=None, reset=None):
     """Drive process_single_issue through clone, fix, review and persistence stubs.
 
     The fake clone creates the directory: apply_ai_fix routes natively only when
@@ -792,7 +793,7 @@ def _run_issue_with_fake_pool(monkeypatch, records, issue, apply_fn=None, review
     import fix_engine
 
     repo = types.SimpleNamespace(clone_url="https://example.invalid/repo", get_issue=lambda _: issue)
-    fake_git = types.SimpleNamespace(reset=lambda *a: None, clean=lambda *a: None)
+    fake_git = types.SimpleNamespace(reset=reset or (lambda *a: None), clean=lambda *a: None)
     cloned = types.SimpleNamespace(
         head=types.SimpleNamespace(commit=types.SimpleNamespace(hexsha="a" * 40)),
         git=fake_git, remotes=types.SimpleNamespace(origin=types.SimpleNamespace(set_url=lambda *_: None)),
@@ -819,12 +820,62 @@ def _run_issue_with_fake_pool(monkeypatch, records, issue, apply_fn=None, review
     monkeypatch.setattr(fix_engine, "_should_precheck_landed_fix", lambda *_: False)
     monkeypatch.setattr(fix_engine, "_should_check_already_resolved", lambda *_: False)
     monkeypatch.setattr(fix_engine, "fleet_gate", lambda *a: "")
-    monkeypatch.setattr(fix_engine, "parse_and_apply", lambda *a, **kw: (True, {"a.py": "x"}, 0.9))
+    monkeypatch.setattr(fix_engine, "parse_and_apply", parse or (lambda *a, **kw: (True, {"a.py": "x"}, 0.9)))
     if apply_fn is not None:
         monkeypatch.setattr(fix_engine, "apply_ai_fix", apply_fn)
     monkeypatch.setattr(fix_engine, "review_fix", review or (lambda *a, **kw: {
         "verdict": "Approve", "confidence": 0.95, "critique": ""}))
     return fix_engine.process_single_issue("o/r", 1)
+
+
+def test_issue_partial_fix_retries_without_review(monkeypatch):
+    """A partially applied fix is rejected before the review panel is called."""
+    import main  # noqa: F401
+    import llm_client
+    records = {"o/r:1": {"status": "failed", "auto_retries": 0}}
+    feedback = []
+    reviewed = []
+
+    def generate(path, body, error_context, **kwargs):
+        """Stop after capturing the feedback on the second attempt."""
+        feedback.append(error_context)
+        if len(feedback) == 2:
+            raise llm_client.LmHumanEscalationNeeded("test stop")
+        return "{}"
+
+    def parse(*args, feedback_out, **kwargs):
+        """Simulate a test file applied while the source edit missed."""
+        feedback_out["last_failures"] = ["app.py: search snippet not found"]
+        return True, {"tests/test_app.py": "x"}, 0.9
+
+    _run_issue_with_fake_pool(monkeypatch, records, _hold_issue(), generate,
+                              review=lambda *a, **kw: reviewed.append(True), parse=parse)
+    assert not reviewed
+    assert "app.py: search snippet not found" in feedback[1]
+
+
+def test_issue_partial_fix_stops_if_reset_fails(monkeypatch):
+    """A dirty checkout must not be used for another attempt."""
+    records = {"o/r:1": {"status": "failed", "auto_retries": 0}}
+    generated = []
+    reviewed = []
+
+    def parse(*args, feedback_out, **kwargs):
+        """Return one applied file and one rejected edit."""
+        feedback_out["last_failures"] = ["app.py: search snippet not found"]
+        return True, {"tests/test_app.py": "x"}, 0.9
+
+    def reset(*args):
+        """Fail the checkout cleanup."""
+        raise OSError("reset failed")
+
+    result = _run_issue_with_fake_pool(
+        monkeypatch, records, _hold_issue(),
+        lambda *a, **kw: generated.append(True) or "{}",
+        review=lambda *a, **kw: reviewed.append(True), parse=parse, reset=reset)
+    assert result[0] is False and "Could not reset" in result[1]
+    assert len(generated) == 1 and not reviewed
+    assert records["o/r:1"]["status"] == "failed"
 
 
 @pytest.mark.parametrize("code", ["not_configured", "error", "empty"])

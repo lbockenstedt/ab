@@ -141,3 +141,118 @@ def test_tool_failure_and_path_escape_are_returned_as_data(tmp_path):
 
     run_pool_repo_agent(complete, [], str(root))
     assert len(turns) == 2
+
+
+# ---------------------------------------------------------------------------
+# New requirement: readonly fix loop must inspect source before accepting
+# edits to existing files.
+# ---------------------------------------------------------------------------
+
+def test_final_edits_without_prior_read_gives_bounded_read_opportunity(tmp_path):
+    """A final edits-to-existing-file response is rejected until a read_file is made."""
+    source = "VALUE = 'original'\n"
+    (tmp_path / "app.py").write_text(source)
+
+    turns = []
+
+    def complete(prompt):
+        request = json.loads(prompt)
+        turns.append(request)
+        if len(turns) == 1:
+            # First turn: model jumps straight to edits without reading.
+            return json.dumps({
+                "edits": [{"file": "app.py", "search": "original", "replace": "fixed"}]
+            })
+        if len(turns) == 2:
+            # After rejection, model calls read_file.
+            return json.dumps(_call())
+        # Third turn: after reading, model returns final edits.
+        return json.dumps({"edits": [{"file": "app.py", "search": "original", "replace": "fixed"}]})
+
+    out = run_pool_repo_agent(complete, [], str(tmp_path))
+    result = json.loads(out)
+    assert "edits" in result
+    # The model needed three turns: rejected edits → read_file → final edits.
+    assert len(turns) == 3
+
+
+def test_failed_read_file_does_not_count_as_successful_read(tmp_path):
+    """A read_file that fails (missing path) does not satisfy the read requirement."""
+    source = "VALUE = 'original'\n"
+    (tmp_path / "app.py").write_text(source)
+
+    turns = []
+
+    def complete(prompt):
+        request = json.loads(prompt)
+        turns.append(request)
+        if len(turns) == 1:
+            # First turn: model tries to read a non-existent file.
+            return json.dumps(_call(arguments={"path": "missing.py"}))
+        if len(turns) == 2:
+            assert "error" in json.loads(request["conversation"][-1]["content"])
+            return json.dumps({"edits": [{"file": "app.py", "search": "original", "replace": "fixed"}]})
+        if len(turns) == 3:
+            return json.dumps(_call(arguments={"path": "app.py"}))
+        return json.dumps({"edits": [{"file": "app.py", "search": "original", "replace": "fixed"}]})
+
+    out = run_pool_repo_agent(complete, [], str(tmp_path))
+    result = json.loads(out)
+    assert "edits" in result
+    assert len(turns) == 4
+
+
+def test_no_change_final_edits_does_not_require_read(tmp_path):
+    """An empty edits map is accepted without requiring a prior read_file."""
+    source = "VALUE = 'original'\n"
+    (tmp_path / "app.py").write_text(source)
+
+    turns = []
+
+    def complete(prompt):
+        request = json.loads(prompt)
+        turns.append(request)
+        return json.dumps({"no_change": "operational issue", "edits": []})
+
+    out = run_pool_repo_agent(complete, [], str(tmp_path))
+    result = json.loads(out)
+    assert result == {"no_change": "operational issue", "edits": []}
+    assert len(turns) == 1
+
+
+def test_new_file_only_fixes_map_does_not_require_read(tmp_path):
+    """A fixes map with only new files (no edits to existing) does not require read_file."""
+    source = "VALUE = 'original'\n"
+    (tmp_path / "app.py").write_text(source)
+
+    turns = []
+
+    def complete(prompt):
+        request = json.loads(prompt)
+        turns.append(request)
+        # Model returns only a new-file fix, no edits to existing files.
+        return json.dumps({"fixes": {"new_file.py": "print('hello')"}})
+
+    out = run_pool_repo_agent(complete, [], str(tmp_path))
+    result = json.loads(out)
+    assert "fixes" in result
+    assert len(turns) == 1
+
+
+def test_iteration_cap_exhausted_without_read_raises_valueerror(tmp_path):
+    """When the iteration cap is exhausted without a successful read, ValueError is raised."""
+    source = "VALUE = 'original'\n"
+    (tmp_path / "app.py").write_text(source)
+
+    turns = []
+
+    def complete(prompt):
+        request = json.loads(prompt)
+        turns.append(request)
+        # Always return a non-empty edits response without ever reading.
+        return json.dumps({"edits": [{"file": "app.py", "search": "x", "replace": "y"}]})
+
+    with pytest.raises(ValueError):
+        run_pool_repo_agent(complete, [], str(tmp_path), max_iterations=3)
+    # The model was given bounded attempts before the ValueError was raised.
+    assert len(turns) >= 2

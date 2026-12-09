@@ -385,6 +385,19 @@ def test_anchor_miss_message_is_not_mislabelled_as_invalid_json():
     assert "invalid JSON" not in msg
 
 
+def test_partial_fix_is_reset_and_retried_before_review():
+    """A missing source edit cannot leave a test-only fix for the reviewer."""
+    h = Harness(parse_results=[(True, None, ["app.py: search snippet not found"]), True],
+                reviews=[APPROVE])
+    reviewed = []
+    review = h.review_fix
+    h.review_fix = lambda *a, **kw: reviewed.append(len(h.error_contexts)) or review(*a, **kw)
+    assert h.run()[0] is True
+    assert reviewed == [2]
+    assert "app.py: search snippet not found" in h.error_contexts[1]
+    assert ("reset", "--hard") in h.rec and ("clean", "-fd") in h.rec
+
+
 @pytest.mark.parametrize("reason,expected", [
     ("no_json", "No JSON object was found"),
     ("no_edits", "contained no edits"),

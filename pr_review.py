@@ -3305,6 +3305,9 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
                     fix_code, path, feedback_out=parse_feedback,
                     function_edits=bool(config.get("fix_function_edits", True)),
                     shown_text=used_model_out.get("shown_text", {}))
+                if success_applied and parse_feedback.get("last_failures"):
+                    success_applied = False
+                    parse_feedback["last_reason"] = "partial_edit_rejected"
                 # The durable in-flight marker holds any interruption after parsing.
                 local_requests.retire_completed(lock_id)
                 if not success_applied:
@@ -3312,10 +3315,16 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
                     # model to "fix its JSON" when the JSON was valid but the
                     # search anchors missed is what stops retries converging.
                     _reason = parse_feedback.get("last_reason") or "invalid_json"
-                    progress.record({"kind": "empty_response" if _reason == "empty" else _reason},
+                    progress.record({"kind": "empty_response" if _reason == "empty" else
+                                     "edit_anchor_miss" if _reason == "partial_edit_rejected" else _reason},
                                     used_model_out.get("provider", "lm"))
                     _misses = parse_feedback.get("last_failures") or []
-                    if _reason == "edit_anchor_miss":
+                    if _reason == "partial_edit_rejected":
+                        last_failure = (
+                            "Only part of the proposed fix applied; the partial changes will be discarded. "
+                            "Read the current files and return the complete fix. Rejected edits: "
+                            + "; ".join(_misses)[:800])
+                    elif _reason == "edit_anchor_miss":
                         last_failure = (
                             "The JSON was valid, but the edits' \"search\" text was not found in the "
                             "file. Copy the EXACT current file text (byte-for-byte, correct "
@@ -3349,7 +3358,8 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
                             max_barren, last_failure,
                             parse_feedback.get("last_raw_prefix") or "<nothing>")
                         continue
-                    _outcome("fail", [{"edit_anchor_miss": "tool_misuse", "no_edits": "incomplete"}.get(_reason, "crash")],
+                    _outcome("fail", [{"edit_anchor_miss": "tool_misuse", "partial_edit_rejected": "tool_misuse",
+                                       "no_edits": "incomplete"}.get(_reason, "crash")],
                              last_failure)
                     from_feedback = False
                     if is_last:

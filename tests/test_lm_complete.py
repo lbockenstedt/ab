@@ -91,6 +91,52 @@ def test_fix_checkout_drives_local_tools_and_no_shell(tmp_path):
     assert len(client.sent) == 2
 
 
+def test_local_fix_full_rewrite_requires_source_read(tmp_path):
+    """The legacy fixes map cannot bypass source inspection for existing files."""
+    (tmp_path / "app.py").write_text("VALUE = 42\n")
+    final = {"fixes": {"app.py": "VALUE = 43\n"}, "edits": []}
+
+    class Client(_Client):
+        """Return a premature rewrite, then read the file and retry."""
+
+        def request_sync(self, kind, data, **kwargs):
+            self.sent.append((kind, data))
+            if len(self.sent) == 1:
+                return {"status": "SUCCESS", "text": json.dumps(final)}
+            if len(self.sent) == 2:
+                return {"status": "SUCCESS", "text": json.dumps({"tool_calls": [{
+                    "function": {"name": "read_file", "arguments": {"path": "app.py"}},
+                }]})}
+            return {"status": "SUCCESS", "text": json.dumps(final)}
+
+    client = Client(None)
+    run, _ = _load(client)
+    assert json.loads(run("fix", "inspect", "", {}, repo_checkout_path=str(tmp_path))) == final
+    assert len(client.sent) == 3
+
+
+def test_long_tool_read_counts_as_source_inspection(tmp_path):
+    """An executor-truncated read still supplies source, despite its incomplete JSON."""
+    (tmp_path / "app.py").write_text("VALUE = 42\n" * 2000)
+    final = {"edits": [{"file": "app.py", "search": "VALUE = 42", "replace": "VALUE = 43"}]}
+
+    class Client(_Client):
+        """Read a large file before returning the final edit."""
+
+        def request_sync(self, kind, data, **kwargs):
+            self.sent.append((kind, data))
+            if len(self.sent) == 1:
+                return {"status": "SUCCESS", "text": json.dumps({"tool_calls": [{
+                    "function": {"name": "read_file", "arguments": {"path": "app.py"}},
+                }]})}
+            return {"status": "SUCCESS", "text": json.dumps(final)}
+
+    client = Client(None)
+    run, _ = _load(client)
+    assert json.loads(run("fix", "inspect", "", {}, repo_checkout_path=str(tmp_path))) == final
+    assert len(client.sent) == 2
+
+
 @pytest.mark.parametrize("code", [
     "no_capacity", "no_hub", "request_running", "request_status_unavailable",
     "dispatch_outcome_unknown", "invalid_response"])
