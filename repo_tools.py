@@ -468,6 +468,7 @@ class MutatingRepoToolExecutor(RepoToolExecutor):
         """Set up the base executor, plus storage for original file contents and an edit count."""
         super().__init__(repo_checkout_path, **kwargs)
         self._originals: Dict[str, Optional[bytes]] = {}
+        self._edit_ops: List[Dict[str, str]] = []
         self.edits = 0
 
     def _resolve_writable(self, path: Optional[str]) -> str:
@@ -495,8 +496,9 @@ class MutatingRepoToolExecutor(RepoToolExecutor):
         """List the repo-relative paths this executor has touched."""
         return sorted(self._relpath(p) for p in self._originals)
 
-    def rollback(self) -> None:
-        """Undo every edit: delete new files and restore changed ones."""
+    def rollback(self, *, strict: bool = False) -> None:
+        """Undo every edit; strict callers must not continue after a failed restore."""
+        failures = []
         # Restore each touched file; errors are ignored so the rest still get restored.
         for target, original in self._originals.items():
             try:
@@ -506,10 +508,13 @@ class MutatingRepoToolExecutor(RepoToolExecutor):
                 else:
                     with open(target, "wb") as f:
                         f.write(original)
-            except OSError:
-                pass
+            except OSError as exc:
+                failures.append(f"{self._relpath(target)}: {exc}")
+        if failures and strict:
+            raise OSError("Could not restore the fix checkout: " + "; ".join(failures))
         # Clear the record and the edit count.
         self._originals.clear()
+        self._edit_ops.clear()
         self.edits = 0
 
     def check_syntax(self, path: str) -> str:
@@ -542,6 +547,7 @@ class MutatingRepoToolExecutor(RepoToolExecutor):
         self._remember(target)
         with open(target, "w", encoding="utf-8", newline="") as f:
             f.write(text.replace(search, replace or "", 1))
+        self._edit_ops.append({"file": self._relpath(target), "search": search, "replace": replace or ""})
         self.edits += 1
         # Return the result with a fresh syntax check.
         return self._bounded_json({"path": self._relpath(target), "edited": True,
@@ -694,3 +700,119 @@ def run_mutating_agent(call_llm_fn: Callable[[List[Dict[str, Any]], Optional[Lis
     except Exception:
         executor.rollback()
         raise
+
+
+_LOCAL_FIX_EDIT_INSTRUCTIONS = (
+    "Use the supplied repository tools to inspect and make the fix. Read each file "
+    "with read_file immediately before each edit_file call. Use create_file for new "
+    "files, and correct any reported syntax errors. When finished return only JSON "
+    "with confidence from 0 to 1; do not repeat tool edits in the final JSON. If no "
+    "code change is needed, return a no_change explanation. The host converts tool "
+    "edits into the existing reviewed fix format."
+)
+
+
+class LocalFixError(ValueError):
+    """A local model did not complete a usable tool-based fix."""
+
+
+class LocalFixRollbackError(RuntimeError):
+    """A temporary fix checkout could not be restored safely."""
+
+
+def run_local_fix_agent(call_llm_fn, messages, repo_checkout_path, *, max_iterations=40,
+                        max_result_chars=12000):
+    """Turn guarded temporary edits into the normal fix response, then restore the tree."""
+    executor = MutatingRepoToolExecutor(repo_checkout_path, max_output_chars=max_result_chars)
+    conversation = [dict(message) for message in messages]
+    conversation.insert(0, {"role": "system", "content": _LOCAL_FIX_EDIT_INSTRUCTIONS})
+    read_paths, failures, syntax_errors = set(), {}, {}
+    created_dirs = set()
+    try:
+        for _ in range(max(1, int(max_iterations))):
+            _compact_history(conversation, 78000, keep_recent=2)
+            result = call_llm_fn(conversation, BUILD_TOOLS)
+            if not isinstance(result, dict):
+                raise LocalFixError("Local fix agent returned an invalid response")
+            calls = result.get("tool_calls") or []
+            if not calls:
+                final = json.loads(result.get("text") or "")
+                if not isinstance(final, dict):
+                    raise LocalFixError("Local fix agent must return a JSON object")
+                if failures or syntax_errors:
+                    raise LocalFixError("Local fix has unresolved tool or syntax errors")
+                changed = {}
+                for path, original in executor._originals.items():
+                    with open(path, "rb") as source:
+                        current = source.read()
+                    if original != current:
+                        changed[executor._relpath(path)] = (original, current)
+                if not changed:
+                    if executor.edits and not final.get("no_change"):
+                        raise LocalFixError("Local fix tools made no net change")
+                    return json.dumps(final)
+                if final.get("edits") or final.get("fixes") or final.get("no_change"):
+                    raise LocalFixError("Final fix conflicts with the changes made through tools")
+                confidence = final.get("confidence")
+                if type(confidence) not in (int, float) or not 0 <= confidence <= 1:
+                    raise LocalFixError("Local fix must provide confidence between 0 and 1")
+                edits = [op for op in executor._edit_ops
+                         if op["file"] in changed and changed[op["file"]][0] is not None]
+                fixes = {path: current.decode("utf-8")
+                         for path, (original, current) in changed.items() if original is None}
+                return json.dumps({"confidence": confidence, "edits": edits, "fixes": fixes})
+
+            conversation.append({"role": "assistant", "content": result.get("text") or "",
+                                 "tool_calls": calls})
+            for call in calls:
+                name, args = _tool_name_and_args(call)
+                path = args.get("path")
+                try:
+                    target = executor._resolve(path) if path else None
+                except (TypeError, ValueError):
+                    target = None
+                key = target or str(path or "")
+                if name == "edit_file" and target not in read_paths:
+                    content = json.dumps({"error": "Read this file before editing it", "tool": name})
+                else:
+                    if name == "create_file" and target:
+                        parent = os.path.dirname(target)
+                        while parent != executor.root and not os.path.exists(parent):
+                            created_dirs.add(parent)
+                            parent = os.path.dirname(parent)
+                    content = executor.execute(name, args)
+                try:
+                    outcome = json.loads(content)
+                except (TypeError, ValueError):
+                    outcome = None
+                if name == "read_file" and target and (
+                        isinstance(outcome, dict) and "content" in outcome and "error" not in outcome
+                        or isinstance(content, str) and content.startswith('{"path": ')):
+                    read_paths.add(target)
+                if name in ("edit_file", "create_file"):
+                    if not isinstance(outcome, dict) or "error" in outcome:
+                        failures[key] = True
+                    else:
+                        failures.pop(key, None)
+                        read_paths.discard(target)
+                        if not outcome.get("syntax", {}).get("ok", False):
+                            syntax_errors[key] = True
+                        else:
+                            syntax_errors.pop(key, None)
+                conversation.append({"role": "tool", "tool_call_id": call.get("id") or name,
+                                     "name": name, "content": content})
+        raise LocalFixError("Local fix reached its tool-step limit before completing")
+    finally:
+        rollback_errors = []
+        try:
+            executor.rollback(strict=True)
+        except OSError as exc:
+            rollback_errors.append(str(exc))
+        for directory in sorted(created_dirs, key=len, reverse=True):
+            try:
+                if os.path.isdir(directory):
+                    os.rmdir(directory)
+            except OSError as exc:
+                rollback_errors.append(str(exc))
+        if rollback_errors:
+            raise LocalFixRollbackError("Could not restore the fix checkout: " + "; ".join(rollback_errors))

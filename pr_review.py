@@ -3268,7 +3268,8 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
                     import llm_client   # lazy, like this function's other imports
                     from config_store import ProcessedStoreError
                     from local_repo_agent import LocalAgentResponseError
-                    if isinstance(e, ProcessedStoreError):
+                    from repo_tools import LocalFixRollbackError
+                    if isinstance(e, (ProcessedStoreError, LocalFixRollbackError)):
                         raise
                     if isinstance(e, LocalAgentResponseError):
                         progress.record({"kind": "invalid_json", "detail": str(e)}, "lm")

@@ -5156,6 +5156,7 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
     place with the winning candidate's identity so the caller
     (process_single_issue's retry loop) can exclude it from the next attempt
     and from the reviewer panel."""
+    from repo_tools import LocalFixRollbackError
     # Load the size limits from settings (with defaults).
     config = load_config()
     max_files = int(config.get("FIX_MAX_FILES", CHAT_CONFIG_DEFAULTS["FIX_MAX_FILES"]) or CHAT_CONFIG_DEFAULTS["FIX_MAX_FILES"])
@@ -5349,6 +5350,7 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
             _local = llm_client.lm_complete("fix", prompt, "You are a master coder. Only return a JSON object.",
                                             config, defer_local=True,
                                             repo_checkout_path=repo_path if _native else None,
+                                            profile="fix_edit" if config.get("LOCAL_FIX_EDIT_TOOLS", True) else "readonly",
                                             request_scope=task_id)
             if _local is not None:
                 if isinstance(used_model_out, dict):
@@ -5382,6 +5384,8 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
         # generic per-attempt error path, was retried, and finally surfaced as a
         # raw, truncated "No candidate satisfies requirements (reqs=LlmRequire…"
         # repr dumped onto the issue. Re-raise unchanged.
+        raise
+    except LocalFixRollbackError:
         raise
     # Any other error becomes a generic fix-generation failure.
     except Exception as e:
@@ -6161,7 +6165,7 @@ def parse_and_apply(content, repo_path, *, feedback_out=None, repo_full_name=Non
             # 28-line stub). Abort the WHOLE fix if the new content is a truncation
             # placeholder or drops a large fraction of an existing non-trivial file
             # — a truncated rewrite means the model's output can't be trusted.
-            new_code = code.strip()
+            new_code = code if not os.path.exists(full_path) else code.strip()
             existing = ""
             if os.path.isfile(full_path):
                 try:
@@ -6548,6 +6552,7 @@ def _notify_human_hold(repo_obj, issue, issue_id):
 def process_single_issue(repo_name, issue_num, llm_preference=None):
     """Core logic to fix a single issue. Used by poller and manual triggers."""
     global state
+    from repo_tools import LocalFixRollbackError
     # Claim the issue so no other worker processes it at the same time.
     import local_requests
     issue_id = local_requests.ReceiptScope(f"{repo_name}:{issue_num}")
@@ -7320,7 +7325,7 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                     update_task_state(task_id=issue_id, action="end")
                     return False, "Held for human review (no model meets this fix's requirements)"
                 # Other errors: stop if no LLM providers exist at all.
-                except (ProcessedStoreError, FixCheckoutResetError):
+                except (ProcessedStoreError, FixCheckoutResetError, LocalFixRollbackError):
                     # A storage or checkout failure cannot be repaired by another LLM attempt.
                     raise
                 except (llm_client.LmPoolDeferred, llm_client.LmPoolDispatchUnknown):

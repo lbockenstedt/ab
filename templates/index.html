@@ -1740,8 +1740,13 @@
                         </div>
                         <div class="flex items-center gap-2">
                             <input type="hidden" name="LM_REPO_TOOLS_present" value="1">
-                            <input type="checkbox" name="LM_REPO_TOOLS" id="LM_REPO_TOOLS" {{ 'checked' if settings.get('LM_REPO_TOOLS', true) else '' }} title="Local fix and review models get bounded source reads; local feature builds also get guarded edits. No shell or worker-side code execution. Off: prompt-only fixes/reviews and existing nonlocal feature builders." class="w-4 h-4 text-primary-text focus:ring-brand">
+                            <input type="checkbox" name="LM_REPO_TOOLS" id="LM_REPO_TOOLS" {{ 'checked' if settings.get('LM_REPO_TOOLS', true) else '' }} title="Local models can inspect the checkout and use guarded editing tools. No model-directed shell commands or worker-side code execution. Off: prompt-only fixes/reviews and existing nonlocal feature builders." class="w-4 h-4 text-primary-text focus:ring-brand">
                             <label for="LM_REPO_TOOLS" class="text-xs font-medium text-slate-700">Local repository tools (source reads and resumable feature edits)</label>
+                        </div>
+                        <div class="flex items-center gap-2">
+                            <input type="hidden" name="LOCAL_FIX_EDIT_TOOLS_present" value="1">
+                            <input type="checkbox" name="LOCAL_FIX_EDIT_TOOLS" id="LOCAL_FIX_EDIT_TOOLS" {{ 'checked' if settings.get('LOCAL_FIX_EDIT_TOOLS', true) else '' }} title="Local issue and PR fix models can request guarded edits, which AB replays through its normal fix checks. Off: local fixes use read-only tools and return edit JSON." class="w-4 h-4 text-primary-text focus:ring-brand">
+                            <label for="LOCAL_FIX_EDIT_TOOLS" class="text-xs font-medium text-slate-700">Local fix editing tools</label>
                         </div>
                         <!-- Model policy overrides (fix_engine._review_policy / _ladder_models); blank = .github/model-policy.json -->
                         <div class="mt-2 grid grid-cols-1 md:grid-cols-2 gap-2">

@@ -303,6 +303,25 @@ def _reject(critique="the fix ignores the null check"):
 # Panel rejection must be fed back, not discarded
 # --------------------------------------------------------------------------
 
+def test_failed_local_edit_rollback_aborts_before_retry():
+    """A PR fix never retries or publishes from a checkout that could not be restored."""
+    from repo_tools import LocalFixRollbackError
+
+    h = Harness(parse_results=[True], reviews=[])
+    calls = []
+
+    def failed_generation(*args, **kwargs):
+        """Report an unusable temporary checkout."""
+        calls.append(True)
+        raise LocalFixRollbackError("restore failed")
+
+    h.apply_ai_fix = failed_generation
+    with pytest.raises(LocalFixRollbackError, match="restore failed"):
+        h.run()
+    assert len(calls) == 1
+    assert not h.parse_kw
+
+
 def test_panel_rejection_is_fed_into_the_next_attempt():
     h = Harness(parse_results=[True], reviews=[_reject("missing bounds check"), APPROVE])
     ok, msg = h.run()

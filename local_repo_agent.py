@@ -102,6 +102,9 @@ class PoolToolAdapter:
             raise LocalAgentResponseError("Local repository agent returned invalid JSON") from exc
         if not isinstance(result, dict):
             raise LocalAgentResponseError("Local repository agent must return a JSON object")
+        if (set(result) == {"path", "search", "replace"} and tools
+                and any(tool["function"]["name"] == "edit_file" for tool in tools)):
+            result = {"tool_calls": [{"function": {"name": "edit_file", "arguments": result}}]}
         # Some pool models return an offered function directly rather than in tool_calls.
         if result.get("type") == "function":
             if set(result) != {"type", "name", "parameters"}:
@@ -142,8 +145,17 @@ def run_pool_repo_agent(complete, messages, checkout_path, *,
                         max_iterations=8, max_result_chars=12000, logger=None,
                         profile="readonly", checkpoint=None, resume_state=None):
     """Use existing guarded host tools, with durable build turns when requested."""
-    adapter = PoolToolAdapter(complete, require_source_read=profile == "readonly",
+    adapter = PoolToolAdapter(complete, require_source_read=profile in ("readonly", "fix_edit"),
                               checkout_path=checkout_path)
+    if profile == "fix_edit":
+        if checkpoint or resume_state:
+            raise ValueError("Local fix edits do not support build checkpoints")
+        try:
+            return repo_tools.run_local_fix_agent(
+                adapter, messages, checkout_path, max_iterations=max_iterations,
+                max_result_chars=max_result_chars)
+        except repo_tools.LocalFixError as exc:
+            raise LocalAgentResponseError(str(exc)) from exc
     if profile == "build":
         if isinstance(resume_state, dict) and type(resume_state.get("step")) is int:
             adapter.turn = resume_state["step"]

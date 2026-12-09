@@ -40,6 +40,144 @@ def test_local_fix_reads_hidden_source_without_mutating_checkout(tmp_path):
     assert len(calls) == 2
 
 
+def test_local_fix_edit_tools_replay_through_normal_fix_parser(tmp_path):
+    """Local tool edits are restored, then applied through AB's existing guardrails."""
+    from test_fix_apply import _load_funcs
+
+    original = "VALUE = 1\n"
+    (tmp_path / "app.py").write_text(original)
+    replies = iter([
+        _call("read_file"),
+        _call("edit_file", {"path": "app.py", "search": "VALUE = 1", "replace": "VALUE = 2"}),
+        _call("read_file"),
+        _call("edit_file", {"path": "app.py", "search": "VALUE = 2", "replace": "VALUE = 4"}),
+        _call("create_file", {"path": "tests/test_value.py", "content": "VALUE = 2\n"}),
+        _call("read_file", {"path": "tests/test_value.py"}),
+        _call("edit_file", {"path": "tests/test_value.py", "search": "VALUE = 2", "replace": "VALUE = 3"}),
+        {"confidence": 0.95, "edits": []},
+    ])
+    result = run_pool_repo_agent(lambda prompt: json.dumps(next(replies)), [], str(tmp_path),
+                                 profile="fix_edit", max_iterations=10)
+    assert (tmp_path / "app.py").read_text() == original
+    assert not (tmp_path / "tests").exists()
+    parsed = json.loads(result)
+    assert parsed["edits"] == [
+        {"file": "app.py", "search": "VALUE = 1", "replace": "VALUE = 2"},
+        {"file": "app.py", "search": "VALUE = 2", "replace": "VALUE = 4"}]
+    assert parsed["fixes"] == {"tests/test_value.py": "VALUE = 3\n"}
+    ok, _, confidence = _load_funcs()["parse_and_apply"](result, str(tmp_path))
+    assert ok and confidence == 0.95
+    assert (tmp_path / "app.py").read_text() == "VALUE = 4\n"
+    assert (tmp_path / "tests/test_value.py").read_text() == "VALUE = 3\n"
+
+
+@pytest.mark.parametrize("failure", ["unread", "bad_anchor", "syntax", "unfinished", "capacity"])
+def test_local_fix_edit_failure_restores_checkout(tmp_path, failure):
+    """Failed or interrupted tool edits never leave a partial fix behind."""
+    original = "VALUE = 1\n"
+    (tmp_path / "app.py").write_text(original)
+    replies = [_call("read_file"), _call("edit_file", {
+        "path": "app.py", "search": "VALUE = 1", "replace": "VALUE = 2"})]
+    if failure == "unread":
+        replies.append(_call("edit_file", {"path": "app.py", "search": "VALUE = 2", "replace": "VALUE = 3"}))
+    elif failure == "bad_anchor":
+        replies.extend([_call("read_file"), _call("edit_file", {
+            "path": "app.py", "search": "MISSING", "replace": "VALUE = 3"})])
+    elif failure == "syntax":
+        replies.extend([_call("read_file"), _call("edit_file", {
+            "path": "app.py", "search": "VALUE = 2", "replace": "def broken(:"})])
+    if failure != "unfinished":
+        replies.append({"confidence": 0.9} if failure != "capacity" else None)
+    iterator = iter(replies)
+
+    def complete(prompt):
+        """Return the next local tool turn or simulate a pool interruption."""
+        reply = next(iterator)
+        if reply is None:
+            raise RuntimeError("local capacity unavailable")
+        return json.dumps(reply)
+
+    with pytest.raises((ValueError, RuntimeError)):
+        run_pool_repo_agent(complete, [], str(tmp_path), profile="fix_edit",
+                            max_iterations=len(replies))
+    assert (tmp_path / "app.py").read_text() == original
+
+
+def test_local_fix_edit_supports_no_change(tmp_path):
+    """A local model can decline an operational issue without inventing code edits."""
+    result = run_pool_repo_agent(
+        lambda prompt: json.dumps({"no_change": "No code change is needed", "edits": []}),
+        [], str(tmp_path), profile="fix_edit")
+    assert json.loads(result)["no_change"] == "No code change is needed"
+
+
+def test_local_fix_edit_can_correct_a_syntax_error(tmp_path):
+    """A later successful edit clears the earlier syntax failure."""
+    (tmp_path / "app.py").write_text("VALUE = 1\n")
+    replies = iter([
+        _call("read_file"),
+        _call("edit_file", {"path": "app.py", "search": "VALUE = 1", "replace": "def broken(:"}),
+        _call("read_file"),
+        _call("edit_file", {"path": "app.py", "search": "def broken(:", "replace": "VALUE = 2"}),
+        {"confidence": 0.9},
+    ])
+    result = run_pool_repo_agent(lambda prompt: json.dumps(next(replies)), [], str(tmp_path),
+                                 profile="fix_edit")
+    assert len(json.loads(result)["edits"]) == 2
+    assert (tmp_path / "app.py").read_text() == "VALUE = 1\n"
+
+
+def test_local_fix_accepts_a_bare_edit_as_a_guarded_tool_call(tmp_path):
+    """Some pool models respond with edit arguments rather than the tool envelope."""
+    (tmp_path / "app.py").write_text("VALUE = 1\n")
+    replies = iter([
+        _call("read_file"),
+        {"path": "app.py", "search": "VALUE = 1", "replace": "VALUE = 2"},
+        {"confidence": 0.9},
+    ])
+    result = run_pool_repo_agent(lambda prompt: json.dumps(next(replies)), [], str(tmp_path),
+                                 profile="fix_edit")
+    assert json.loads(result)["edits"][0]["replace"] == "VALUE = 2"
+    assert (tmp_path / "app.py").read_text() == "VALUE = 1\n"
+
+
+def test_local_fix_edit_propagates_pool_deferral(tmp_path):
+    """Pool admission signals survive rollback with their original type."""
+    class PoolDeferred(Exception):
+        """A simulated pool admission signal."""
+
+    (tmp_path / "app.py").write_text("VALUE = 1\n")
+    replies = iter([
+        _call("read_file"),
+        _call("edit_file", {"path": "app.py", "search": "VALUE = 1", "replace": "VALUE = 2"}),
+    ])
+
+    def complete(prompt):
+        """Return two turns, then defer the pool request."""
+        reply = next(replies, None)
+        if reply is None:
+            raise PoolDeferred("pool busy")
+        return json.dumps(reply)
+
+    with pytest.raises(PoolDeferred):
+        run_pool_repo_agent(complete, [], str(tmp_path), profile="fix_edit")
+    assert (tmp_path / "app.py").read_text() == "VALUE = 1\n"
+
+
+def test_local_fix_edit_rollback_failure_is_not_a_retryable_reply(tmp_path, monkeypatch):
+    """Failed restoration must abort instead of retrying against a dirty checkout."""
+    import repo_tools
+
+    def fail_rollback(self, *, strict=False):
+        """Simulate a checkout that cannot be restored."""
+        raise OSError("permission denied")
+
+    monkeypatch.setattr(repo_tools.MutatingRepoToolExecutor, "rollback", fail_rollback)
+    with pytest.raises(repo_tools.LocalFixRollbackError, match="permission denied"):
+        run_pool_repo_agent(lambda prompt: '{"no_change": "nothing"}', [], str(tmp_path),
+                            profile="fix_edit")
+
+
 @pytest.mark.parametrize("reply,tools", [
     ("not JSON", repo_tools.REPO_TOOLS),
     ("[]", repo_tools.REPO_TOOLS),

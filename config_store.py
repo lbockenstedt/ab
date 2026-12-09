@@ -97,6 +97,7 @@ CHAT_CONFIG_DEFAULTS = {
     # which passes only at 0.90 or more. Off = the multi-reviewer allowlist panel.
     "REVIEW_MODEL_LADDER": True,
     "LM_REPO_TOOLS": True,
+    "LOCAL_FIX_EDIT_TOOLS": True,
     # Model-policy overrides edited in Settings; blank = the value in .github/model-policy.json.
     "REVIEW_LADDER_MODELS": "", "REVIEW_FRONTIER_FOR_CLAUDE": "", "REVIEW_FRONTIER_FOR_OTHER": "",
     "REVIEW_PASS_CONFIDENCE": "", "FIX_LADDER_MODELS": "",
