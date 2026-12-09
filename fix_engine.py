@@ -6968,20 +6968,30 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                 except Exception as _pe:  # noqa: BLE001 - never block a real fix
                     logger.debug("landed-fix pre-check skipped for %s: %s", issue_id, _pe)
 
-            # Fix attempts: generate, apply, review and test, escalating between attempts.
-            from fix_progress import FixProgress
+            # Fix attempts: free/local rounds continue while making progress (up to
+            # free_max_rounds fuse); paid cloud turns are strictly capped at max_attempts (3).
+            from fix_progress import FixProgress, is_free_provider
             progress = FixProgress([issue.body or "", repo_git.head.commit.hexsha],
                                    issue_info.get("fix_progress"))
             previous_model_out = {}
-            for attempt in range(1, max_attempts + 1):
+            attempt = 0
+            cloud_attempts = 0
+            unscored_errors = 0
+            while True:
+                if cloud_attempts >= max_attempts or unscored_errors >= max_attempts:
+                    break
+                if not progress.cloud_allowed(config) and not progress.should_continue_free(config):
+                    break
+                attempt += 1
                 failure_before = last_failure
                 attempt_receipts = []
+                used_model_out = {}
                 try:
                     # Show progress for this attempt.
-                    update_task_state(task_id=issue_id, task_name=f"Fix Attempt {attempt}/{max_attempts} for {issue_id}", action="start", stage="fix")
-                    _progress(issue_id, "attempt %d/%d: generating the fix" % (attempt, max_attempts))
-                    logger.info(f"AI Fix Attempt {attempt}/{max_attempts} for {repo_name}:{issue_num}...")
-                    logger.info(f"Attempt {attempt}/{max_attempts}: requirements = {reqs!r}.")
+                    update_task_state(task_id=issue_id, task_name=f"Fix Attempt {attempt} for {issue_id}", action="start", stage="fix")
+                    _progress(issue_id, "attempt %d (cloud %d/%d): generating the fix" % (attempt, cloud_attempts, max_attempts))
+                    logger.info(f"AI Fix Attempt {attempt} (cloud {cloud_attempts}/{max_attempts}) for {repo_name}:{issue_num}...")
+                    logger.info(f"Attempt {attempt}: requirements = {reqs!r}.")
                     # A fresh attempt has not built anything yet.
                     built_key = None
                     used_model_out = {}
@@ -7215,7 +7225,7 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                                 # to a slow host, not code; hand it to ops instead of burning more pool attempts.
                                 import log_scan
                                 if (config.get("perf_reject_to_ops", True) and review_rejections >= 2
-                                        and attempt == max_attempts
+                                        and progress.cloud_allowed(config) and cloud_attempts + 1 >= max_attempts
                                         and log_scan.is_performance_finding(getattr(issue, "title", ""),
                                                                 config.get("slow_findings_to_ops", True))):
                                     return _stop_no_code_change(
@@ -7292,7 +7302,7 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                             # this model and raises complexity one rank so the
                             # picker reaches for something stronger.
                             if (escalate and final_confidence < min_conf
-                                    and attempt < max_attempts):
+                                    and (not progress.cloud_allowed(config) or cloud_attempts + 1 < max_attempts)):
                                 logger.info(
                                     f"Fix verified but confidence {final_confidence:.0%} < "
                                     f"{min_conf:.0%} — escalating to the next provider.")
@@ -7413,7 +7423,18 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                     if last_failure is not failure_before:
                         last_failure["receipt_ids"] = sorted(set(
                             attempt_receipts + local_requests.evidence(issue_id)))
-                        progress.record(last_failure, (used_model_out or {}).get("provider", "lm"))
+                        _used = used_model_out or {}
+                        _prov = _used.get("provider")
+                        _mod = _used.get("model")
+                        _tier = _used.get("cost_tier")
+                        _effective_prov = _prov if _prov is not None else ("lm" if not progress.cloud_allowed(config) else "cloud")
+                        recorded = progress.record(last_failure, _effective_prov, model=_mod, cost_tier=_tier)
+                        if not recorded:
+                            # Unscored infrastructure errors (e.g. kind=="error") do not
+                            # authorize cloud, so bound them separately to avoid looping.
+                            unscored_errors += 1
+                        elif not is_free_provider(_effective_prov, _mod, _tier):
+                            cloud_attempts += 1
                         def save_progress(current):
                             """Carry stall evidence across capacity waits and later scans."""
                             if issue_id in current:
