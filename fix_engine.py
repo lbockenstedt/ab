@@ -3875,6 +3875,8 @@ def _reviewer_vote(r, prompt, checkout_path, task_id, repo, head_sha, config, pa
                            f"raw response: {str(res)[:300]!r}")
             return (None, r["name"])
         # Normalise confidence and tag the vote with the reviewer's name.
+        # Record whether the raw confidence was valid; local filters must have one.
+        _v["confidence_valid"] = _confidence_valid(_v.get("confidence"))
         _v["confidence"] = _norm_confidence(_v.get("confidence"))
         return ({**_v, "reviewer": r["name"]}, None)
     except (llm_client.LmPoolDeferred, llm_client.LmPoolDispatchUnknown, llm_client.LmPoolUnavailable):
@@ -3962,6 +3964,7 @@ def _reviewer_vote(r, prompt, checkout_path, task_id, repo, head_sha, config, pa
                            f"raw response: {str(res)[:300]!r}")
             return (None, r["name"])
         # Return the vote under the original reviewer's name, noting any fallback model used.
+        _v["confidence_valid"] = _confidence_valid(_v.get("confidence"))
         _v["confidence"] = _norm_confidence(_v.get("confidence"))
         out = {**_v, "reviewer": r["name"]}
         if fallback_name is not None:
@@ -4113,8 +4116,10 @@ def _run_review_filters(filters, reviewers, review_one, pass_confidence):
     for r in filters:
         vote, failed = review_one(r)
         # No usable vote: stop here, before any other seat or the cloud reviewer.
+        # (including a missing/malformed/out-of-range raw confidence).
         if (failed is not None or not isinstance(vote, dict) or "escalated_to" in vote
-                or vote.get("verdict") not in ("Approve", "Reject")):
+                or vote.get("verdict") not in ("Approve", "Reject")
+                or vote.get("confidence_valid") is False):
             name = failed or r["name"]
             return votes, [name], {"status": "queue_for_retry",
                                    "reason": "local_reviewer_failed: %s" % name,
@@ -4489,6 +4494,21 @@ def _failure_summary(last_failure, attempts):
     # "<label> after N attempt(s) — <details>".
     head = f"{label} after {attempts} attempt(s)"
     return head + (" — " + "; ".join(bits) if bits else "")
+
+
+def _confidence_valid(value):
+    """True when a reviewer's RAW confidence is a real number in 0..100.
+
+    ``_norm_confidence`` turns anything unusable into 0.0, which hides a
+    malformed local filter answer behind a valid-looking vote. Numeric strings
+    pass; booleans, NaN, infinity, negatives and values above 100 do not."""
+    if isinstance(value, bool):
+        return False
+    try:
+        c = float(value)
+    except (TypeError, ValueError):
+        return False
+    return 0.0 <= c <= 100.0   # NaN fails both comparisons; inf exceeds 100
 
 
 def _norm_confidence(value):

@@ -331,7 +331,8 @@ def test_reviewer_vote_fallback_only_when_allowed(allow_fallback, expect_models,
 
     opus, sonnet = _cand("copilot", "claude-opus-5", tier="frontier"), _cand("copilot", "claude-sonnet-5", tier="frontier")
     ns = _engine([opus, sonnet], _run_reviewer_turn=_turn, _parse_reviewer_json=json.loads,
-                 _norm_confidence=float, is_llm_cooldown_error=lambda e: False,
+                 _norm_confidence=float, _confidence_valid=lambda v: True,
+                 is_llm_cooldown_error=lambda e: False,
                  is_llm_auth_error=lambda e: False)
     vote, failed = ns["_reviewer_vote"]({"name": "R", "candidate": opus}, "p", None, None, "r", "h", {},
                                         panel_keys=set(), panel_candidates=[opus, sonnet],
@@ -394,7 +395,7 @@ def test_review_fix_empty_allowlist_never_uses_unpinned_default_reviewer():
 def test_review_fix_success_reports_panel_models():
     ns = _engine(_production(),
                  _run_reviewer_turn=lambda *a, **k: '{"confidence": 0.9, "verdict": "Approve", "critique": "ok"}',
-                 _parse_reviewer_json=json.loads, _norm_confidence=float,
+                 _parse_reviewer_json=json.loads, _norm_confidence=float, _confidence_valid=lambda v: True,
                  is_llm_cooldown_error=lambda e: False)
     res = ns["review_fix"](None, "issue", {"a.py": "x"}, builder_n=0, diff_override="diff")
     assert res["panel_size"] == 1 and res["panel_models"] == ["claude-opus-5"]
@@ -457,6 +458,7 @@ def test_a_partial_panel_names_its_failed_reviewers_in_the_comment():
         return '{"confidence": 0.95, "verdict": "Approve", "critique": "ok"}'
     ns = _engine(_production() + [_cand("copilot", "gpt-5.6-sol", tier="frontier")],
                  _run_reviewer_turn=turn, _parse_reviewer_json=json.loads, _norm_confidence=float,
+                 _confidence_valid=lambda v: True,
                  is_llm_cooldown_error=lambda e: False)
     res = ns["review_fix"](None, "issue", {"a.py": "x"}, builder_n=0, diff_override="diff")
     assert res["verdict"] == "Approve"
@@ -479,6 +481,7 @@ def test_a_panel_that_must_retry_still_names_every_seat_in_the_comment():
         return '{"confidence": 0.95, "verdict": "Reject", "critique": "bug"}'
     ns = _engine(_production() + [_cand("copilot", "gpt-5.6-sol", tier="frontier")],
                  _run_reviewer_turn=turn, _parse_reviewer_json=json.loads, _norm_confidence=float,
+                 _confidence_valid=lambda v: True,
                  is_llm_cooldown_error=lambda e: False)
     res = ns["review_fix"](None, "issue", {"a.py": "x"}, builder_n=0, diff_override="diff")
     assert res["status"] == "queue_for_retry"

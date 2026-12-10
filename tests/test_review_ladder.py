@@ -1419,6 +1419,80 @@ def test_missing_lm_review_mapping_blocks_without_cloud(monkeypatch, ladder, map
     assert seen == []
 
 
+def _real_vote_review_fix(monkeypatch, ladder, local_reply):
+    """review_fix wired to the REAL _reviewer_vote; the first LM seat replies ``local_reply``.
+
+    Returns (fix_engine, models that were asked)."""
+    import fix_engine
+
+    real_vote = fix_engine._reviewer_vote
+    asked = []
+    fe = _stub_review_fix(monkeypatch, {}, ladder, [], {})
+    monkeypatch.setattr(fe, "_reviewer_vote", real_vote)
+
+    def turn(prompt, system, candidate, *a, **k):
+        """Fake model call: the first LM seat gets ``local_reply``, everyone else a clean Approve."""
+        asked.append(candidate["model"])
+        if candidate["model"] == "lm:review":
+            return local_reply
+        return '{"verdict":"Approve","confidence":0.95,"critique":"ok"}'
+
+    monkeypatch.setattr(fe, "_run_reviewer_turn", turn)
+    return fe, asked
+
+
+@pytest.mark.parametrize("ladder", [True, False])
+@pytest.mark.parametrize("confidence", [
+    "", '"confidence": "high",', '"confidence": null,', '"confidence": true,', '"confidence": NaN,',
+    '"confidence": Infinity,', '"confidence": -Infinity,', '"confidence": -1,', '"confidence": 101,',
+    '"confidence": "1e999",',
+])
+@pytest.mark.parametrize("verdict", ["Approve", "Reject"])
+def test_invalid_local_confidence_queues_before_cloud(monkeypatch, ladder, confidence, verdict):
+    """A local filter with a missing/non-numeric/NaN/infinite/out-of-range confidence is no vote at all."""
+    reply = '{"verdict": "%s", %s "critique": "c"}' % (verdict, confidence)
+    fe, asked = _real_vote_review_fix(monkeypatch, ladder, reply)
+    result = fe.review_fix(None, "issue", {}, diff_override="diff")
+    assert result["status"] == "queue_for_retry" and result["reason"].startswith("local_reviewer_failed")
+    assert asked == ["lm:review"]
+
+
+@pytest.mark.parametrize("ladder", [True, False])
+@pytest.mark.parametrize("confidence", ["0", "0.0", "0.5", "0.95", "95", "100", '"95"', '"0.9"'])
+def test_valid_local_approve_confidence_still_reaches_cloud(monkeypatch, ladder, confidence):
+    """Zero, fractional, percent-style and numeric-string confidences stay accepted."""
+    reply = '{"verdict": "Approve", "confidence": %s, "critique": "c"}' % confidence
+    fe, asked = _real_vote_review_fix(monkeypatch, ladder, reply)
+    assert fe.review_fix(None, "issue", {}, diff_override="diff")["verdict"] == "Approve"
+    assert asked == ["lm:review", "lm:review_deep", "cloud"]
+
+
+@pytest.mark.parametrize("ladder", [True, False])
+def test_valid_local_reject_with_zero_confidence_is_a_reject(monkeypatch, ladder):
+    """A well-formed Reject (even at confidence 0) still ends the pass with its critique."""
+    reply = '{"verdict": "Reject", "confidence": 0, "critique": "bad"}'
+    fe, asked = _real_vote_review_fix(monkeypatch, ladder, reply)
+    result = fe.review_fix(None, "issue", {}, diff_override="diff")
+    assert result["verdict"] == "Reject" and result["ladder_stage"] == "filter"
+    assert asked == ["lm:review"]
+
+
+@pytest.mark.parametrize("ladder", [True, False])
+def test_invalid_local_confidence_keeps_pool_exception_statuses(monkeypatch, ladder):
+    """The confidence check must not swallow a distinct LM pool signal raised by the real vote."""
+    import llm_client
+
+    fe, asked = _real_vote_review_fix(monkeypatch, ladder, "")
+
+    def busy(*a, **k):
+        """Fake model call: the pool is busy."""
+        asked.append("busy")
+        raise llm_client.LmPoolDeferred("x")
+
+    monkeypatch.setattr(fe, "_run_reviewer_turn", busy)
+    assert fe.review_fix(None, "issue", {}, diff_override="diff")["status"] == "awaiting_local"
+
+
 def test_frontier_below_bar_still_rejects_after_lm_approval(monkeypatch):
     """LM approvals never lower the frontier bar: a 0.85 cloud Approve is a Reject."""
     fe = _stub_review_fix(monkeypatch, {}, True, [], {})
