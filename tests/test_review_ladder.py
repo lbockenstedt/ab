@@ -915,7 +915,7 @@ def test_issue_invalid_json_retry_receives_safe_decoder_location(monkeypatch):
         """Capture retry feedback, then stop."""
         feedback.append(error_context)
         if len(feedback) == 2:
-            raise llm_client.LmHumanEscalationNeeded("test stop")
+            raise llm_client.LlmHumanEscalationNeeded("test stop")
         return "{}"
 
     def parse(*args, feedback_out, **kwargs):
