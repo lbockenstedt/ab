@@ -249,7 +249,7 @@ DEFAULT_MODEL_RULES = [
      "supports_tools": True, "native_agentic_tools": False, "supports_mutating_agent": False,
      "supports_structured_output": False, "supports_batch": False, "supports_streaming": True,
      "capability_rank": 88, "speed_tier": "standard", "enabled": True,
-     "notes": "Flagship free Nemotron tier on OpenRouter; preferred first for free-tier coding, scouting and review."},
+     "notes": "Flagship free Nemotron tier on OpenRouter; preferred first for free-tier coding and scouting."},
     {"id": "openrouter-nemotron-lightning-free", "provider": "openrouter", "match": "*nemotron*lightning*:free",
      "label": "OpenRouter Nemotron Lightning (free)",
      "cost_tier": "free", "max_complexity": "large", "context_window": 131072,

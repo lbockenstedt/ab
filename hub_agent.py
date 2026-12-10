@@ -356,8 +356,10 @@ class HubAgentClient:
 
         # Message signer (only once we have a secret).
         self.signer = MessageSigner(self.secret) if self.secret else None
-        # Pending request Futures keyed by the request header.message_id.
+        # Pending request Futures and optional HUB_PROGRESS handlers keyed by header.message_id.
         self._pending: Dict[str, asyncio.Future] = {}
+        self._progress_callbacks: Dict[str, Callable[[dict], None]] = {}
+        self._progress_events: Dict[str, asyncio.Event] = {}
         # Long-running handlers dispatched off the receive loop (see _SLOW_CMDS).
         # Held so they aren't garbage-collected mid-flight, and so the in-flight
         # count can be capped.
@@ -479,9 +481,15 @@ class HubAgentClient:
             if not fut.done():
                 fut.set_exception(RuntimeError(reason))
         self._pending.clear()
+        if hasattr(self, "_progress_callbacks"):
+            self._progress_callbacks.clear()
+        if hasattr(self, "_progress_events"):
+            self._progress_events.clear()
 
     def request_sync(self, req_type: str, data: Optional[dict] = None, timeout: float = 20.0,
-                     report_failure: bool = False) -> Optional[dict]:
+                     report_failure: bool = False, *,
+                     on_progress: Optional[Callable[[dict], None]] = None,
+                     max_total_timeout: Optional[float] = None) -> Optional[dict]:
         """Thread-safe request. Returns the result dict, or None if the agent
         is not approved/connected (callers treat None as "skip, not 401")."""
         # Not running or not approved: skip.
@@ -489,9 +497,15 @@ class HubAgentClient:
             return {"status": "ERROR", "code": "no_hub"} if report_failure else None
         # Run the async request on the agent's loop and wait for it.
         try:
-            coro = self.request(req_type, data or {}, timeout)
+            req_kw = {}
+            if on_progress is not None:
+                req_kw["on_progress"] = on_progress
+            if max_total_timeout is not None:
+                req_kw["max_total_timeout"] = max_total_timeout
+            coro = self.request(req_type, data or {}, timeout, **req_kw)
             future = asyncio.run_coroutine_threadsafe(coro, self.loop)
-            return future.result(timeout=timeout + 5)
+            wait_limit = max(timeout, max_total_timeout or timeout) + 5
+            return future.result(timeout=wait_limit)
         except HubNotReadyError as e:
             logger.warning("Hub request '%s' was not dispatched: %s", req_type, e)
             return {"status": "ERROR", "code": "no_hub"} if report_failure else None
@@ -499,8 +513,16 @@ class HubAgentClient:
             logger.warning("Hub request '%s' failed: %s", req_type, e)
             return {"status": "ERROR", "code": "dispatch_outcome_unknown"} if report_failure else None
 
-    async def request(self, req_type: str, data: dict, timeout: float = 20.0) -> dict:
-        """Send a signed HUB_REQUEST and await the correlated HUB_RESPONSE."""
+    async def request(self, req_type: str, data: dict, timeout: float = 20.0, *,
+                      on_progress: Optional[Callable[[dict], None]] = None,
+                      max_total_timeout: Optional[float] = None) -> dict:
+        """Send a signed HUB_REQUEST and await the correlated HUB_RESPONSE.
+
+        When ``on_progress`` or ``max_total_timeout`` is given, inbound
+        ``HUB_PROGRESS`` frames for this request refresh the idle ``timeout``
+        window up to ``max_total_timeout`` so queued jobs do not time out
+        while the hub is actively reporting queue progress.
+        """
         # Need both a signer and a live socket.
         if not self.signer or not self._ws:
             raise HubNotReadyError("agent not ready (no secret or no connection)")
@@ -517,14 +539,51 @@ class HubAgentClient:
             "payload": {"type": "HUB_REQUEST", "data": {"type": req_type, **data}},
         }
 
-        # Register a future for the reply, send, and wait (always unregister afterwards).
+        # Register a future (and optional progress listener), send, and wait.
         fut = asyncio.get_event_loop().create_future()
         self._pending[msg_id] = fut
+        progress_callbacks = self.__dict__.setdefault("_progress_callbacks", {})
+        progress_events = self.__dict__.setdefault("_progress_events", {})
+        progress_evt = None
+        if on_progress is not None or max_total_timeout is not None:
+            progress_evt = asyncio.Event()
+            progress_events[msg_id] = progress_evt
+            if callable(on_progress):
+                progress_callbacks[msg_id] = on_progress
         try:
             await self._ws.send(encode_frame(self.signer, msg))
-            return await asyncio.wait_for(fut, timeout=timeout)
+            if progress_evt is None:
+                return await asyncio.wait_for(fut, timeout=timeout)
+            hard_cap = max(timeout, max_total_timeout if max_total_timeout is not None else timeout)
+            hard_deadline = time.monotonic() + hard_cap
+            while not fut.done():
+                remaining = hard_deadline - time.monotonic()
+                if remaining <= 0:
+                    raise asyncio.TimeoutError()
+                wait_slice = min(timeout, remaining)
+                evt_task = asyncio.create_task(progress_evt.wait())
+                try:
+                    done, _ = await asyncio.wait(
+                        {fut, evt_task}, timeout=wait_slice, return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    if not evt_task.done():
+                        evt_task.cancel()
+                        try:
+                            await evt_task
+                        except asyncio.CancelledError:
+                            pass
+                if fut.done():
+                    return fut.result()
+                if evt_task in done and progress_evt.is_set():
+                    progress_evt.clear()
+                    continue
+                raise asyncio.TimeoutError()
+            return fut.result()
         finally:
             self._pending.pop(msg_id, None)
+            progress_callbacks.pop(msg_id, None)
+            progress_events.pop(msg_id, None)
 
     def report_probe(self, source_ip: str, path: str, method: str) -> None:
         """Fire-and-forget: relay a detected HTTPS-port scanner probe up to the
@@ -1906,11 +1965,30 @@ class HubAgentClient:
             # Acknowledged here so the message is not logged as unhandled.
             return
 
+        # Interim progress for one of our requests (e.g. LLM queue position):
+        # refresh its idle timer and notify its callback without resolving the future.
+        if cmd_type == "HUB_PROGRESS":
+            corr_id = data.get("correlation_id")
+            evt = getattr(self, "_progress_events", {}).get(corr_id)
+            if evt is not None:
+                evt.set()
+            cb = getattr(self, "_progress_callbacks", {}).get(corr_id)
+            if callable(cb):
+                try:
+                    cb(dict(data))
+                except Exception as e:  # noqa: BLE001 — progress callbacks are best-effort
+                    logger.debug("HUB_PROGRESS callback failed for %s: %s", corr_id, e)
+            elif corr_id not in self._pending:
+                logger.debug("HUB_PROGRESS with unknown correlation_id: %s", corr_id)
+            return
+
         # Reply to one of our requests: resolve the waiting future.
         if cmd_type == "HUB_RESPONSE":
             corr_id = data.get("correlation_id")
             result = data.get("result")
             fut = self._pending.pop(corr_id, None)
+            getattr(self, "_progress_callbacks", {}).pop(corr_id, None)
+            getattr(self, "_progress_events", {}).pop(corr_id, None)
             if fut and not fut.done():
                 fut.set_result(result)
             else:
