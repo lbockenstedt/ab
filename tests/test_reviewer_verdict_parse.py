@@ -22,7 +22,8 @@ _FE_FUNCS = {
     "_relax_json_fix_strings", "_parse_reviewer_json", "_robust_json_loads",
     "_sanitize_json_string_newlines", "_has_verdict_key", "_canon_verdict_keys",
     "_balanced_brace_span", "_extract_reviewer_verdict", "_norm_confidence",
-    "_truncate_diff", "_reviewer_vote", "_is_local_provider", "_cloud_frontier_fallback",
+    "_confidence_valid",
+    "_truncate_diff", "_reviewer_vote", "_is_local_provider", "_is_openrouter_candidate", "_cloud_frontier_fallback",
     "_panel_allowlist", "_model_allowed", "_reviewer_name",
 }
 _FE_ASSIGNS = {

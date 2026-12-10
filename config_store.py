@@ -91,15 +91,14 @@ CHAT_CONFIG_DEFAULTS = {
     # The FIX_MODEL_LADDER knob: fixes climb coding.ladder in .github/model-policy.json
     # (cheapest rung first, one rung per failed attempt). Off = the cost-first picker.
     "FIX_MODEL_LADDER": True,
-    # The REVIEW_MODEL_LADDER knob: review panels run the cheap filter model first
-    # (.github/model-policy.json review.ladder); a filter Reject ends the panel.
-    # Then one frontier reviewer from another vendor gives the final verdict,
-    # which passes only at 0.90 or more. Off = the multi-reviewer allowlist panel.
+    # LM pool filters run first regardless of this knob; Reject ends the panel.
+    # On: one policy frontier reviewer must approve at 0.90 or more.
+    # Off: the multi-reviewer allowlist panel follows the local filters.
     "REVIEW_MODEL_LADDER": True,
     "LM_REPO_TOOLS": True,
     "LOCAL_FIX_EDIT_TOOLS": True,
     # Model-policy overrides edited in Settings; blank = the value in .github/model-policy.json.
-    "REVIEW_LADDER_MODELS": "", "REVIEW_FRONTIER_FOR_CLAUDE": "", "REVIEW_FRONTIER_FOR_OTHER": "",
+    "REVIEW_FRONTIER_FOR_CLAUDE": "", "REVIEW_FRONTIER_FOR_OTHER": "",
     "REVIEW_PASS_CONFIDENCE": "", "FIX_LADDER_MODELS": "",
     # The FIX_OUTCOMES_ENABLED knob: record each PR fix attempt per model
     # (fix_outcomes.py). Off = nothing is written and /fix_outcomes is empty.
