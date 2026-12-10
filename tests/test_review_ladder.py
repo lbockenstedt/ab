@@ -905,6 +905,29 @@ def test_issue_partial_fix_retries_without_review(monkeypatch):
     assert "app.py: search snippet not found" in feedback[1]
 
 
+def test_issue_invalid_json_retry_receives_safe_decoder_location(monkeypatch):
+    """A malformed response gives the next attempt a useful parser location."""
+    import llm_client
+    records = {"o/r:1": {"status": "failed", "auto_retries": 0}}
+    feedback = []
+
+    def generate(path, body, error_context, **kwargs):
+        """Capture retry feedback, then stop."""
+        feedback.append(error_context)
+        if len(feedback) == 2:
+            raise llm_client.LmHumanEscalationNeeded("test stop")
+        return "{}"
+
+    def parse(*args, feedback_out, **kwargs):
+        """Simulate an unrecoverable parse without exposing response content."""
+        feedback_out.update(last_reason="invalid_json", last_json_error={
+            "category": "expecting_comma", "line": 2, "column": 7, "offset": 23})
+        return False, {}, 0.0
+
+    _run_issue_with_fake_pool(monkeypatch, records, _hold_issue(), generate, parse=parse)
+    assert "expecting_comma at line 2, column 7 (offset 23" in feedback[1]
+
+
 def test_issue_partial_fix_stops_if_reset_fails(monkeypatch):
     """A dirty checkout must not be used for another attempt."""
     records = {"o/r:1": {"status": "failed", "auto_retries": 0}}
