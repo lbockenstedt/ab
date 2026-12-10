@@ -4043,8 +4043,7 @@ async def save_settings(request: Request):
         config_data["LOCAL_FIX_EDIT_TOOLS"] = data.get("LOCAL_FIX_EDIT_TOOLS") == "on"
     # Model-policy overrides (blank = use .github/model-policy.json): who reviews, who
     # writes, and the bar. A bad confidence is dropped, never saved.
-    for _k in ("REVIEW_LADDER_MODELS", "REVIEW_FRONTIER_FOR_CLAUDE", "REVIEW_FRONTIER_FOR_OTHER",
-               "FIX_LADDER_MODELS"):
+    for _k in ("REVIEW_FRONTIER_FOR_CLAUDE", "REVIEW_FRONTIER_FOR_OTHER", "FIX_LADDER_MODELS"):
         config_data[_k] = str(data.get(_k) or "").strip()[:300]
     try:
         _pc = str(data.get("REVIEW_PASS_CONFIDENCE") or "").strip()

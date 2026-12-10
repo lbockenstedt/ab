@@ -3124,7 +3124,7 @@ _REVIEW_PASS_FLOOR = 0.90
 
 def _review_policy(config=None):
     """The ``review`` section from MODEL_POLICY_FILE (``{}`` on any error), with the
-    Settings overrides applied: REVIEW_LADDER_MODELS, REVIEW_FRONTIER_FOR_CLAUDE,
+    Settings overrides applied: REVIEW_FRONTIER_FOR_CLAUDE,
     REVIEW_FRONTIER_FOR_OTHER and REVIEW_PASS_CONFIDENCE. A blank override keeps the
     file's value, so new models are swapped in from the UI without a release."""
     try:
@@ -3134,9 +3134,6 @@ def _review_policy(config=None):
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         policy = {}
     cfg = config or {}
-    ladder = _csv_models(cfg.get("REVIEW_LADDER_MODELS"))
-    if ladder:
-        policy["ladder"] = list(ladder)
     frontier = dict(policy.get("frontier") or {})
     for key, name in (("anthropic_author", "REVIEW_FRONTIER_FOR_CLAUDE"),
                       ("other_author", "REVIEW_FRONTIER_FOR_OTHER")):
@@ -3501,6 +3498,10 @@ def _select_review_panel(config, builder_n=None, builder_key=None, max_reviewers
     candidates = [c for c in candidates
                   if not _is_local_provider(c.get("provider")) or c["key"] in local_keys]
 
+    # OpenRouter models are NOT reviewers — only the LLM pool should perform
+    # preliminary reviewer passes. Exclude them from the review panel.
+    candidates = [c for c in candidates if not _is_openrouter_candidate(c)]
+
     # Keywords that identify each model vendor family.
     _FAMILY_KEYWORDS = (
         ("anthropic", ("claude", "opus", "sonnet", "haiku")),
@@ -3655,16 +3656,26 @@ def _lm_review_filters(config):
             for task, label in _LM_REVIEW_PASSES if mapping.get(task)]
 
 
-def _review_filter_tier(candidate):
-    """Classify a review-filter seat from public candidate fields without private dict keys."""
-    if not isinstance(candidate, dict):
-        return None
-    prov = (candidate.get("provider") or "").lower().strip()
-    if prov == "lm":
-        return "lm_fallback"
-    if llm_client._is_openrouter_free_model(prov, candidate.get("model"), candidate.get("caps")):
-        return "openrouter_free"
-    return None
+def _is_openrouter_candidate(candidate):
+    """True when a review candidate would dispatch to OpenRouter (never a reviewer).
+
+    Catches the ``openrouter`` provider AND an OpenAI-compatible provider whose
+    ``base_url`` host is openrouter.ai (or a subdomain). The host is parsed, not
+    substring-matched, so ``openrouter.ai.evil.com`` and ``notopenrouter.ai`` are
+    not classified. Review-only: coding routing does not use this.
+    """
+    from urllib.parse import urlparse
+    candidate = candidate or {}
+    if (candidate.get("provider") or "").lower().strip() == "openrouter":
+        return True
+    url = str(candidate.get("base_url") or "").strip()
+    if not url:
+        return False
+    try:
+        host = (urlparse(url if "//" in url else "//" + url).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return False
+    return host == "openrouter.ai" or host.endswith(".openrouter.ai")
 
 
 def _review_ladder(config, builder_n=None, builder_key=None):
@@ -3697,43 +3708,23 @@ def _review_ladder(config, builder_n=None, builder_key=None):
         frontier_id = str(frontier.get("anthropic_author", ""))
     else:
         frontier_id = str(frontier.get("other_author", ""))
-    # Select filter candidates: OpenRouter :free (Nemotron priority) first,
-    # then LM workers as free fallback when OpenRouter :free is exhausted,
-    # then any configured cheap ladder models.
     def _is_builder(c):
         """True when candidate ``c`` is the model that wrote the change."""
         return ((builder_key is not None and c.get("key") == builder_key)
                 or (builder_model is not None and c.get("model") == builder_model))
 
-    or_free_filters = []
-    if llm_client.openrouter_free_first_enabled(config):
-        for c in candidates:
-            if not c.get("available", True) or _is_builder(c):
-                continue
-            if llm_client._is_openrouter_free_model(c.get("provider"), c.get("model"), c.get("caps")):
-                or_free_filters.append(c)
-        or_free_filters.sort(key=llm_client._openrouter_free_sort_key)
-        or_free_filters = or_free_filters[:llm_client._openrouter_free_max_attempts(config)]
-
-    filters = or_free_filters + _lm_review_filters(config)
-    for lid in policy.get("ladder", []):
-        lid = str(lid)
-        for c in candidates:
-            if _model_allowed(c.get("model"), (lid.lower(), lid.lower() + "-20*")) \
-                    and c.get("available", True):
-                # Skip a candidate whose key equals the builder's key
-                # or whose model equals the builder model.
-                if _is_builder(c):
-                    continue
-                filters.append(c)
-                break
+    # Preliminary filter seats are ONLY the configured LM review passes
+    # (review, then review_deep). OpenRouter and other nonlocal cheap models are
+    # never reviewers, so the policy's cheap ``ladder`` ids are not used here.
+    filters = _lm_review_filters(config)
     # Select the frontier candidate. It is never the builder and never the
     # other vendor's model: cross-vendor review is the point, so when the
     # chosen frontier is unavailable the existing panel is used instead.
     frontier_cand = None
     for c in candidates:
         if _model_allowed(c.get("model"), (frontier_id.lower(), frontier_id.lower() + "-20*")) \
-                and c.get("available", True) and not _is_builder(c):
+                and c.get("available", True) and not _is_builder(c) \
+                and not _is_openrouter_candidate(c):
             frontier_cand = c
             break
     if frontier_cand is None:
@@ -3777,7 +3768,10 @@ _REVIEWER_RETRY_NOTE = (
 def _cloud_frontier_fallback(exclude_keys, config):
     """One allowlisted (see _panel_allowlist) candidate on a NON-local provider, not in
     exclude_keys, or None if none is available. Used only to escalate a failed local
-    reviewer call - never changes panel SELECTION, only a single retry's target."""
+    reviewer call - never changes panel SELECTION, only a single retry's target.
+
+    OpenRouter models are NOT reviewers — exclude them from cloud fallback too.
+    """
     # No allowlist: no fallback.
     patterns = _panel_allowlist(config)
     if not patterns:
@@ -3787,6 +3781,9 @@ def _cloud_frontier_fallback(exclude_keys, config):
         if c.get("key") in exclude_keys or not c.get("available", True):
             continue
         if _is_local_provider(c.get("provider")):
+            continue
+        # Exclude OpenRouter models — they are not reviewers.
+        if _is_openrouter_candidate(c):
             continue
         if _model_allowed(c.get("model"), patterns):
             return c
@@ -3880,7 +3877,7 @@ def _reviewer_vote(r, prompt, checkout_path, task_id, repo, head_sha, config, pa
         # Normalise confidence and tag the vote with the reviewer's name.
         _v["confidence"] = _norm_confidence(_v.get("confidence"))
         return ({**_v, "reviewer": r["name"]}, None)
-    except (llm_client.LmPoolDeferred, llm_client.LmPoolDispatchUnknown):
+    except (llm_client.LmPoolDeferred, llm_client.LmPoolDispatchUnknown, llm_client.LmPoolUnavailable):
         raise
     except Exception as e:
         if is_llm_cooldown_error(e):
@@ -3913,7 +3910,8 @@ def _reviewer_vote(r, prompt, checkout_path, task_id, repo, head_sha, config, pa
             if panel_candidates:
                 for c in panel_candidates:
                     if (c.get("available", True) and c.get("key") not in exclude_keys
-                            and not _is_local_provider(c.get("provider"))):
+                            and not _is_local_provider(c.get("provider"))
+                            and not _is_openrouter_candidate(c)):
                         fallback_candidate = c
                         break
             # Then any cloud allowlisted model.
@@ -3923,7 +3921,8 @@ def _reviewer_vote(r, prompt, checkout_path, task_id, repo, head_sha, config, pa
             if fallback_candidate is None and not _panel_allowlist(config):
                 for c in llm_client._enumerate_candidates(config):
                     if (c.get("available", True) and c.get("key") not in exclude_keys
-                            and not _is_local_provider(c.get("provider"))):
+                            and not _is_local_provider(c.get("provider"))
+                            and not _is_openrouter_candidate(c)):
                         fallback_candidate = c
                         break
 
@@ -3951,7 +3950,7 @@ def _reviewer_vote(r, prompt, checkout_path, task_id, repo, head_sha, config, pa
         # Retry; a second exception counts this reviewer as failed.
         try:
             _v = _attempt(retry_reviewer)
-        except (llm_client.LmPoolDeferred, llm_client.LmPoolDispatchUnknown):
+        except (llm_client.LmPoolDeferred, llm_client.LmPoolDispatchUnknown, llm_client.LmPoolUnavailable):
             raise
         except Exception as e2:
             _log_hard_failure(e2)
@@ -4101,53 +4100,43 @@ def _ladder_result(votes, reviewers, failed_reviewers, verdict, confidence, stag
 
 
 def _run_review_filters(filters, reviewers, review_one, pass_confidence):
-    """Run filter seats in order, returning their votes, failures and any rejection.
+    """Run the LM filter seats in order; return (votes, failed, early_result).
 
-    OpenRouter :free seats run first, rotating on rate-limit/exhaustion until one
-    succeeds. Once an OpenRouter :free seat approves, remaining OpenRouter :free
-    seats and LM-worker fallback seats are skipped. Exhausted/cooling OpenRouter
-    :free seats are omitted from ``failed_reviewers`` when a sibling :free seat or
-    LM-worker fallback completes the filter pass."""
-    votes, failed_reviewers, or_free_failed = [], [], []
-    or_free_approved = False
-    lm_fallback_voted = False
+    Every seat must give a valid, non-escalated vote before the caller may go on
+    to the cloud reviewer. A Reject ends the pass early with that critique; a seat
+    with no verdict (failed, busy, unknown) returns ``queue_for_retry`` with an
+    explicit reason and never lets the cloud reviewer run. Pool signals
+    (LmPoolDeferred / LmPoolDispatchUnknown / LmPoolUnavailable) propagate out of
+    ``review_one`` untouched so review_fix keeps their distinct statuses.
+    """
+    votes = []
     for r in filters:
-        tier = _review_filter_tier(r.get("candidate"))
-        if or_free_approved and tier in ("openrouter_free", "lm_fallback"):
-            continue
         vote, failed = review_one(r)
-        if failed is not None or vote is None or "escalated_to" in vote:
-            if tier == "openrouter_free":
-                or_free_failed.append(failed or r["name"])
-            else:
-                failed_reviewers.append(failed or r["name"])
-            continue
+        # No usable vote: stop here, before any other seat or the cloud reviewer.
+        if (failed is not None or not isinstance(vote, dict) or "escalated_to" in vote
+                or vote.get("verdict") not in ("Approve", "Reject")):
+            name = failed or r["name"]
+            return votes, [name], {"status": "queue_for_retry",
+                                   "reason": "local_reviewer_failed: %s" % name,
+                                   "seats": [f["name"] for f in filters]}
         votes.append(vote)
-        if tier == "lm_fallback":
-            lm_fallback_voted = True
+        # A local Reject can stop early and hands its critique back.
         if vote.get("verdict") == "Reject":
-            effective_failed = (
-                failed_reviewers if (or_free_approved or lm_fallback_voted)
-                else or_free_failed + failed_reviewers
-            )
-            result = _ladder_result(votes, reviewers, effective_failed, "Reject",
+            result = _ladder_result(votes, reviewers, [], "Reject",
                                     float(vote.get("confidence") or 0), "filter",
                                     pass_confidence)
-            return votes, effective_failed, result
-        if tier == "openrouter_free":
-            or_free_approved = True
-    if not or_free_approved and not lm_fallback_voted:
-        failed_reviewers = or_free_failed + failed_reviewers
-    return votes, failed_reviewers, None
+            return votes, [], result
+    return votes, [], None
 
 
 def _run_review_ladder(reviewers, review_one, pass_confidence):
     """Run the review ladder one seat at a time and return review_fix's result.
 
     ``reviewers`` is every cheap filter seat followed by the frontier seat;
-    ``review_one(r)`` returns ``(vote|None, failed_name|None)``. A filter that
-    fails is skipped; a filter Reject ends the panel before the frontier is
-    paid for. Only the frontier model's own verdict can Approve, and only at
+    ``review_one(r)`` returns ``(vote|None, failed_name|None)``. Every filter
+    is a configured LM seat and must vote: a filter with no verdict returns
+    ``queue_for_retry`` and a filter Reject ends the panel, both before the
+    frontier is paid for. Only the frontier model's own verdict can Approve, and only at
     ``pass_confidence`` or more. A frontier that gives no verdict (or whose
     seat was answered by an escalated fallback model) is queued for retry.
     """
@@ -4223,6 +4212,14 @@ def review_fix(repo_path, issue_body, proposed_fixes, force_cloud=None, task_id=
     logger.info("Running Reviewer Panel pass...")
     config = load_config()
 
+    # The configured LM review seats (review, then review_deep) must run before
+    # any cloud reviewer, whatever the ladder switch says. With none mapped there is
+    # nothing local to run: block rather than let a cloud reviewer approve alone.
+    local_seats = _lm_review_filters(config)
+    if not local_seats:
+        logger.warning("review_fix: no LM review task is mapped; not reviewing in the cloud.")
+        return {"status": "local_unavailable", "reason": "no_local_review_seats_configured"}
+
     # Determine which provider built the fix — builder_key (a resolved
     # ModelKey) is preferred when given; the legacy slot-numbered fallback
     # below only applies for callers that still pass builder_n/force_cloud
@@ -4255,15 +4252,16 @@ def review_fix(repo_path, issue_body, proposed_fixes, force_cloud=None, task_id=
                 "reason": "no_frontier_reviewer: no allowlisted model available (need one of: "
                           + ", ".join(patterns) + ")"}
 
-    # No reviewers and no allowlist: use one unpinned default reviewer.
+    # No reviewers and no allowlist: do not fall back to an unpinned default
+    # reviewer (it could pick OpenRouter or another nonlocal cheap model).
     if not reviewers:
-        logger.warning("No reviewers configured. Falling back to default LLM review.")
-        reviewers = [{"name": "Default Reviewer", "candidate": None}]
+        logger.warning("No reviewers configured and no allowlist active. Returning queue_for_retry.")
+        return {"status": "queue_for_retry", "reason": "no_reviewers_configured"}
 
-    local_filters = []
-    if ladder is None and config.get("REVIEW_MODEL_LADDER", True):
-        local_filters = [{"name": _reviewer_name(c), "candidate": c}
-                         for c in _lm_review_filters(config)]
+    # With the ladder the LM seats are already the leading panel seats; the
+    # fallback panel gets them prepended so they still run first.
+    local_filters = ([] if ladder is not None else
+                     [{"name": _reviewer_name(c), "candidate": c} for c in local_seats])
     all_reviewers = local_filters + reviewers
     panel_candidates = [r["candidate"] for r in all_reviewers if r.get("candidate")]
     panel_keys = {c["key"] for c in panel_candidates if c.get("key")}
@@ -4334,7 +4332,7 @@ def review_fix(repo_path, issue_body, proposed_fixes, force_cloud=None, task_id=
     # Votes collected, and names of reviewers that failed.
     votes = []
     failed_reviewers = []
-    filter_votes, filter_failures = [], []
+    filter_votes = []
 
     progress_task, progress_label = progress or (task_id, "Review panel")
     progress_done = []
@@ -4363,7 +4361,7 @@ def review_fix(repo_path, issue_body, proposed_fixes, force_cloud=None, task_id=
                                       ladder["pass_confidence"])
         else:
             # Local filters can reject but never contribute to the fallback panel's verdict.
-            filter_votes, filter_failures, rejected = _run_review_filters(
+            filter_votes, _filter_failed, rejected = _run_review_filters(
                 local_filters, all_reviewers, lambda r: _review_one(r, allow_fallback=False),
                 _REVIEW_PASS_FLOOR)
             if rejected is not None:
@@ -4414,9 +4412,6 @@ def review_fix(repo_path, issue_body, proposed_fixes, force_cloud=None, task_id=
     critiques, reviews = _build_critique_reviews(filter_votes + votes)
     for review in reviews[:len(filter_votes)]:
         review["filter"] = True
-    reviews.extend({"reviewer": name, "verdict": None, "confidence": None,
-                    "critique": "Local filter produced no verdict.", "filter": True}
-                   for name in filter_failures)
 
     # If some reviewers were skipped, decide whether to proceed or queue.
     if final_verdict == "Retry":

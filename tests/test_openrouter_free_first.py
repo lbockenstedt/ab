@@ -167,7 +167,7 @@ def _load_review_ladder(cands, policy_path):
     code = _extract_funcs(
         "fix_engine.py",
         {"_model_allowed", "_review_policy", "_csv_models", "_resolve_builder",
-         "_review_ladder", "_lm_review_filters", "_review_filter_tier",
+         "_review_ladder", "_lm_review_filters", "_is_openrouter_candidate",
          "_build_critique_reviews", "_ladder_result", "_run_review_filters",
          "_run_review_ladder", "_frontier_rework_local"},
         {"MODEL_POLICY_FILE", "_REVIEW_PASS_FLOOR", "_LM_REVIEW_PASSES"},
@@ -197,8 +197,8 @@ def _load_review_ladder(cands, policy_path):
     return ns
 
 
-def test_review_ladder_uses_openrouter_nemotron_first_and_lm_only_on_exhaustion(tmp_path):
-    """OpenRouter Nemotron :free reviews first; LM workers run only if OpenRouter :free exhausts."""
+def test_review_ladder_filters_are_lm_only_and_openrouter_never_reviews(tmp_path):
+    """OpenRouter :free models are not reviewers: the LM passes run, then the frontier gives the verdict."""
     policy = tmp_path / "model-policy.json"
     policy.write_text(json.dumps({
         "review": {
@@ -211,26 +211,22 @@ def test_review_ladder_uses_openrouter_nemotron_first_and_lm_only_on_exhaustion(
         {"provider": "openrouter", "model": "nvidia/nemotron-3-ultra-550b-a55b:free",
          "key": ("openrouter", "", "nvidia/nemotron-3-ultra-550b-a55b:free"),
          "available": True, "caps": {"cost_tier": "free", "capability_rank": 88}},
-        {"provider": "openrouter", "model": "nvidia/nemotron-3.5-lightning:free",
-         "key": ("openrouter", "", "nvidia/nemotron-3.5-lightning:free"),
-         "available": True, "caps": {"cost_tier": "free", "capability_rank": 82}},
+        {"provider": "openrouter", "model": "gpt-5.6-sol",
+         "key": ("openrouter", "", "gpt-5.6-sol"), "available": True},
         {"provider": "copilot", "model": "claude-opus-5.5",
          "key": ("copilot", "", "claude-opus-5.5"), "available": True},
         {"provider": "copilot", "model": "gpt-5.6-sol",
          "key": ("copilot", "", "gpt-5.6-sol"), "available": True},
     ]
     ns = _load_review_ladder(cands, policy)
-    ladder = ns["_review_ladder"]({})
-    filter_models = [c["model"] for c in ladder["filters"]]
-    assert filter_models == [
-        "nvidia/nemotron-3-ultra-550b-a55b:free",
-        "nvidia/nemotron-3.5-lightning:free",
-        "lm:review",
-        "lm:review_deep",
-    ]
+    # The free-first knob (default on) no longer adds review seats.
+    for cfg in ({}, {"openrouter_free_first": False}):
+        ladder = ns["_review_ladder"](cfg)
+        assert [c["model"] for c in ladder["filters"]] == ["lm:review", "lm:review_deep"]
+        assert ladder["frontier"]["provider"] == "copilot"
     seats = [{"name": c["model"], "candidate": c} for c in ladder["filters"] + [ladder["frontier"]]]
 
-    # Case 1: Nemotron Ultra approves -> skips Nemotron Lightning & LM workers -> frontier approves.
+    # LM workers approve -> frontier approves; nothing else is asked.
     called = []
     def review_ok(r):
         called.append(r["name"])
@@ -238,37 +234,29 @@ def test_review_ladder_uses_openrouter_nemotron_first_and_lm_only_on_exhaustion(
 
     res = ns["_run_review_ladder"](seats, review_ok, 0.9)
     assert res["verdict"] == "Approve"
-    assert called == ["nvidia/nemotron-3-ultra-550b-a55b:free", "gpt-5.6-sol"]
+    assert called == ["lm:review", "lm:review_deep", "gpt-5.6-sol"]
 
-    # Case 2: Both OpenRouter :free seats fail/exhaust -> falls back to LM workers -> frontier.
+    # An LM seat without a verdict queues for retry before the frontier.
     called.clear()
-    def review_or_exhausted(r):
+    def review_lm_fail(r):
         called.append(r["name"])
-        if r["candidate"].get("provider") == "openrouter":
-            return None, r["name"]
-        return {"reviewer": r["name"], "verdict": "Approve", "confidence": 0.94, "critique": "ok"}, None
+        return None, r["name"]
 
-    res2 = ns["_run_review_ladder"](seats, review_or_exhausted, 0.9)
-    assert res2["verdict"] == "Approve"
-    assert called == [
-        "nvidia/nemotron-3-ultra-550b-a55b:free",
-        "nvidia/nemotron-3.5-lightning:free",
-        "lm:review",
-        "lm:review_deep",
-        "gpt-5.6-sol",
-    ]
+    res2 = ns["_run_review_ladder"](seats, review_lm_fail, 0.9)
+    assert res2["status"] == "queue_for_retry"
+    assert "local_reviewer_failed" in res2["reason"]
+    assert called == ["lm:review"]
 
-    # Case 3: Nemotron Ultra rejects -> stops before Lightning, LM workers, and cloud frontier.
+    # An LM Reject stops before DeepSeek and the frontier.
     called.clear()
-    def review_or_reject(r):
+    def review_lm_reject(r):
         called.append(r["name"])
         return {"reviewer": r["name"], "verdict": "Reject", "confidence": 0.91, "critique": "bug"}, None
 
-    res3 = ns["_run_review_ladder"](seats, review_or_reject, 0.9)
-    assert res3["verdict"] == "Reject"
-    assert called == ["nvidia/nemotron-3-ultra-550b-a55b:free"]
+    res3 = ns["_run_review_ladder"](seats, review_lm_reject, 0.9)
+    assert res3["verdict"] == "Reject" and called == ["lm:review"]
 
-    # Case 4: _frontier_rework_local treats OpenRouter :free as already free.
+    # _frontier_rework_local still treats OpenRouter :free as already free (coding path).
     assert not ns["_frontier_rework_local"](
         {"kind": "review_rejected", "stage": "frontier"},
         {"provider": "openrouter", "model": "nvidia/nemotron-3-ultra-550b-a55b:free"},
@@ -277,10 +265,6 @@ def test_review_ladder_uses_openrouter_nemotron_first_and_lm_only_on_exhaustion(
         {"kind": "review_rejected", "stage": "frontier"},
         {"provider": "anthropic", "model": "claude-sonnet-5.5"},
     )
-
-    # Case 5: openrouter_free_first=False omits OpenRouter :free seats and starts at LM workers.
-    ladder_off = ns["_review_ladder"]({"openrouter_free_first": False})
-    assert [c["model"] for c in ladder_off["filters"]] == ["lm:review", "lm:review_deep"]
 
 
 def test_openrouter_free_first_knob_and_requirements_forwarding():
@@ -429,53 +413,18 @@ def test_openrouter_free_rotation_cap_and_402_short_circuit():
     assert lm_calls == ["scout"]
 
 
-def test_review_filters_omit_private_keys_and_suppress_failed_noise_on_fallback(tmp_path):
-    """Filter candidate dicts carry no private _review_filter_tier key, and LM fallback suppresses :free noise."""
-    policy = tmp_path / "model-policy.json"
-    policy.write_text(json.dumps({
-        "review": {
-            "ladder": [],
-            "pass_confidence": 0.9,
-            "frontier": {"anthropic_author": "gpt-5.6-sol", "other_author": "claude-opus-5.5"},
-        }
-    }), encoding="utf-8")
-    cands = [
-        {"provider": "openrouter", "model": f"nvidia/nemotron-{i}:free",
-         "key": ("openrouter", "", f"nvidia/nemotron-{i}:free"),
-         "available": True, "caps": {"cost_tier": "free", "capability_rank": 88 - i}}
-        for i in range(6)
-    ] + [
-        {"provider": "copilot", "model": "gpt-5.6-sol",
-         "key": ("copilot", "", "gpt-5.6-sol"), "available": True},
-    ]
-    ns = _load_review_ladder(cands, policy)
-    ladder = ns["_review_ladder"]({"openrouter_free_max_attempts": 2})
-    assert all("_review_filter_tier" not in c for c in ladder["filters"])
-    assert [c["model"] for c in ladder["filters"]] == [
-        "nvidia/nemotron-0:free",
-        "nvidia/nemotron-1:free",
-        "lm:review",
-        "lm:review_deep",
-    ]
-    seats = [{"name": c["model"], "candidate": c} for c in ladder["filters"] + [ladder["frontier"]]]
+def test_coding_route_still_tries_openrouter_free_first():
+    """Review exclusion leaves the OpenRouter :free route for non-review tasks (coding) untouched."""
+    cands = [{"provider": "openrouter", "model": "nvidia/nemotron-3-ultra-550b-a55b:free",
+              "key": ("openrouter", "", "nvidia/nemotron-3-ultra-550b-a55b:free"), "available": True,
+              "caps": {"cost_tier": "free", "capability_rank": 88, "max_complexity": "large",
+                       "context_window": 131072, "supports_tools": True}}]
+    tried = []
 
-    # When both OpenRouter :free seats are cooling down and LM fallback approves, failed_reviewers is clean.
-    def review_or_cooling(r):
-        if r["candidate"].get("provider") == "openrouter":
-            return None, r["name"]
-        return {"reviewer": r["name"], "verdict": "Approve", "confidence": 0.95, "critique": "ok"}, None
+    def try_ok(cand, *a, **k):
+        tried.append(cand["model"])
+        return "REPLY:" + cand["model"], None
 
-    res = ns["_run_review_ladder"](seats, review_or_cooling, 0.9)
-    assert res["verdict"] == "Approve"
-    assert res["failed_reviewers"] == []
-
-    # When ALL free and LM filter seats fail, failed_reviewers still reports the failures.
-    def review_all_fail(r):
-        if r["candidate"].get("model") == "gpt-5.6-sol":
-            return {"reviewer": r["name"], "verdict": "Approve", "confidence": 0.95, "critique": "ok"}, None
-        return None, r["name"]
-
-    res_all_fail = ns["_run_review_ladder"](seats, review_all_fail, 0.9)
-    assert res_all_fail["verdict"] == "Approve"
-    assert "nvidia/nemotron-0:free" in res_all_fail["failed_reviewers"]
-    assert "lm:review" in res_all_fail["failed_reviewers"]
+    ns = _load_llm_free_helpers(cands, try_ok, lm_fn=lambda task, *a, **k: "LM:" + task)
+    assert ns["call_llm"]("fix it", lm_task="coding", config={}) == "REPLY:nvidia/nemotron-3-ultra-550b-a55b:free"
+    assert tried == ["nvidia/nemotron-3-ultra-550b-a55b:free"]

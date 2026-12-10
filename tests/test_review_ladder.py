@@ -24,7 +24,7 @@ _FIX_NAMES = {
     "_review_policy", "_csv_models",
     "_resolve_builder",
     "_review_ladder",
-    "_lm_review_filters", "_review_filter_tier",
+    "_lm_review_filters", "_is_openrouter_candidate",
     "_build_critique_reviews",
     "_ladder_result",
     "_run_review_filters", "_run_review_ladder",
@@ -164,27 +164,27 @@ def test_frontier_approve_passes(ns):
     assert result["panel_models"] == ["mai-code-2-flash", "gpt-5.6-sol"]
 
 
-def test_failed_filter_is_skipped(ns):
-    """A filter that gives no vote is listed as failed and the frontier still decides."""
+def test_failed_filter_queues_before_frontier(ns):
+    """A filter that gives no vote queues for retry; the frontier is never paid for."""
     review_one, asked = _runner({
         "mai": (None, "mai"),
         "sol": ({"reviewer": "sol", "verdict": "Approve", "confidence": 0.95}, None)})
     result = ns["_run_review_ladder"](_seats(), review_one, 0.9)
-    assert asked == ["mai", "sol"]
-    assert result["verdict"] == "Approve"
-    assert result["failed_reviewers"] == ["mai"]
+    assert asked == ["mai"]
+    assert result["status"] == "queue_for_retry"
+    assert result["reason"] == "local_reviewer_failed: mai"
 
 
 @pytest.mark.parametrize("verdict", ["Approve", "Reject"])
-def test_escalated_filter_is_skipped(ns, verdict):
-    """A filter seat answered by an escalated model neither rejects nor counts; the frontier decides."""
+def test_escalated_filter_queues_before_frontier(ns, verdict):
+    """A filter seat answered by an escalated model is no valid local vote: queue, no frontier."""
     review_one, asked = _runner({
         "mai": ({"reviewer": "mai", "verdict": verdict, "confidence": 0.9, "escalated_to": "x"}, None),
         "sol": ({"reviewer": "sol", "verdict": "Approve", "confidence": 0.93}, None)})
     result = ns["_run_review_ladder"](_seats(), review_one, 0.9)
-    assert asked == ["mai", "sol"]
-    assert (result["verdict"], result["failed_reviewers"]) == ("Approve", ["mai"])
-    assert result["pass_confidence"] == 0.9
+    assert asked == ["mai"]
+    assert result["status"] == "queue_for_retry"
+    assert "local_reviewer_failed" in result["reason"]
 
 
 @pytest.mark.parametrize("frontier_answer", [
@@ -329,14 +329,35 @@ def test_pr_fix_names_its_builder_to_the_ladder(ns, builder, frontier):
     assert ns["_review_ladder"]({}, builder_key=("provider", "", builder))["frontier"]["model"] == frontier
 
 
-def test_lm_passes_seat_before_cloud_filters_and_can_be_turned_off(ns):
-    """Qwen then DeepSeek seat ahead of the cloud filter; an empty lm_llm_tasks removes them."""
+def test_lm_passes_are_the_only_filter_seats(ns):
+    """Qwen then DeepSeek are the only filters: the policy's cheap cloud ladder ids are not seats."""
     seats = ns["_review_ladder"]({})["filters"]
-    assert [c["model"] for c in seats] == ["lm:review", "lm:review_deep", "mai-code-2-flash"]
-    assert ns["_review_ladder"]({"lm_llm_tasks": {}})["filters"][0]["model"] == "mai-code-2-flash"
+    assert [c["model"] for c in seats] == ["lm:review", "lm:review_deep"]
+    assert ns["_review_ladder"]({"lm_llm_tasks": {}})["filters"] == []
     only_qwen = ns["_review_ladder"]({"lm_llm_tasks": {"review": "review"}})["filters"]
-    assert [c["model"] for c in only_qwen][0] == "lm:review"
-    assert len(only_qwen) == 2
+    assert [c["model"] for c in only_qwen] == ["lm:review"]
+
+
+def test_nonlocal_cheap_filters_and_openrouter_never_become_seats_or_frontier(tmp_path, monkeypatch):
+    """OpenRouter :free and nonlocal cheap models are not filters; an OpenRouter frontier is skipped."""
+    data = {"review": {"ladder": ["mai-code-2-flash"], "pass_confidence": 0.9,
+                       "frontier": {"anthropic_author": "gpt-5.6-sol", "other_author": "gpt-5.6-sol"}}}
+    policy = tmp_path / "model-policy.json"
+    policy.write_text(json.dumps(data), encoding="utf-8")
+    free = {"provider": "openrouter", "model": "nvidia/nemotron-3-ultra:free", "available": True,
+            "key": ("openrouter", "", "nvidia/nemotron-3-ultra:free"), "caps": {"cost_tier": "free"}}
+    or_frontier = {"provider": "openrouter", "model": "openai/gpt-5.6-sol", "available": True,
+                   "key": ("openrouter", "", "gpt-5.6-sol")}
+    cands = [free, _cand("mai-code-2-flash"), or_frontier]
+    ns2 = _load(lambda cfg: cands, data)
+    monkeypatch.setitem(ns2, "MODEL_POLICY_FILE", str(policy))
+    # Only OpenRouter offers the frontier model: no ladder, so review_fix uses the fallback path.
+    assert ns2["_review_ladder"]({}, builder_key="x") is None
+    # With a direct frontier candidate the filters are still the LM passes only.
+    cands.append(_cand("gpt-5.6-sol"))
+    ladder = ns2["_review_ladder"]({}, builder_key="x")
+    assert ladder["frontier"]["key"] == ("provider", "", "gpt-5.6-sol")
+    assert [c["model"] for c in ladder["filters"]] == ["lm:review", "lm:review_deep"]
 
 
 def test_lm_filter_reject_never_reaches_the_frontier(ns):
@@ -427,11 +448,12 @@ def test_apply_ai_fix_tries_lm_before_the_cloud_when_local_first():
 
 def test_settings_override_the_policy_frontier_and_bar(ns):
     """Settings values replace the policy file's; blanks keep it; the bar never drops below 0.90."""
-    cfg = {"REVIEW_FRONTIER_FOR_CLAUDE": " gpt-6-sol ", "REVIEW_LADDER_MODELS": "a, b a",
+    cfg = {"REVIEW_FRONTIER_FOR_CLAUDE": " gpt-6-sol ", "REVIEW_LADDER_MODELS": "a, b",
            "REVIEW_PASS_CONFIDENCE": "0.95", "REVIEW_FRONTIER_FOR_OTHER": ""}
     pol = ns["_review_policy"](cfg)
     assert pol["frontier"] == {"anthropic_author": "gpt-6-sol", "other_author": "claude-opus-5.5"}
-    assert pol["ladder"] == ["a", "b"] and pol["pass_confidence"] == "0.95"
+    # The retired REVIEW_LADDER_MODELS override no longer changes the policy's ladder.
+    assert pol["ladder"] == ["mai-code-2-flash"] and pol["pass_confidence"] == "0.95"
     assert ns["_review_policy"]({})["frontier"]["anthropic_author"] == "gpt-5.6-sol"
     ladder = ns["_review_ladder"]({"REVIEW_PASS_CONFIDENCE": "0.5"})
     assert ladder["pass_confidence"] == 0.9
@@ -441,7 +463,7 @@ def test_settings_override_the_policy_frontier_and_bar(ns):
     ("Reject", "Approve", "Reject", ["lm:review"]),
     ("Approve", "Reject", "Reject", ["lm:review", "cloud"]),
     ("Approve", "Approve", "Approve", ["lm:review", "cloud"]),
-    (None, "Approve", "Approve", ["lm:review", "cloud"]),
+    (None, "Approve", "queue_for_retry", ["lm:review"]),
     ("Approve", None, "queue_for_retry", ["lm:review", "cloud"]),
 ])
 def test_fallback_review_uses_local_filter_without_counting_its_vote(
@@ -517,7 +539,7 @@ def test_custom_local_review_mapping_reaches_hub(monkeypatch):
 
 
 def test_ladder_disabled_does_not_add_local_filters(monkeypatch):
-    """The ladder switch leaves the existing fallback panel unchanged."""
+    """The ladder switch does not bypass the LM seats: both run before the cloud reviewer."""
     import main  # noqa: F401
     import fix_engine
 
@@ -525,12 +547,17 @@ def test_ladder_disabled_does_not_add_local_filters(monkeypatch):
     monkeypatch.setattr(fix_engine, "load_config", lambda: {"REVIEW_MODEL_LADDER": False})
     monkeypatch.setattr(fix_engine, "_review_ladder", lambda *a, **k: None)
     monkeypatch.setattr(fix_engine, "_select_review_panel", lambda *a, **k: [cloud])
-    monkeypatch.setattr(fix_engine, "_lm_review_filters", lambda *a: pytest.fail("unexpected local filter"))
     monkeypatch.setattr(fix_engine, "_progress", lambda *a, **k: None)
     monkeypatch.setattr(fix_engine, "reviewer_prompt", lambda *a: "review")
-    monkeypatch.setattr(fix_engine, "_reviewer_vote", lambda *a, **k: (
-        {"reviewer": "cloud", "verdict": "Approve", "confidence": 0.95}, None))
+    seen = []
+
+    def vote(reviewer, *a, **k):
+        seen.append(reviewer["candidate"]["model"])
+        return {"reviewer": reviewer["name"], "verdict": "Approve", "confidence": 0.95}, None
+
+    monkeypatch.setattr(fix_engine, "_reviewer_vote", vote)
     assert fix_engine.review_fix(None, "issue", {}, diff_override="diff")["verdict"] == "Approve"
+    assert seen == ["lm:review", "lm:review_deep", "cloud"]
 
 
 @pytest.mark.parametrize("error,status", [
@@ -560,7 +587,7 @@ def test_local_review_control_signal_stops_before_frontier(monkeypatch, error, s
     assert seen == ["lm"]
 
 
-@pytest.mark.parametrize("error", ["LmPoolDeferred", "LmPoolDispatchUnknown"])
+@pytest.mark.parametrize("error", ["LmPoolDeferred", "LmPoolDispatchUnknown", "LmPoolUnavailable"])
 def test_reviewer_does_not_retry_local_control_signal(monkeypatch, error):
     import main  # noqa: F401
     import fix_engine
@@ -579,7 +606,7 @@ def test_reviewer_does_not_retry_local_control_signal(monkeypatch, error):
     assert len(calls) == 1
 
 
-def test_unconfigured_local_review_filter_is_skipped_before_cloud(monkeypatch):
+def test_unconfigured_local_review_filter_fails_before_cloud(monkeypatch):
     import time
     import main  # noqa: F401
     import fix_engine
@@ -602,8 +629,8 @@ def test_unconfigured_local_review_filter_is_skipped_before_cloud(monkeypatch):
 
     monkeypatch.setattr(fix_engine, "_run_reviewer_turn", run)
     result = fix_engine.review_fix(None, "issue", {}, diff_override="diff")
-    assert result["verdict"] == "Approve"
-    assert seen == ["lm", "lm", "cloud"]
+    assert result["status"] == "local_unavailable"
+    assert seen == ["lm"]
 
 
 def test_unconfigured_local_triage_and_file_selection_fail_open(monkeypatch, tmp_path):
@@ -1296,3 +1323,220 @@ def test_landed_fix_precheck_signal_holds_without_fix_generation(monkeypatch, tm
     fix_engine.process_single_issue("o/r", 1)
     assert calls == []
     assert records["o/r:1"]["status"] == status
+
+
+def _stub_review_fix(monkeypatch, config, ladder, seen, behaviours):
+    """Wire fix_engine.review_fix to a fake panel; ``behaviours`` maps model -> vote/exception/None."""
+    import main  # noqa: F401
+    import fix_engine
+
+    cloud = {"key": ("cloud", "", "model"), "provider": "cloud", "model": "cloud"}
+    monkeypatch.setattr(fix_engine, "load_config", lambda: config)
+    monkeypatch.setattr(fix_engine, "_review_ladder", lambda *a, **k: (
+        {"filters": fix_engine._lm_review_filters(config), "frontier": cloud, "pass_confidence": 0.9}
+        if ladder else None))
+    monkeypatch.setattr(fix_engine, "_select_review_panel", lambda *a, **k: [cloud])
+    monkeypatch.setattr(fix_engine, "_progress", lambda *a, **k: None)
+    monkeypatch.setattr(fix_engine, "reviewer_prompt", lambda *a: "review")
+
+    def vote(reviewer, *args, **kwargs):
+        model = reviewer["candidate"]["model"]
+        seen.append(model)
+        result = behaviours.get(model, "Approve")
+        if isinstance(result, Exception):
+            raise result
+        if result is None:
+            return None, reviewer["name"]
+        return {"reviewer": reviewer["name"], "verdict": result, "confidence": 0.95}, None
+
+    monkeypatch.setattr(fix_engine, "_reviewer_vote", vote)
+    return fix_engine
+
+
+@pytest.mark.parametrize("ladder", [True, False])
+def test_both_lm_seats_run_before_the_cloud_reviewer(monkeypatch, ladder):
+    """Ladder or fallback, Qwen then DeepSeek vote before the frontier, which still decides."""
+    seen = []
+    fe = _stub_review_fix(monkeypatch, {}, ladder, seen, {})
+    assert fe.review_fix(None, "issue", {}, diff_override="diff")["verdict"] == "Approve"
+    assert seen == ["lm:review", "lm:review_deep", "cloud"]
+
+
+@pytest.mark.parametrize("ladder", [True, False])
+@pytest.mark.parametrize("first,expected_seen,status", [
+    (None, ["lm:review"], "queue_for_retry"),
+    ("invalid", ["lm:review"], "queue_for_retry"),
+    ("reject", ["lm:review"], "queue_for_retry"),
+    ("Reject", ["lm:review"], None),
+])
+def test_first_lm_seat_no_verdict_or_reject_never_calls_cloud(
+        monkeypatch, ladder, first, expected_seen, status):
+    """No verdict queues with an explicit reason; a Reject returns its critique; neither pays for cloud."""
+    seen = []
+    fe = _stub_review_fix(monkeypatch, {}, ladder, seen, {"lm:review": first})
+    result = fe.review_fix(None, "issue", {}, diff_override="diff")
+    assert seen == expected_seen
+    if status:
+        assert result["status"] == status and result["reason"].startswith("local_reviewer_failed")
+    else:
+        assert result["verdict"] == "Reject" and result["ladder_stage"] == "filter"
+
+
+@pytest.mark.parametrize("ladder", [True, False])
+def test_second_lm_seat_failure_never_calls_cloud(monkeypatch, ladder):
+    """Every preceding LM seat needs a valid vote: a DeepSeek failure blocks the cloud reviewer."""
+    seen = []
+    fe = _stub_review_fix(monkeypatch, {}, ladder, seen, {"lm:review_deep": None})
+    result = fe.review_fix(None, "issue", {}, diff_override="diff")
+    assert seen == ["lm:review", "lm:review_deep"]
+    assert result["status"] == "queue_for_retry" and "lm:review_deep" in result["reason"]
+
+
+@pytest.mark.parametrize("ladder", [True, False])
+@pytest.mark.parametrize("error,status", [
+    ("LmPoolDeferred", "awaiting_local"),
+    ("LmPoolDispatchUnknown", "dispatch_outcome_unknown"),
+    ("LmPoolUnavailable", "local_unavailable"),
+])
+def test_lm_busy_unknown_unavailable_keep_their_status_without_cloud(monkeypatch, ladder, error, status):
+    """Busy, unknown-dispatch and unavailable pool signals keep distinct statuses and skip cloud."""
+    import llm_client
+
+    seen = []
+    fe = _stub_review_fix(monkeypatch, {}, ladder, seen, {"lm:review": getattr(llm_client, error)("x")})
+    assert fe.review_fix(None, "issue", {}, diff_override="diff")["status"] == status
+    assert seen == ["lm:review"]
+
+
+@pytest.mark.parametrize("ladder", [True, False])
+@pytest.mark.parametrize("mapping", [{}, {"other": "other"}])
+def test_missing_lm_review_mapping_blocks_without_cloud(monkeypatch, ladder, mapping):
+    """No mapped review/review_deep task: local_unavailable, never a cloud approval."""
+    seen = []
+    fe = _stub_review_fix(monkeypatch, {"lm_llm_tasks": mapping}, ladder, seen, {})
+    result = fe.review_fix(None, "issue", {}, diff_override="diff")
+    assert result["status"] == "local_unavailable"
+    assert seen == []
+
+
+def test_frontier_below_bar_still_rejects_after_lm_approval(monkeypatch):
+    """LM approvals never lower the frontier bar: a 0.85 cloud Approve is a Reject."""
+    fe = _stub_review_fix(monkeypatch, {}, True, [], {})
+    monkeypatch.setattr(fe, "_reviewer_vote", lambda r, *a, **k: (
+        {"reviewer": r["name"], "verdict": "Approve",
+         "confidence": 0.85 if r["candidate"]["model"] == "cloud" else 0.99}, None))
+    assert fe.review_fix(None, "issue", {}, diff_override="diff")["verdict"] == "Reject"
+
+
+def test_reviewer_vote_never_escalates_to_openrouter(monkeypatch):
+    """A failed review call retries on a non-OpenRouter cloud model, or the same seat."""
+    import main  # noqa: F401
+    import fix_engine
+    import time
+
+    openrouter = {"key": ("openrouter", "", "x"), "provider": "openrouter", "model": "gpt-5.6-sol",
+                  "available": True}
+    monkeypatch.setattr(fix_engine.llm_client, "_enumerate_candidates", lambda cfg: [openrouter])
+    monkeypatch.setattr(fix_engine, "_panel_allowlist", lambda cfg: ["gpt-5.6-sol"])
+    assert fix_engine._cloud_frontier_fallback(set(), {}) is None
+
+    used = []
+
+    def run(prompt, system, candidate, *a, **k):
+        used.append(candidate["provider"])
+        if len(used) == 1:
+            raise RuntimeError("boom")
+        return '{"verdict":"Approve","confidence":0.95,"critique":"ok"}'
+
+    monkeypatch.setattr(fix_engine, "_run_reviewer_turn", run)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    seat = {"name": "local", "candidate": {"provider": "lm", "key": ("lm", "", "q"), "model": "lm:review"}}
+    fix_engine._reviewer_vote(seat, "p", None, None, None, None, {})
+    assert used == ["lm", "lm"]
+    # Cloud seat with an OpenRouter sibling in the panel and no allowlist: still not chosen.
+    used.clear()
+    monkeypatch.setattr(fix_engine, "_panel_allowlist", lambda cfg: [])
+    cloud = {"key": ("cloud", "", "c"), "provider": "cloud", "model": "c"}
+    fix_engine._reviewer_vote({"name": "c", "candidate": cloud}, "p", None, None, None, None, {},
+                              panel_candidates=[cloud, openrouter])
+    assert used == ["cloud", "cloud"]
+
+
+# Candidate shapes that reach OpenRouter, and controls that must not be classified as it.
+_OR_URLS = ["https://openrouter.ai/api/v1", "HTTPS://OpenRouter.AI/api/v1", "https://api.openrouter.ai/v1",
+            "openrouter.ai/api/v1"]
+_NOT_OR_URLS = ["https://openrouter.ai.evil.example/v1", "https://notopenrouter.ai/v1",
+                "https://example.com/openrouter.ai/v1", "https://api.openai.com/v1", "", None]
+
+
+@pytest.mark.parametrize("url", _OR_URLS)
+def test_openai_compatible_openrouter_url_is_classified(ns, url):
+    """provider=openai with an OpenRouter base_url is OpenRouter; the host match is case-insensitive."""
+    assert ns["_is_openrouter_candidate"]({"provider": "openai", "base_url": url})
+    assert ns["_is_openrouter_candidate"]({"provider": "openrouter"})
+
+
+@pytest.mark.parametrize("url", _NOT_OR_URLS)
+def test_non_openrouter_url_is_not_classified(ns, url):
+    """Suffix spoofs, path mentions and ordinary endpoints are not OpenRouter."""
+    assert not ns["_is_openrouter_candidate"]({"provider": "openai", "base_url": url})
+
+
+@pytest.mark.parametrize("url,expected", [("https://openrouter.ai/api/v1", None),
+                                          ("https://api.openai.com/v1", "gpt-5.6-sol")])
+def test_ladder_frontier_skips_openai_compatible_openrouter(tmp_path, monkeypatch, url, expected):
+    """The frontier is never an OpenAI-compatible OpenRouter endpoint; a normal OpenAI one still seats."""
+    data = {"review": {"ladder": [], "pass_confidence": 0.9,
+                       "frontier": {"anthropic_author": "gpt-5.6-sol", "other_author": "gpt-5.6-sol"}}}
+    policy = tmp_path / "model-policy.json"
+    policy.write_text(json.dumps(data), encoding="utf-8")
+    cand = {**_cand("gpt-5.6-sol"), "provider": "openai", "base_url": url}
+    ns2 = _load(lambda cfg: [cand], data)
+    monkeypatch.setitem(ns2, "MODEL_POLICY_FILE", str(policy))
+    ladder = ns2["_review_ladder"]({}, builder_key="x")
+    assert (ladder["frontier"]["model"] if ladder else None) == expected
+
+
+@pytest.mark.parametrize("url,retried_on", [("https://openrouter.ai/api/v1", ["lm", "lm"]),
+                                            ("https://api.openai.com/v1", ["lm", "openai"])])
+def test_retry_escalation_skips_openai_compatible_openrouter(monkeypatch, url, retried_on):
+    """A failed local review escalates only to a non-OpenRouter cloud model (control: plain OpenAI)."""
+    import main  # noqa: F401
+    import fix_engine
+
+    cloud = {"key": ("openai", "", "gpt-5.6-sol"), "provider": "openai", "model": "gpt-5.6-sol",
+             "base_url": url, "available": True}
+    monkeypatch.setattr(fix_engine.llm_client, "_enumerate_candidates", lambda cfg: [cloud])
+    monkeypatch.setattr(fix_engine, "_panel_allowlist", lambda cfg: ["gpt-5.6-sol"])
+    monkeypatch.setattr(fix_engine.time, "sleep", lambda _: None)
+    used = []
+
+    def run(prompt, system, candidate, *a, **k):
+        used.append(candidate["provider"])
+        if len(used) == 1:
+            raise RuntimeError("boom")
+        return '{"verdict":"Approve","confidence":0.95,"critique":"ok"}'
+
+    monkeypatch.setattr(fix_engine, "_run_reviewer_turn", run)
+    seat = {"name": "local", "candidate": {"provider": "lm", "key": ("lm", "", "q"), "model": "lm:review"}}
+    fix_engine._reviewer_vote(seat, "p", None, None, None, None, {})
+    assert used == retried_on
+    # Cloud seat whose panel sibling is the OpenRouter-URL candidate, with no allowlist.
+    used.clear()
+    monkeypatch.setattr(fix_engine, "_panel_allowlist", lambda cfg: [])
+    other = {"key": ("cloud", "", "c"), "provider": "cloud", "model": "c", "available": True}
+    fix_engine._reviewer_vote({"name": "c", "candidate": other}, "p", None, None, None, None, {},
+                              panel_candidates=[other, cloud])
+    assert used == (["cloud", "cloud"] if "openrouter" in url else ["cloud", "openai"])
+
+
+def test_review_filter_override_is_gone_from_ui_config_and_save():
+    """The obsolete REVIEW_LADDER_MODELS field is not rendered, defaulted or saved; the others remain."""
+    for path in ("templates/index.html", "routes.py", "config_store.py"):
+        assert "REVIEW_LADDER_MODELS" not in open(path, encoding="utf-8").read(), path
+    html = open("templates/index.html", encoding="utf-8").read()
+    assert "Review filter models" not in html
+    assert 'name="REVIEW_FRONTIER_FOR_CLAUDE"' in html and 'name="REVIEW_PASS_CONFIDENCE"' in html
+    assert "LM pool review filters" in html
+    routes = open("routes.py", encoding="utf-8").read()
+    assert '"REVIEW_FRONTIER_FOR_CLAUDE", "REVIEW_FRONTIER_FOR_OTHER", "FIX_LADDER_MODELS"' in routes
