@@ -1,5 +1,6 @@
 """Persist local request identities so a lost AB process never implies permission to replay."""
 import hashlib
+import inspect
 import json
 import os
 import logging
@@ -108,8 +109,31 @@ def _status(client, row):
     }, timeout=30, report_failure=True)
 
 
-def complete(client, payload, scope, timeout):
+def _supports_progress(client):
+    """True when client.request_sync accepts on_progress/max_total_timeout kwargs."""
+    fn = getattr(client, "request_sync", None)
+    if not callable(fn):
+        return False
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "on_progress" in params
+
+
+def _notify_progress(on_progress, info):
+    """Best-effort delivery of a queue/running status dict to on_progress."""
+    if not callable(on_progress) or not isinstance(info, dict):
+        return
+    try:
+        on_progress(info)
+    except Exception:  # noqa: BLE001 — progress notifications are best-effort
+        pass
+
+
+def complete(client, payload, scope, timeout, *, on_progress=None, max_total_timeout=None):
     """Save identity before dispatch; an unresolved identical turn is queried, never resubmitted."""
+    # Receipt key depends strictly on logical scope + payload (never wire-only notify_progress).
     key = hashlib.sha256(json.dumps([str(scope), payload], sort_keys=True).encode()).hexdigest()
 
     def claim(rows):
@@ -135,13 +159,31 @@ def complete(client, payload, scope, timeout):
             return {"status": "ERROR", "code": code.get(outcome, "dispatch_outcome_unknown")}
     else:
         return {"status": "ERROR", "code": "dispatch_outcome_unknown"}
-    reply = row.get("result") if "result" in row else (
-        client.request_sync("LLM_COMPLETE", {**payload, "request_id": row["request_id"]},
-                            timeout=timeout, report_failure=True) if fresh else _status(client, row))
+    if "result" in row:
+        reply = row.get("result")
+    elif fresh:
+        wire_payload = {**payload, "request_id": row["request_id"]}
+        req_kw = {"timeout": timeout, "report_failure": True}
+        if _supports_progress(client):
+            wire_payload["notify_progress"] = True
+            if on_progress is not None:
+                req_kw["on_progress"] = on_progress
+            if max_total_timeout is not None:
+                req_kw["max_total_timeout"] = max_total_timeout
+        reply = client.request_sync("LLM_COMPLETE", wire_payload, **req_kw)
+    else:
+        reply = _status(client, row)
     if not isinstance(reply, dict):
         return {"status": "ERROR", "code": "dispatch_outcome_unknown"}
     state = reply.get("request_state")
     if state == "running":
+        if reply.get("queue_state"):
+            _notify_progress(on_progress, {
+                "state": reply["queue_state"],
+                "task": row["task"],
+                "request_id": row["request_id"],
+                **{k: reply[k] for k in ("position", "queued", "waited_s") if k in reply},
+            })
         return {"status": "ERROR", "code": "request_running"}
     if state == "unknown" or (not fresh and "result" not in row and state != "done"):
         return {"status": "ERROR", "code": "dispatch_outcome_unknown"}
