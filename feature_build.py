@@ -28,6 +28,7 @@ from datetime import datetime
 # GitPython drives the checkout; GithubException reports GitHub API errors.
 import git
 from github import GithubException
+import fix_update_guard
 
 # Shared logger, the processed-issue store and counters, and the LLM entry point from main.
 from main import (
@@ -583,6 +584,10 @@ def build_feature(gh, repo_obj, issue, classify_result, config):
     except ProcessedStoreError as e:
         logger.error(f"feature_build: history persistence failed: {e}")
         return False, f"History persistence failed (external build actions may have completed): {e}"
+
+
+# Builds may hand off to an issue fix; the guard supports nested owners.
+build_feature = fix_update_guard.track(build_feature)
 
 
 def _build_feature(gh, repo_obj, issue, classify_result, config):

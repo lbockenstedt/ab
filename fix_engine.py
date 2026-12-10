@@ -7,6 +7,7 @@ from github import Github, GithubException
 
 # Boundary rules, the LLM client, and branch-naming/push policy.
 import feature_boundary
+import fix_update_guard
 import github_ops
 import llm_client
 from branch_policy import auto_branch_name, integration_branch, may_direct_push, may_force_push
@@ -7918,6 +7919,9 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
         except Exception:  # noqa: BLE001 — counters are cosmetic, never fail the run
             pass
 
+
+# Admit issue fixes before any work and retain ownership through final cleanup.
+process_single_issue = fix_update_guard.track(process_single_issue)
 
 # Public names exported by this module.
 __all__ = [

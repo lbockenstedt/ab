@@ -29,6 +29,8 @@ import sys
 import tempfile
 import threading
 import time
+import fix_update_guard
+import local_requests
 # Thread pool, timestamps, .env loading and the GitHub API.
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
@@ -706,12 +708,18 @@ _UPDATE_CHECK_LOCK = threading.Lock()
 _UPDATE_RECOVERY_COMMIT = None
 
 
-def check_for_updates():
+def check_for_updates(*, manual=False):
     """Checks GitHub for new versions, performs pre-flight syntax checks, and signals a restart if safe."""
     global _UPDATE_RECOVERY_COMMIT
-    if not _UPDATE_CHECK_LOCK.acquire(blocking=False):
+    # A click waits off the event loop so it can override a concurrent
+    # scheduled deferral; automatic checks still skip rather than queue.
+    acquired = (_UPDATE_CHECK_LOCK.acquire(timeout=60) if manual
+                else _UPDATE_CHECK_LOCK.acquire(blocking=False))
+    if not acquired:
         logger.info("Update check already in progress.")
         return False, "Update check already in progress."
+    reserved = False
+    outcome = "safe"
     try:
         # The restart flag clears before restart; only watchdog verification
         # retires this durable marker and makes the current HEAD a safe baseline.
@@ -722,6 +730,24 @@ def check_for_updates():
         else:
             logger.info("Update deferred: previous update awaiting watchdog verification.")
             return False, "Update deferred: previous update awaiting watchdog verification."
+
+        # Reserve before any checkout recovery or reset, and keep admissions closed
+        # through a successful update's watchdog-driven restart.
+        forced = manual or datetime.now().hour == 2
+        if not fix_update_guard.begin_update(force=forced):
+            if not forced:
+                logger.info("Update deferred: fix work is active or an update is restarting.")
+            return False, "Update deferred: fix work is active or an update is restarting."
+        reserved = True
+        if not forced:
+            try:
+                pending = local_requests.unresolved_fix_status()
+            except Exception as e:  # noqa: BLE001 - no proof of idleness means defer
+                logger.warning("Update deferred: fix receipt status unavailable (%s).", e)
+                return False, "Update deferred: fix receipt status unavailable."
+            if pending != "clear":
+                logger.info("Update deferred: tracked fix inference is %s.", pending)
+                return False, f"Update deferred: tracked fix inference is {pending}."
 
         # Remember the current commit as the last known good one.
         self_repo = git.Repo(os.getcwd())
@@ -847,6 +873,7 @@ def check_for_updates():
                     marker_tmp = f.name
                     f.write(new_commit)
                 os.replace(marker_tmp, os.path.join(CONFIG_DIR, "update_pending"))
+                outcome = "restart"
             except Exception as e:
                 logger.error("Could not publish update_pending signal: %s", e)
                 if marker_tmp is not None:
@@ -880,6 +907,10 @@ def check_for_updates():
         logger.warning(f"Self-update check failed: {e}")
         return None, f"Update check failed: {e}"
     finally:
+        if reserved:
+            if outcome != "restart" and _UPDATE_RECOVERY_COMMIT is not None:
+                outcome = "recovery"
+            fix_update_guard.finish_update(outcome)
         _UPDATE_CHECK_LOCK.release()
 
 def _requirements_changed(self_repo, old_commit, new_commit):
