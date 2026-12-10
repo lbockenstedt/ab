@@ -94,6 +94,22 @@ def test_unclosed_json_logs_thread_and_length_not_generated_code(tmp_path, caplo
     assert _load_filter()([{"module": "ab-core", "log": caplog.text}]) == []
 
 
+def test_invalid_json_diagnostics_are_safe_and_reset(tmp_path):
+    """A failed parse records only the first decoder category and position."""
+    ns = _load_funcs()
+    feedback = {}
+    content = '{"note":"private_generated_text",\n"broken": }'
+    assert not ns["parse_and_apply"](content, str(tmp_path), feedback_out=feedback)[0]
+    assert feedback["last_reason"] == "invalid_json"
+    assert feedback["last_json_error"] == {
+        "category": "expecting_value", "line": 2, "column": 11,
+        "offset": content.index("}"),
+    }
+    assert "private_generated_text" not in json.dumps(feedback["last_json_error"])
+    ns["parse_and_apply"]('{"edits":[]}', str(tmp_path), feedback_out=feedback)
+    assert feedback["last_json_error"] is None
+
+
 def main():
     ns = _load_funcs()
     feedback = {}
