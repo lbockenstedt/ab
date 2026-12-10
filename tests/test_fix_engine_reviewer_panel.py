@@ -66,7 +66,8 @@ def _load_ns(want_funcs, extra_ns=None):
         "_PLAIN_FILE_HEADER_RE",
         "_REVIEW_PANEL_MAX", "_REVIEW_PANEL_MIN", "DEFAULT_PANEL_ALLOWLIST",
     }
-    want_funcs = set(want_funcs) | {"_panel_allowlist", "_model_allowed", "_is_local_provider", "_resolve_builder", "_build_critique_reviews"}
+    want_funcs = set(want_funcs) | {"_panel_allowlist", "_model_allowed", "_is_local_provider", "_resolve_builder",
+                                   "_build_critique_reviews", "_is_openrouter_candidate"}
     for node in tree.body:
         if isinstance(node, ast.FunctionDef) and node.name in want_funcs:
             segs.append(ast.get_source_segment(src, node))

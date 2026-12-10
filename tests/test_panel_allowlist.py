@@ -23,7 +23,7 @@ _PANEL_NAMES = {
     "_has_verdict_key", "_canon_verdict_keys", "_balanced_brace_span",
     "_is_local_provider", "_cloud_frontier_fallback", "_progress",
     "_resolve_builder", "_review_ladder", "_review_policy", "_csv_models", "_lm_review_filters",
-    "_review_filter_tier",
+    "_is_openrouter_candidate",
     "_build_critique_reviews", "_ladder_result", "_run_review_filters", "_run_review_ladder",
 }
 _PANEL_ASSIGNS = {
@@ -331,7 +331,8 @@ def test_reviewer_vote_fallback_only_when_allowed(allow_fallback, expect_models,
 
     opus, sonnet = _cand("copilot", "claude-opus-5", tier="frontier"), _cand("copilot", "claude-sonnet-5", tier="frontier")
     ns = _engine([opus, sonnet], _run_reviewer_turn=_turn, _parse_reviewer_json=json.loads,
-                 _norm_confidence=float, is_llm_cooldown_error=lambda e: False,
+                 _norm_confidence=float, _confidence_valid=lambda v: True,
+                 is_llm_cooldown_error=lambda e: False,
                  is_llm_auth_error=lambda e: False)
     vote, failed = ns["_reviewer_vote"]({"name": "R", "candidate": opus}, "p", None, None, "r", "h", {},
                                         panel_keys=set(), panel_candidates=[opus, sonnet],
@@ -339,6 +340,33 @@ def test_reviewer_vote_fallback_only_when_allowed(allow_fallback, expect_models,
     assert failed is None and vote["verdict"] == "Approve"
     assert called == expect_models
     assert ("escalated_to" in vote) is escalated
+
+
+def test_openrouter_is_never_seated_or_used_as_cloud_fallback():
+    """OpenRouter models are not reviewers: not picked (allowlisted or not) and not an escalation target."""
+    or_opus = _cand("openrouter", "claude-opus-5", tier="frontier")
+    direct = _cand("copilot", "gpt-5.6-sol", tier="frontier")
+    ns = _engine([or_opus])
+    assert ns["_select_review_panel"]({}, builder_n=0) == []
+    assert ns["_select_review_panel"]({"pr_review_panel_allowlist": []}, builder_n=0) == []
+    assert ns["_cloud_frontier_fallback"](set(), {}) is None
+    ns = _engine([or_opus, direct])
+    assert _models(ns["_select_review_panel"]({}, builder_n=0)) == ["gpt-5.6-sol"]
+    assert ns["_cloud_frontier_fallback"](set(), {})["provider"] == "copilot"
+
+
+@pytest.mark.parametrize("url,seated", [("https://openrouter.ai/api/v1", []),
+                                         ("https://OpenRouter.ai/api/v1", []),
+                                         ("https://openrouter.ai.evil.example/v1", ["gpt-5.6-sol"]),
+                                         ("https://api.openai.com/v1", ["gpt-5.6-sol"])])
+def test_openai_compatible_openrouter_url_is_not_a_reviewer(url, seated):
+    """provider=openai with an OpenRouter base_url is not seated or used as fallback; controls still are."""
+    cand = {**_cand("openai", "gpt-5.6-sol", tier="frontier"), "base_url": url}
+    ns = _engine([cand])
+    assert _models(ns["_select_review_panel"]({}, builder_n=0)) == seated
+    assert _models(ns["_select_review_panel"]({"pr_review_panel_allowlist": []}, builder_n=0)) == seated
+    fallback = ns["_cloud_frontier_fallback"](set(), {})
+    assert (fallback["model"] if fallback else None) == (seated[0] if seated else None)
 
 
 # ---- 4. review_fix ----
@@ -354,24 +382,26 @@ def test_review_fix_no_allowlisted_model_queues_for_retry():
     assert res["reason"].startswith("no_frontier_reviewer")
 
 
-def test_review_fix_empty_allowlist_uses_default_reviewer():
+def test_review_fix_empty_allowlist_never_uses_unpinned_default_reviewer():
+    """No panel and no allowlist: an unpinned Default Reviewer could land on
+    OpenRouter, so review_fix queues instead of calling any model."""
     ns = _engine([], load_config=lambda: {"pr_review_panel_allowlist": []},
-                 _run_reviewer_turn=lambda *a, **k: '{"confidence": 0.9, "verdict": "Approve", "critique": "ok"}',
-                 _parse_reviewer_json=json.loads, _norm_confidence=float,
-                 is_llm_cooldown_error=lambda e: False)
+                 _run_reviewer_turn=_boom)
     res = ns["review_fix"](None, "issue", {"a.py": "x"}, builder_n=0, diff_override="diff")
-    assert res.get("status") != "queue_for_retry"
-    assert res["panel_size"] == 1
+    assert res["status"] == "queue_for_retry"
+    assert res["reason"] == "no_reviewers_configured"
 
 
 def test_review_fix_success_reports_panel_models():
     ns = _engine(_production(),
                  _run_reviewer_turn=lambda *a, **k: '{"confidence": 0.9, "verdict": "Approve", "critique": "ok"}',
-                 _parse_reviewer_json=json.loads, _norm_confidence=float,
+                 _parse_reviewer_json=json.loads, _norm_confidence=float, _confidence_valid=lambda v: True,
                  is_llm_cooldown_error=lambda e: False)
     res = ns["review_fix"](None, "issue", {"a.py": "x"}, builder_n=0, diff_override="diff")
     assert res["panel_size"] == 1 and res["panel_models"] == ["claude-opus-5"]
-    assert res["reviews"][0]["reviewer"] == "Reviewer (copilot/claude-opus-5)"
+    # The LM filter seats come first (flagged), then the cloud reviewer.
+    assert [r.get("filter", False) for r in res["reviews"]] == [True, True, False]
+    assert res["reviews"][-1]["reviewer"] == "Reviewer (copilot/claude-opus-5)"
 
 
 # ---- 5. reviewer naming ----
@@ -428,6 +458,7 @@ def test_a_partial_panel_names_its_failed_reviewers_in_the_comment():
         return '{"confidence": 0.95, "verdict": "Approve", "critique": "ok"}'
     ns = _engine(_production() + [_cand("copilot", "gpt-5.6-sol", tier="frontier")],
                  _run_reviewer_turn=turn, _parse_reviewer_json=json.loads, _norm_confidence=float,
+                 _confidence_valid=lambda v: True,
                  is_llm_cooldown_error=lambda e: False)
     res = ns["review_fix"](None, "issue", {"a.py": "x"}, builder_n=0, diff_override="diff")
     assert res["verdict"] == "Approve"
@@ -435,7 +466,7 @@ def test_a_partial_panel_names_its_failed_reviewers_in_the_comment():
 
     body = "\n".join(_load_pr_review()["_render_panel"](res))
     seats = re.findall(r"\*\*Reviewer \(([^)\s]+)\)\*\*", body)  # local_review._REVIEWER_RE
-    assert set(seats) == {"copilot/claude-opus-5", "copilot/gpt-5.6-sol"}
+    assert set(seats) == {"copilot/claude-opus-5", "copilot/gpt-5.6-sol", "lm/lm:review", "lm/lm:review_deep"}
 
 
 def test_a_panel_that_must_retry_still_names_every_seat_in_the_comment():
@@ -445,13 +476,16 @@ def test_a_panel_that_must_retry_still_names_every_seat_in_the_comment():
     def turn(prompt, system_prompt, cand, *a, **k):
         if cand["model"] == "gpt-5.6-sol":
             return "not json"
+        if cand["provider"] == "lm":
+            return '{"confidence": 0.95, "verdict": "Approve", "critique": "ok"}'
         return '{"confidence": 0.95, "verdict": "Reject", "critique": "bug"}'
     ns = _engine(_production() + [_cand("copilot", "gpt-5.6-sol", tier="frontier")],
                  _run_reviewer_turn=turn, _parse_reviewer_json=json.loads, _norm_confidence=float,
+                 _confidence_valid=lambda v: True,
                  is_llm_cooldown_error=lambda e: False)
     res = ns["review_fix"](None, "issue", {"a.py": "x"}, builder_n=0, diff_override="diff")
     assert res["status"] == "queue_for_retry"
 
     body = "\n".join(_load_pr_review()["_render_panel"](res))
     seats = re.findall(r"\*\*Reviewer \(([^)\s]+)\)\*\*", body)  # local_review._REVIEWER_RE
-    assert set(seats) == {"copilot/claude-opus-5", "copilot/gpt-5.6-sol"}
+    assert set(seats) == {"copilot/claude-opus-5", "copilot/gpt-5.6-sol", "lm/lm:review", "lm/lm:review_deep"}

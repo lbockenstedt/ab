@@ -2734,7 +2734,7 @@ def _call_provider(provider, model, api_key, base_url, messages, tools, effectiv
                                provider_name="openrouter", extra_headers=OPENROUTER_HEADERS, usage_out=usage_out,
                                json_schema=json_schema)
     if _is_lm_pool(p):
-        return _request_lm_pool(model, messages)
+        return _request_lm_pool(model, messages, task_id=task_id)
     if _is_lmstudio(p):
         # LM Studio exposes an OpenAI-compatible API; no auth key required.
         effective_url = _normalize_lmstudio_url(base_url)
@@ -2979,8 +2979,8 @@ def _call_provider_timed(provider, model, api_key, base_url, messages, tools, ef
     # Extract timeout from config, defaulting to 900 seconds if not present
     timeout_s = int(config.get("LLM_TIMEOUT", 900))
     if _is_lm_pool(provider):
-        # CPU workers queue and infer for far longer than a cloud call.
-        timeout_s = max(timeout_s, LM_COMPLETE_TIMEOUT_S + 10)
+        # CPU workers queue (with HUB_PROGRESS keepalives) and infer for far longer than a cloud call.
+        timeout_s = max(timeout_s, LM_COMPLETE_TIMEOUT_S + 3610)
 
     # Fleet rule 1.10: no paid call once today's AI spend gate is closed. This
     # also stops a candidate chain or tool loop that began while it was open.
@@ -3669,8 +3669,10 @@ def _fit_lm_prompt(prompt):
             + raw[-half:].decode("utf-8", errors="ignore"))
 
 
-def _lm_hub_request(task, prompt, response_format=None, request_scope=None):
+def _lm_hub_request(task, prompt, response_format=None, request_scope=None, *,
+                    task_id=None, on_progress=None):
     """Send one LLM_COMPLETE job, distinguishing no hub from an unknown dispatch outcome."""
+    import inspect
     from workers import _get_hub_agent_client
     client = _get_hub_agent_client()
     if not client:
@@ -3678,9 +3680,56 @@ def _lm_hub_request(task, prompt, response_format=None, request_scope=None):
     payload = {"task": task, "prompt": prompt if response_format else _fit_lm_prompt(prompt)}
     if response_format:
         payload["format"] = response_format
+
+    # Detect whether the hub client supports HUB_PROGRESS callbacks + rolling idle timers.
+    req_sync = getattr(client, "request_sync", None)
+    try:
+        supports_progress = callable(req_sync) and "on_progress" in inspect.signature(req_sync).parameters
+    except (TypeError, ValueError):
+        supports_progress = False
+
+    last_logged = [None, None]
+
+    def _handle_progress(info):
+        """Log queue/running transitions and surface them on Mission Control's active task card."""
+        if not isinstance(info, dict):
+            return
+        state = info.get("state") or info.get("queue_state")
+        pos = info.get("position")
+        total = info.get("queued")
+        model_name = info.get("model")
+        if callable(on_progress):
+            on_progress(info)
+        if state == "queued":
+            detail = (f"position {pos}/{total}" if isinstance(pos, int) and isinstance(total, int)
+                      else (f"position {pos}" if isinstance(pos, int) else "waiting"))
+            step = f"Queued on LabManager LLM ({task}, {detail})"
+        elif state == "running":
+            label = model_name if isinstance(model_name, str) and model_name else task
+            step = f"Running on LabManager LLM ({label})"
+        else:
+            return
+        if (state, pos) != (last_logged[0], last_logged[1]):
+            last_logged[0], last_logged[1] = state, pos
+            logger.info("LM pool progress thread=%s task=%s %s", threading.get_ident(), task, step)
+        if task_id:
+            try:
+                from app_state import set_task_step
+                set_task_step(task_id, step)
+            except Exception:  # noqa: BLE001 — UI step updates are best-effort
+                pass
+
+    max_total = LM_COMPLETE_TIMEOUT_S + 3600
     if request_scope:
         import local_requests
-        reply = local_requests.complete(client, payload, request_scope, LM_COMPLETE_TIMEOUT_S)
+        req_kw = {"on_progress": _handle_progress, "max_total_timeout": max_total} if supports_progress else {}
+        reply = local_requests.complete(client, payload, request_scope, LM_COMPLETE_TIMEOUT_S, **req_kw)
+    elif supports_progress:
+        wire_payload = {**payload, "notify_progress": True}
+        reply = client.request_sync(
+            "LLM_COMPLETE", wire_payload, timeout=LM_COMPLETE_TIMEOUT_S, report_failure=True,
+            on_progress=_handle_progress, max_total_timeout=max_total,
+        )
     else:
         reply = client.request_sync("LLM_COMPLETE", payload,
                                     timeout=LM_COMPLETE_TIMEOUT_S, report_failure=True)
@@ -3703,7 +3752,7 @@ def _lm_hub_request(task, prompt, response_format=None, request_scope=None):
     return reply
 
 
-def _request_lm_pool(model, messages):
+def _request_lm_pool(model, messages, *, task_id=None):
     """Run a chat as one prompt-only job on the LM worker pool; ``model`` is the pool task.
 
     Unlike lm_complete, a miss raises, so the picker fails over to the next entry.
@@ -3711,7 +3760,8 @@ def _request_lm_pool(model, messages):
     # Flatten the chat into one prompt: the pool takes text, not messages.
     prompt = "\n\n".join(str(m.get("content") or "") for m in (messages or []) if isinstance(m, dict))
     try:
-        reply = _lm_hub_request(model, prompt)
+        opts = {"task_id": task_id} if task_id else {}
+        reply = _lm_hub_request(model, prompt, **opts)
     except Exception as e:
         raise LmPoolDispatchUnknown("LM pool %s dispatch outcome unknown" % model) from e
     if not isinstance(reply, dict) or reply.get("status") != "SUCCESS":
@@ -3742,7 +3792,7 @@ def lm_pool_only(config):
     return (config or {}).get("lm_pool_only", True) is not False
 
 
-def _lm_try(target, prompt, response_format=None, request_scope=None):
+def _lm_try(target, prompt, response_format=None, request_scope=None, *, task_id=None):
     """One hub attempt: (text, code); text is None on any miss."""
     try:
         options = {}
@@ -3750,6 +3800,8 @@ def _lm_try(target, prompt, response_format=None, request_scope=None):
             options["response_format"] = response_format
         if request_scope:
             options["request_scope"] = request_scope
+        if task_id:
+            options["task_id"] = task_id
         reply = _lm_hub_request(target, prompt, **options)
     except config_store.ProcessedStoreError:
         raise
@@ -3768,7 +3820,7 @@ def _lm_try(target, prompt, response_format=None, request_scope=None):
 
 def lm_complete(lm_task, prompt, system_prompt, config, defer_local=False,
                 *, response_format=None, repo_checkout_path=None, profile="readonly",
-                checkpoint=None, resume_state=None, request_scope=None):
+                checkpoint=None, resume_state=None, request_scope=None, task_id=None):
     """Run a local job, optionally using guarded checkout tools.
 
     The AB task maps through config["lm_llm_tasks"] ({ab_task: lm_task}); the hub
@@ -3794,6 +3846,7 @@ def lm_complete(lm_task, prompt, system_prompt, config, defer_local=False,
         return None
     if response_format not in (None, "json"):
         raise ValueError("Unsupported local completion format")
+    effective_task_id = task_id or (str(request_scope) if request_scope else None)
     # Tools execute only on AB, inside the existing checkout-confined executor.
     if repo_checkout_path and (config or {}).get("LM_REPO_TOOLS", True):
         from local_repo_agent import POOL_TOOL_SYSTEM, run_pool_repo_agent
@@ -3802,7 +3855,8 @@ def lm_complete(lm_task, prompt, system_prompt, config, defer_local=False,
             """Keep every tool turn local and propagate queue/unknown outcomes."""
             return lm_complete(lm_task, serialized, POOL_TOOL_SYSTEM,
                                {**(config or {}), "lm_pool_only": True, "lm_pool_wait_s": 0},
-                               defer_local=True, response_format="json", request_scope=request_scope)
+                               defer_local=True, response_format="json", request_scope=request_scope,
+                               task_id=effective_task_id)
 
         messages = [{"role": "system", "content": system_prompt or ""},
                     {"role": "user", "content": prompt}]
@@ -3821,6 +3875,8 @@ def lm_complete(lm_task, prompt, system_prompt, config, defer_local=False,
             options["response_format"] = response_format
         if request_scope:
             options["request_scope"] = request_scope
+        if effective_task_id:
+            options["task_id"] = effective_task_id
         text, code = _lm_try(target, full, **options)
         if text is not None:
             return text
@@ -3981,7 +4037,7 @@ def call_llm(prompt, system_prompt="You are a helpful AI assistant.", task_id=No
             )
             if text is not None:
                 return text
-        text = lm_complete(lm_task, prompt, system_prompt, config, defer_local=defer_local)
+        text = lm_complete(lm_task, prompt, system_prompt, config, defer_local=defer_local, task_id=task_id)
         if text is not None:
             if isinstance(used_model_out, dict):
                 used_model_out.update(provider="lm", model="lm:" + str(lm_task))
