@@ -208,6 +208,12 @@ def upgrade_registry(config, *, log=None):
         config["model_registry"] = _topped
         changed = True
         log.info("LLM registry: added OpenRouter free Nemotron rules %s.", _added_nemotron)
+    # Add NVIDIA NIM capability rules.
+    _topped, _added_nvidia = model_registry.upgrade_nvidia_model_rules(config["model_registry"])
+    if _added_nvidia:
+        config["model_registry"] = _topped
+        changed = True
+        log.info("LLM registry: added NVIDIA NIM rules %s.", _added_nvidia)
 
     # Add per-model ollama_cloud rules.
     _topped, _added_oc = model_registry.upgrade_ollama_cloud_model_rules(config["model_registry"])

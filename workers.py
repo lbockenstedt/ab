@@ -46,6 +46,7 @@ from main import (
     GOOGLE_BASE_URL,
     OPENAI_BASE_URL,
     OPENROUTER_BASE_URL,
+    NVIDIA_BASE_URL,
     CONFIG_DIR,
     SELF_SCAN_OFFSET_FILE,
     _atomic_write_json,
@@ -230,6 +231,11 @@ def _probe_endpoint_online(provider, api_key, model, base_url, label="endpoint")
             resp = requests.get(url, headers=headers, timeout=10)
         elif p == "openrouter":
             base = (base_url or OPENROUTER_BASE_URL).rstrip("/")
+            url = f"{base}/models"
+            headers = {"Authorization": f"Bearer {api_key}"}
+            resp = requests.get(url, headers=headers, timeout=10)
+        elif p == "nvidia":
+            base = (base_url or NVIDIA_BASE_URL).rstrip("/")
             url = f"{base}/models"
             headers = {"Authorization": f"Bearer {api_key}"}
             resp = requests.get(url, headers=headers, timeout=10)
@@ -2649,6 +2655,18 @@ def _fetch_models_for_provider(provider, api_key, base_url):
             models = [m for m in models if m.get("name") != "openrouter/free"]
             models.insert(0, {"name": "openrouter/free",
                               "details": "Free Models Router — random available :free model"})
+        elif p == "nvidia":
+            # NVIDIA NIM serves vendor-prefixed ids (nvidia/..., mistralai/...,
+            # moonshotai/...) — do not filter to OpenAI's gpt/o1/o3/o4 substrings.
+            base = (base_url or NVIDIA_BASE_URL).rstrip("/")
+            headers = {"Authorization": f"Bearer {api_key}"}
+            attempted = f"{base}/models"
+            resp = requests.get(attempted, headers=headers, timeout=10)
+            resp.raise_for_status()
+            for m in resp.json().get("data", []):
+                mid = m.get("id", "")
+                if mid:
+                    models.append({"name": mid, "details": (m.get("owned_by") or "")})
         else:  # openai (and openai-compatible)
             base = (base_url or OPENAI_BASE_URL).rstrip("/")
             headers = {"Authorization": f"Bearer {api_key}"}
