@@ -71,10 +71,12 @@ def _load_llm_free_helpers(candidates, try_fn, lm_fn=None):
         "llm_client.py",
         {"openrouter_free_first_enabled", "_is_openrouter_free_model",
          "_openrouter_free_cooldown_s", "_openrouter_free_sort_key",
+         "_openrouter_free_max_attempts", "_is_openrouter_account_402",
          "openrouter_free_candidates", "try_openrouter_free", "call_llm"},
         {"_OPENROUTER_FREE_COOLDOWN_SECONDS",
          "_OPENROUTER_FREE_MIN_COOLDOWN_SECONDS",
-         "_OPENROUTER_FREE_MAX_COOLDOWN_SECONDS"},
+         "_OPENROUTER_FREE_MAX_COOLDOWN_SECONDS",
+         "_OPENROUTER_FREE_MAX_ATTEMPTS"},
     )
     import model_selection
     ns = {
@@ -165,14 +167,16 @@ def _load_review_ladder(cands, policy_path):
     code = _extract_funcs(
         "fix_engine.py",
         {"_model_allowed", "_review_policy", "_csv_models", "_resolve_builder",
-         "_review_ladder", "_lm_review_filters", "_build_critique_reviews",
-         "_ladder_result", "_run_review_filters", "_run_review_ladder",
-         "_frontier_rework_local"},
+         "_review_ladder", "_lm_review_filters", "_review_filter_tier",
+         "_build_critique_reviews", "_ladder_result", "_run_review_filters",
+         "_run_review_ladder", "_frontier_rework_local"},
         {"MODEL_POLICY_FILE", "_REVIEW_PASS_FLOOR", "_LM_REVIEW_PASSES"},
     )
     llm_code = _extract_funcs(
         "llm_client.py",
-        {"openrouter_free_first_enabled", "_is_openrouter_free_model", "_openrouter_free_sort_key"},
+        {"openrouter_free_first_enabled", "_is_openrouter_free_model",
+         "_openrouter_free_sort_key", "_openrouter_free_max_attempts"},
+        {"_OPENROUTER_FREE_MAX_ATTEMPTS"},
     )
     llm_ns = {"model_registry": model_registry}
     exec(llm_code, llm_ns)
@@ -184,6 +188,7 @@ def _load_review_ladder(cands, policy_path):
             openrouter_free_first_enabled=llm_ns["openrouter_free_first_enabled"],
             _is_openrouter_free_model=llm_ns["_is_openrouter_free_model"],
             _openrouter_free_sort_key=llm_ns["_openrouter_free_sort_key"],
+            _openrouter_free_max_attempts=llm_ns["_openrouter_free_max_attempts"],
         ),
         "__file__": os.path.abspath("fix_engine.py"),
     }
@@ -369,3 +374,108 @@ def test_try_candidate_openrouter_free_credit_and_429_cool_model_only():
     assert res2 is None and err2 == "rate_limited"
     assert 290 <= ns["_cb_remaining"](ns["_MODEL_RATE_CB"], free_cand["key"]) <= 305
     assert ns["_cb_remaining"](ns["_ENDPOINT_CREDIT_CB"], ns["_endpoint_key"]("openrouter", "")) == 0
+
+    # Account-wide HTTP 402 trips a short endpoint credit CB instead of cooling only one model.
+    ns["_MODEL_RATE_CB"].clear()
+    ns["_ENDPOINT_CREDIT_CB"].clear()
+    ns["_test_calls"]["raise_exc"] = lambda p, m: ns["LLMCreditExhausted"]("HTTP 402 Insufficient credits")
+    res3, err3 = ns["_try_candidate"](free_cand, [], None, False, None, {})
+    assert res3 is None and err3 == "credit_exhausted"
+    assert 290 <= ns["_cb_remaining"](ns["_ENDPOINT_CREDIT_CB"], ns["_endpoint_key"]("openrouter", "")) <= 305
+    assert ns["_cb_remaining"](ns["_MODEL_RATE_CB"], free_cand["key"]) == 0
+
+    # A bare '402' inside an unrelated request ID does NOT trip the endpoint credit CB.
+    ns["_MODEL_RATE_CB"].clear()
+    ns["_ENDPOINT_CREDIT_CB"].clear()
+    ns["_test_calls"]["raise_exc"] = lambda p, m: ns["LLMCreditExhausted"]("free quota exceeded (req-40299)")
+    res4, err4 = ns["_try_candidate"](free_cand, [], None, False, None, {})
+    assert res4 is None and err4 == "rate_limited"
+    assert ns["_cb_remaining"](ns["_ENDPOINT_CREDIT_CB"], ns["_endpoint_key"]("openrouter", "")) == 0
+    assert ns["_cb_remaining"](ns["_MODEL_RATE_CB"], free_cand["key"]) > 0
+
+
+def test_openrouter_free_rotation_cap_and_402_short_circuit():
+    """Rotation stops at openrouter_free_max_attempts and short-circuits immediately on account 402."""
+    cands = [
+        {"provider": "openrouter", "model": f"vendor/model-{i}:free",
+         "key": ("openrouter", "", f"vendor/model-{i}:free"),
+         "available": True, "caps": {"cost_tier": "free", "capability_rank": 80 - i}}
+        for i in range(8)
+    ]
+    tried = []
+    lm_calls = []
+
+    ns = _load_llm_free_helpers(
+        cands,
+        lambda cand, *a, **k: (tried.append(cand["model"]), (None, "rate_limited"))[1],
+        lm_fn=lambda task, *a, **k: (lm_calls.append(task), "LM_OK")[1],
+    )
+    out = ns["call_llm"]("prompt", lm_task="scout", config={"openrouter_free_max_attempts": 3})
+    assert out == "LM_OK"
+    assert len(tried) == 3
+    assert lm_calls == ["scout"]
+
+    # Account-wide credit_exhausted (HTTP 402) breaks on the very first candidate.
+    tried.clear()
+    lm_calls.clear()
+    ns_402 = _load_llm_free_helpers(
+        cands,
+        lambda cand, *a, **k: (tried.append(cand["model"]), (None, "credit_exhausted"))[1],
+        lm_fn=lambda task, *a, **k: (lm_calls.append(task), "LM_OK")[1],
+    )
+    out2 = ns_402["call_llm"]("prompt", lm_task="scout", config={})
+    assert out2 == "LM_OK"
+    assert len(tried) == 1
+    assert lm_calls == ["scout"]
+
+
+def test_review_filters_omit_private_keys_and_suppress_failed_noise_on_fallback(tmp_path):
+    """Filter candidate dicts carry no private _review_filter_tier key, and LM fallback suppresses :free noise."""
+    policy = tmp_path / "model-policy.json"
+    policy.write_text(json.dumps({
+        "review": {
+            "ladder": [],
+            "pass_confidence": 0.9,
+            "frontier": {"anthropic_author": "gpt-5.6-sol", "other_author": "claude-opus-5.5"},
+        }
+    }), encoding="utf-8")
+    cands = [
+        {"provider": "openrouter", "model": f"nvidia/nemotron-{i}:free",
+         "key": ("openrouter", "", f"nvidia/nemotron-{i}:free"),
+         "available": True, "caps": {"cost_tier": "free", "capability_rank": 88 - i}}
+        for i in range(6)
+    ] + [
+        {"provider": "copilot", "model": "gpt-5.6-sol",
+         "key": ("copilot", "", "gpt-5.6-sol"), "available": True},
+    ]
+    ns = _load_review_ladder(cands, policy)
+    ladder = ns["_review_ladder"]({"openrouter_free_max_attempts": 2})
+    assert all("_review_filter_tier" not in c for c in ladder["filters"])
+    assert [c["model"] for c in ladder["filters"]] == [
+        "nvidia/nemotron-0:free",
+        "nvidia/nemotron-1:free",
+        "lm:review",
+        "lm:review_deep",
+    ]
+    seats = [{"name": c["model"], "candidate": c} for c in ladder["filters"] + [ladder["frontier"]]]
+
+    # When both OpenRouter :free seats are cooling down and LM fallback approves, failed_reviewers is clean.
+    def review_or_cooling(r):
+        if r["candidate"].get("provider") == "openrouter":
+            return None, r["name"]
+        return {"reviewer": r["name"], "verdict": "Approve", "confidence": 0.95, "critique": "ok"}, None
+
+    res = ns["_run_review_ladder"](seats, review_or_cooling, 0.9)
+    assert res["verdict"] == "Approve"
+    assert res["failed_reviewers"] == []
+
+    # When ALL free and LM filter seats fail, failed_reviewers still reports the failures.
+    def review_all_fail(r):
+        if r["candidate"].get("model") == "gpt-5.6-sol":
+            return {"reviewer": r["name"], "verdict": "Approve", "confidence": 0.95, "critique": "ok"}, None
+        return None, r["name"]
+
+    res_all_fail = ns["_run_review_ladder"](seats, review_all_fail, 0.9)
+    assert res_all_fail["verdict"] == "Approve"
+    assert "nvidia/nemotron-0:free" in res_all_fail["failed_reviewers"]
+    assert "lm:review" in res_all_fail["failed_reviewers"]

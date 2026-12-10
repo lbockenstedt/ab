@@ -612,3 +612,20 @@ def test_fix_one_pr_free_only_loop_terminates_cleanly():
     ok, _msg = h.run()
     assert ok is False
     assert len(h.error_contexts) == 3
+
+
+def test_fix_one_pr_unscored_failures_do_not_consume_cloud_attempts():
+    """Unranked parse reasons increment unscored_errors separately without spending paid cloud turns."""
+    h = Harness(
+        parse_results=[
+            (False, "unranked_transient_reason", []),
+            (False, "no_edits", []),
+            (False, "no_edits", []),
+            (True, None, []),
+        ],
+        reviews=[APPROVE],
+        max_attempts=3,
+    )
+    ok, _msg = h.run()
+    assert ok is True
+    assert len(h.error_contexts) == 4
