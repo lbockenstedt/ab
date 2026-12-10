@@ -907,6 +907,7 @@ def test_issue_partial_fix_retries_without_review(monkeypatch):
 
 def test_issue_invalid_json_retry_receives_safe_decoder_location(monkeypatch):
     """A malformed response gives the next attempt a useful parser location."""
+    import main  # noqa: F401 - load before llm_client to avoid the circular import
     import llm_client
     records = {"o/r:1": {"status": "failed", "auto_retries": 0}}
     feedback = []
