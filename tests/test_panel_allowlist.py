@@ -23,6 +23,7 @@ _PANEL_NAMES = {
     "_has_verdict_key", "_canon_verdict_keys", "_balanced_brace_span",
     "_is_local_provider", "_cloud_frontier_fallback", "_progress",
     "_resolve_builder", "_review_ladder", "_review_policy", "_csv_models", "_lm_review_filters",
+    "_review_filter_tier",
     "_build_critique_reviews", "_ladder_result", "_run_review_filters", "_run_review_ladder",
 }
 _PANEL_ASSIGNS = {
@@ -108,12 +109,16 @@ class _FakeLlm:
         return (provider, base_url, model)
 
     def __getattr__(self, name):
-        if name in ("openrouter_free_first_enabled", "_is_openrouter_free_model", "_openrouter_free_sort_key"):
+        if name in ("openrouter_free_first_enabled", "_is_openrouter_free_model",
+                    "_openrouter_free_sort_key", "_openrouter_free_max_attempts"):
             src = open("llm_client.py", encoding="utf-8").read()
             segs = [
                 ast.get_source_segment(src, node)
                 for node in ast.parse(src).body
-                if isinstance(node, ast.FunctionDef) and node.name == name
+                if (isinstance(node, ast.FunctionDef) and node.name == name)
+                or (isinstance(node, ast.Assign) and any(
+                    getattr(t, "id", None) == "_OPENROUTER_FREE_MAX_ATTEMPTS" for t in node.targets
+                ))
             ]
             ns = {"model_registry": __import__("model_registry")}
             exec("\n\n".join(segs), ns)

@@ -337,7 +337,7 @@ def _scan_twice(record, label):
     ns = dict(vars(workers), state={}, logger=logger,
               main=N(get_monitored_repos=lambda config: ["o/r"],
                      reclassify_ops_alerts=lambda repo: None,
-                     process_single_issue=lambda *args: dispatched.append(args)),
+                     process_single_issue=lambda *args, **kwargs: dispatched.append((args, kwargs))),
               update_task_state=Mock(),
               _schedule_check=lambda config: {"allowed": True, "reason": "allowed"},
               _any_provider_available=available, _retry_failed_issue=lambda *args: True,
@@ -368,6 +368,14 @@ def test_scanner_preserves_publication_and_human_holds_in_every_auto_fix_tier(re
     """Human/publication holds skip every tier; retries and triaged work stay eligible."""
     dispatched, provider_checks = _scan_twice(record, label)
     assert len(dispatched) == provider_checks == expected
+
+
+def test_scanner_resets_cloud_attempts_on_scheduled_failed_retry_and_preserves_otherwise():
+    """Scheduled failed retries get preserve_cloud_attempts=False; non-retrying dispatches keep True."""
+    failed_dispatched, _ = _scan_twice({"status": "failed"}, "bug")
+    assert failed_dispatched and all(kw == {"preserve_cloud_attempts": False} for _, kw in failed_dispatched)
+    triaged_dispatched, _ = _scan_twice({"status": "triaged"}, "bug")
+    assert triaged_dispatched and all(kw == {"preserve_cloud_attempts": True} for _, kw in triaged_dispatched)
 
 
 def test_failed_issue_closure_does_not_dispatch_another_model_on_later_scans():
