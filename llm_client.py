@@ -983,11 +983,31 @@ _RATELIMIT_COOLDOWN_SECONDS = 600  # 10 minutes for sustained 429 storms
 _OPENROUTER_FREE_COOLDOWN_SECONDS = 300      # 5 minutes default for exhausted OpenRouter :free model
 _OPENROUTER_FREE_MIN_COOLDOWN_SECONDS = 60   # 1 minute floor
 _OPENROUTER_FREE_MAX_COOLDOWN_SECONDS = 900  # 15 minute cap so AB retries OpenRouter :free promptly
+_OPENROUTER_FREE_MAX_ATTEMPTS = 4            # cap :free rotation per call before LM-worker fallback
 
 
 def openrouter_free_first_enabled(config):
     """True unless the operator explicitly disabled OpenRouter :free-first routing."""
     return bool((config or {}).get("openrouter_free_first", True))
+
+
+def _openrouter_free_max_attempts(config):
+    """Maximum OpenRouter :free candidates tried per call before falling back to LM workers."""
+    try:
+        return max(1, int((config or {}).get("openrouter_free_max_attempts", _OPENROUTER_FREE_MAX_ATTEMPTS)))
+    except (TypeError, ValueError):
+        return _OPENROUTER_FREE_MAX_ATTEMPTS
+
+
+def _is_openrouter_account_402(ce):
+    """True when an OpenRouter LLMCreditExhausted signals an account-wide HTTP 402."""
+    if getattr(ce, "status_code", None) == 402:
+        return True
+    msg = str(ce or "").lower()
+    return (bool(re.search(r"\bhttp\s*402\b", msg))
+            or "payment required" in msg
+            or "negative balance" in msg
+            or "insufficient credits" in msg)
 
 
 def _is_openrouter_free_model(provider, model, caps=None):
@@ -3339,6 +3359,11 @@ def _try_candidate(candidate, messages, tools, effective_stream, task_id, config
         except LLMCreditExhausted as ce:
             if _is_openrouter_free_model(provider, model, candidate.get("caps")):
                 cd_s = _openrouter_free_cooldown_s(str(ce))
+                if _is_openrouter_account_402(ce):
+                    _cb_trip(_ENDPOINT_CREDIT_CB, _endpoint_key(provider, base_url),
+                             f"OpenRouter account 402: {str(ce)[:120]}",
+                             cd_s, "credit", provider)
+                    return None, "credit_exhausted"
                 _cb_trip(_MODEL_RATE_CB, mk, f"Free-model quota: {str(ce)[:120]}",
                          cd_s, "rate_limit", provider)
                 return None, "rate_limited"
@@ -3866,10 +3891,10 @@ def try_openrouter_free(prompt, system_prompt, config, *, messages=None, tools=N
     # Honor the operator's opt-out knob before touching external free providers.
     if not openrouter_free_first_enabled(config):
         return None
-    # Enumerate available OpenRouter :free candidates ordered Nemotron-first.
+    # Enumerate available OpenRouter :free candidates ordered Nemotron-first, capped per call.
     cands = openrouter_free_candidates(
         config, exclude_models=exclude_models, requirements=requirements,
-    )
+    )[:_openrouter_free_max_attempts(config)]
     if not cands:
         return None
     # Build chat messages when callers supply plain system/user prompts.
@@ -3895,9 +3920,13 @@ def try_openrouter_free(prompt, system_prompt, config, *, messages=None, tools=N
                     cost_tier="free",
                 )
             return res
-        # Record the failed candidate key and continue to the next :free option.
+        # Record the failed candidate key and short-circuit on account-wide 402.
         if isinstance(used_model_out, dict):
             used_model_out.setdefault("failed_keys", []).append(c["key"])
+        if err == "credit_exhausted":
+            logger.info("OpenRouter account-level credit error on %s; falling back to LM workers.",
+                        c.get("model"))
+            break
         logger.info("OpenRouter free candidate %s unavailable (%s); rotating.",
                     c.get("model"), str(err)[:120])
     return None
