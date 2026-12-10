@@ -287,6 +287,41 @@ DEFAULT_MODEL_RULES = [
      "supports_tools": True, "native_agentic_tools": False, "supports_mutating_agent": False,
      "supports_structured_output": False, "supports_batch": False, "supports_streaming": True,
      "speed_tier": "standard", "enabled": True, "notes": "less specific than openrouter-free's *:free pattern"},
+    {"id": "nvidia-nemotron-ultra", "provider": "nvidia", "match": "*nemotron*ultra*",
+     "label": "NVIDIA NIM Nemotron Ultra",
+     "cost_tier": "cheap", "max_complexity": "large", "context_window": 131072,
+     "supports_tools": True, "native_agentic_tools": False, "supports_mutating_agent": False,
+     "supports_structured_output": False, "supports_batch": False, "supports_streaming": True,
+     "capability_rank": 88, "speed_tier": "standard", "enabled": True,
+     "notes": "NVIDIA NIM flagship Nemotron Ultra tier."},
+    {"id": "nvidia-nemotron-lightning", "provider": "nvidia", "match": "*nemotron*lightning*",
+     "label": "NVIDIA NIM Nemotron Lightning",
+     "cost_tier": "cheap", "max_complexity": "large", "context_window": 131072,
+     "supports_tools": True, "native_agentic_tools": False, "supports_mutating_agent": False,
+     "supports_structured_output": False, "supports_batch": False, "supports_streaming": True,
+     "capability_rank": 82, "speed_tier": "fast", "enabled": True,
+     "notes": "Fast high-capability NVIDIA NIM Nemotron Lightning tier."},
+    {"id": "nvidia-nemotron-super", "provider": "nvidia", "match": "*nemotron*super*",
+     "label": "NVIDIA NIM Nemotron Super",
+     "cost_tier": "cheap", "max_complexity": "large", "context_window": 131072,
+     "supports_tools": True, "native_agentic_tools": False, "supports_mutating_agent": False,
+     "supports_structured_output": False, "supports_batch": False, "supports_streaming": True,
+     "capability_rank": 80, "speed_tier": "standard", "enabled": True,
+     "notes": "Capable NVIDIA NIM Nemotron Super tier."},
+    {"id": "nvidia-nemotron-nano", "provider": "nvidia", "match": "*nemotron*nano*",
+     "label": "NVIDIA NIM Nemotron Nano",
+     "cost_tier": "cheap", "max_complexity": "medium", "context_window": 131072,
+     "supports_tools": True, "native_agentic_tools": False, "supports_mutating_agent": False,
+     "supports_structured_output": False, "supports_batch": False, "supports_streaming": True,
+     "capability_rank": 65, "speed_tier": "fast", "enabled": True,
+     "notes": "Fast medium-tier NVIDIA NIM Nemotron Nano model."},
+    {"id": "nvidia-default", "provider": "nvidia", "match": "*",
+     "label": "NVIDIA NIM",
+     "cost_tier": "cheap", "max_complexity": "medium", "context_window": 32768,
+     "supports_tools": True, "native_agentic_tools": False, "supports_mutating_agent": False,
+     "supports_structured_output": False, "supports_batch": False, "supports_streaming": True,
+     "speed_tier": "standard", "enabled": True,
+     "notes": "Fallback NVIDIA NIM rule (cheap, matching ollama_cloud/groq; operators on a free trial can override cost_tier in Settings -> Model Registry)."},
     {"id": "groq", "provider": "groq", "match": "*", "label": "Groq",
      "cost_tier": "cheap", "max_complexity": "medium", "context_window": 32768,
      "supports_tools": True, "native_agentic_tools": False, "supports_mutating_agent": False,
@@ -1007,6 +1042,45 @@ def upgrade_openrouter_nemotron_free_rules(rules):
     # Append each missing shipped Nemotron :free rule without mutating operator entries.
     added = []
     for rid in _OPENROUTER_NEMOTRON_FREE_RULE_IDS:
+        default = next((d for d in DEFAULT_MODEL_RULES if d.get("id") == rid), None)
+        if default is None or rid in existing_ids:
+            continue
+        pair = ((default.get("provider") or "").lower().strip(),
+                (default.get("match") or "").lower().strip())
+        if pair in existing_pairs:
+            continue
+        rules.append(dict(default))
+        existing_ids.add(rid)
+        existing_pairs.add(pair)
+        added.append(rid)
+    return rules, added
+
+
+_NVIDIA_MODEL_RULE_IDS = (
+    "nvidia-nemotron-ultra",
+    "nvidia-nemotron-lightning",
+    "nvidia-nemotron-super",
+    "nvidia-nemotron-nano",
+    "nvidia-default",
+)
+
+
+def upgrade_nvidia_model_rules(rules):
+    """Return (new_rules, added_ids): a COPY of `rules` with NVIDIA NIM capability
+    rules appended when missing.
+
+    Append-only and idempotent: skips any rule whose id or exact (provider, match)
+    pair is already present so operator overrides are preserved."""
+    # Copy existing rules and index present ids and (provider, match) pairs.
+    rules = list(rules or [])
+    existing_ids = {r.get("id") for r in rules if isinstance(r, dict)}
+    existing_pairs = {
+        ((r.get("provider") or "").lower().strip(), (r.get("match") or "").lower().strip())
+        for r in rules if isinstance(r, dict)
+    }
+    # Append each missing shipped NVIDIA NIM rule without mutating operator entries.
+    added = []
+    for rid in _NVIDIA_MODEL_RULE_IDS:
         default = next((d for d in DEFAULT_MODEL_RULES if d.get("id") == rid), None)
         if default is None or rid in existing_ids:
             continue
