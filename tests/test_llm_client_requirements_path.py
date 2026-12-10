@@ -33,6 +33,7 @@ def _load_ns():
         "_model_key", "get_llm_perf_snapshot", "_get_llm_perf_store",
         "_provider_configured", "_provider_is_nokey", "_is_ollama", "_is_ollama_cloud", "_is_lmstudio", "_is_lm_pool",
         "_is_openrouter_free_model", "_openrouter_free_cooldown_s", "openrouter_free_first_enabled",
+        "_openrouter_free_max_attempts", "_is_openrouter_account_402",
         "_routed_model_dead", "_get_category_semaphore",
         # per-entry health (lm#452/#469/#444: a hard-failing entry must be
         # EXCLUDED from the picker's pool, not just visible in Settings —
@@ -51,7 +52,7 @@ def _load_ns():
         "_CATEGORY_SEMAPHORES", "_CATEGORY_SEM_LOCK",
         "_CREDIT_COOLDOWN_SECONDS", "_RATELIMIT_COOLDOWN_SECONDS",
         "_OPENROUTER_FREE_COOLDOWN_SECONDS", "_OPENROUTER_FREE_MIN_COOLDOWN_SECONDS",
-        "_OPENROUTER_FREE_MAX_COOLDOWN_SECONDS",
+        "_OPENROUTER_FREE_MAX_COOLDOWN_SECONDS", "_OPENROUTER_FREE_MAX_ATTEMPTS",
         "_ROUTED_404", "_ROUTED_404_LOCK",
         "OLLAMA_CLOUD_PROVIDER", "OLLAMA_CLOUD_BASE_URL",
         "_ENTRY_HEALTH_LOCK", "_ENTRY_HEALTH", "_ENTRY_UNHEALTHY_THRESHOLD",

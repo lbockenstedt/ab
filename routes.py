@@ -5139,7 +5139,7 @@ def _resolve_issue_claimed(issue_id):
 @router.post("/update_now")
 async def update_now():
     """Check for an AppBuilder update now."""
-    updated, msg = await asyncio.to_thread(check_for_updates)
+    updated, msg = await asyncio.to_thread(check_for_updates, manual=True)
     logger.info(f"Manual update check: {msg}")
     # restarting: an update was applied and the restart is scheduled; the WebUI shows its splash.
     return {"status": "success", "message": msg, "restarting": bool(updated)}

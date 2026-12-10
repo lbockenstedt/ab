@@ -80,6 +80,7 @@ from app_state import (ReviewPersistenceError, update_task_state, set_task_step,
 import feature_boundary
 import feature_allowlist
 import fix_failures
+import fix_update_guard
 import pr_panel_receipts
 from branch_policy import AUTO_BRANCH_PREFIXES_BY_KIND, DEFAULT_AUTO_PREFIXES, DEFAULT_PROTECTED, is_release_locked, parse_names
 from pr_actions import approve_pr, merge_pr
@@ -2729,6 +2730,9 @@ def fix_pr_description(repo_full_name, number, config=None, used_model_out=None)
         _release_issue(lock_id)
 
 
+fix_pr_description = fix_update_guard.track(fix_pr_description)
+
+
 def _fix_pr_description_locked(repo_full_name, number, config=None, used_model_out=None):
     """Repair a PR's DESCRIPTION when that is what the panel is objecting to.
 
@@ -3226,13 +3230,14 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
             # ceiling applies to paid cloud turns only.
             attempt = 0
             cloud_attempts = 0
+            unscored_errors = 0
             last_stage = None  # ladder stage that rejected the last fix (fix_engine._ladder_result)
             from fix_progress import FixProgress, is_free_provider
             progress = FixProgress([repo_full_name, number, head_sha, fix_body])
 
             def _record_and_is_last(kind, detail):
-                """Record failure, charge cloud_attempts only for paid/unscored calls, and check if loop must stop."""
-                nonlocal cloud_attempts
+                """Record failure, charge cloud_attempts only for paid calls, bound unscored separately."""
+                nonlocal cloud_attempts, unscored_errors
                 prov = used_model_out.get("provider")
                 mod = used_model_out.get("model")
                 tier = used_model_out.get("cost_tier")
@@ -3240,11 +3245,17 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
                 recorded = progress.record(
                     {"kind": kind, "detail": detail}, prov or "cloud", model=mod, cost_tier=tier,
                 )
-                if not recorded or not is_free:
+                if not recorded:
+                    unscored_errors += 1
+                elif not is_free:
                     cloud_attempts += 1
+                if unscored_errors >= max_attempts:
+                    return True
                 return not progress.can_continue(config, cloud_attempts, max_attempts)
 
             while True:
+                if unscored_errors >= max_attempts:
+                    break
                 if not progress.can_continue(config, cloud_attempts, max_attempts):
                     break
                 attempt += 1
@@ -3551,6 +3562,9 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
         finally:
             _release_issue(lock_id)
 
+
+# Track the entire fix, including its marker and publication cleanup.
+fix_one_pr = fix_update_guard.track(fix_one_pr)
 
 # Held while a scan reviews PRs, so the hourly scan_open_prs and the promotion
 # fast lane (scan_promotion_prs) never review the same PR at the same time.

@@ -18,6 +18,7 @@ import feature_allowlist
 import feature_boundary
 import fleet_guardrails
 import fix_failures
+import fix_update_guard
 import perf_auditor
 import pr_concierge
 import review_progress
@@ -1212,6 +1213,10 @@ def auto_remediate_pr(
     finally:
         with _remediating_lock:
             _remediating.discard(key)
+
+
+# Keep the outer remediation reservation through its final outcome bookkeeping.
+auto_remediate_pr = fix_update_guard.track(auto_remediate_pr)
 
 
 def _remediate(gh, repo, pr, config, fix_fn, deficit, rework):
