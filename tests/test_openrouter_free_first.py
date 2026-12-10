@@ -428,3 +428,55 @@ def test_coding_route_still_tries_openrouter_free_first():
     ns = _load_llm_free_helpers(cands, try_ok, lm_fn=lambda task, *a, **k: "LM:" + task)
     assert ns["call_llm"]("fix it", lm_task="coding", config={}) == "REPLY:nvidia/nemotron-3-ultra-550b-a55b:free"
     assert tried == ["nvidia/nemotron-3-ultra-550b-a55b:free"]
+
+
+def test_try_openrouter_free_receives_fix_schema_in_local_first_path(tmp_path):
+    """apply_ai_fix's local_first branch passes json_schema=_FIX_GENERATION_JSON_SCHEMA
+    to _try_or_free (the extracted try_openrouter_free).
+
+    This is a regression guard: the _try_or_free call was added to fix_engine.py's
+    local_first branch but must forward the same json_schema that the ordinary
+    call_llm path sends (ab#263). The test exercises apply_ai_fix directly via
+    the shared extraction harness from test_apply_ai_fix_escalation_passthrough,
+    intercepts the llm_client.try_openrouter_free call, and asserts the exact
+    _FIX_GENERATION_JSON_SCHEMA object is passed.
+    """
+    import test_apply_ai_fix_escalation_passthrough as harness
+
+    # Arbitrary unique sentinel: we only assert identity with what apply_ai_fix
+    # forwards, never a copied schema.
+    _FIX_GENERATION_JSON_SCHEMA = object()
+
+    captured = []
+
+    class _FreeFirstStub(harness._LlmClientStub):
+        DEFAULT_LM_TASKS = {"fix": "fix"}
+
+        @staticmethod
+        def openrouter_free_first_enabled(_config):
+            return True
+
+        @staticmethod
+        def try_openrouter_free(*a, json_schema=None, **k):
+            captured.append(json_schema)
+            return None  # fall through to call_llm
+
+        @staticmethod
+        def _model_key(provider, url, model):
+            return (provider, url, model)
+
+    def _call_llm_stub(*a, **k):
+        return "LM_REPLY"
+
+    # Extract apply_ai_fix via the shared harness and inject the sentinel schema.
+    apply_ai_fix = harness._load_apply_ai_fix(_call_llm_stub, _FreeFirstStub)
+    apply_ai_fix.__globals__["_FIX_GENERATION_JSON_SCHEMA"] = _FIX_GENERATION_JSON_SCHEMA
+
+    # Call apply_ai_fix with local_first=True to trigger the local_first branch.
+    apply_ai_fix(str(tmp_path), "fix the bug", local_first=True, cloud_ok=True)
+
+    # The _try_or_free call must have received the fix-generation schema.
+    assert len(captured) >= 1, "try_openrouter_free was not called in local_first branch"
+    assert captured[0] is _FIX_GENERATION_JSON_SCHEMA, (
+        f"Expected _FIX_GENERATION_JSON_SCHEMA but got {captured[0]}"
+    )

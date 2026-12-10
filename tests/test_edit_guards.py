@@ -88,6 +88,22 @@ def test_fix_failure_log_records_model_repeat_and_drops_secret_lines(tmp_path, m
     assert len((tmp_path / "fix_failures.jsonl").read_text().splitlines()) == 2
 
 
+def test_json_failure_log_records_only_safe_parser_metadata(tmp_path, monkeypatch):
+    """The failure record contains the parser location, never the malformed response."""
+    import json
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("LOG_FILE_PATH", str(tmp_path / "ab.log"))
+    feedback = {}
+    raw = '{"note":"private_generated_text","broken": }'
+    fix_engine.parse_and_apply(raw, str(tmp_path), feedback_out=feedback)
+    fix_engine._log_fix_failure({}, "o/r:1", 1, 3, "invalid_json", "test",
+                                feedback, {}, "", {})
+    record = json.loads((tmp_path / "fix_failures.jsonl").read_text())
+    assert record["json_error"] == feedback["last_json_error"]
+    assert record["json_error"]["category"] == "expecting_value"
+    assert "private_generated_text" not in json.dumps(record)
+
+
 def test_fix_failure_log_concurrent_writes_across_rotation_keep_every_record(tmp_path, monkeypatch):
     """Threads writing around the 2 MB rotation point lose no record."""
     import json
