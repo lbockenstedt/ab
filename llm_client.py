@@ -67,6 +67,11 @@ OPENROUTER_HEADERS = {
     "HTTP-Referer": "https://github.com/lbockenstedt/ab",
     "X-Title": "AppBuilder",
 }
+# NVIDIA NIM: OpenAI-compatible hosted endpoint serving vendor-prefixed model
+# ids (e.g. "nvidia/nemotron-3-ultra-550b-a55b", "mistralai/mistral-large-4-1t-a52b"),
+# so it needs its own model-listing branch (without OpenAI's gpt/o1/o3/o4 filter)
+# and its own circuit-breaker / credit-exhaustion bucket.
+NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
 # LM Studio's default local server.
 LMSTUDIO_BASE_URL = "http://localhost:1234/v1"  # LM Studio local OpenAI-compatible server
 LMSTUDIO_DEFAULT_PORT = 1234
@@ -928,7 +933,7 @@ def _is_credit_exhaustion(status_code, body_text, provider):
     err_msg = (err.get("message") or "").lower()
 
     # OpenAI-compatible providers: error codes, types or message phrases.
-    if p in ("openai", "ollama", "openrouter"):
+    if p in ("openai", "ollama", "openrouter", "nvidia"):
         if err.get("code") in {"insufficient_quota", "billing_hard_limit_reached"}:
             return True
         if err.get("type") in {"insufficient_quota", "billing_not_active"}:
@@ -2733,6 +2738,10 @@ def _call_provider(provider, model, api_key, base_url, messages, tools, effectiv
         return _request_openai(model, api_key, effective_url, messages, tools, effective_stream, task_id, config,
                                provider_name="openrouter", extra_headers=OPENROUTER_HEADERS, usage_out=usage_out,
                                json_schema=json_schema)
+    if p == "nvidia":
+        effective_url = base_url or NVIDIA_BASE_URL
+        return _request_openai(model, api_key, effective_url, messages, tools, effective_stream, task_id, config,
+                               provider_name="nvidia", usage_out=usage_out, json_schema=json_schema)
     if _is_lm_pool(p):
         return _request_lm_pool(model, messages, task_id=task_id)
     if _is_lmstudio(p):
