@@ -202,6 +202,44 @@ def status(scope):
     return reconcile(scope, _get_hub_agent_client())
 
 
+def unresolved_fix_status():
+    """Check at most one unresolved fix receipt; unknown or unreadable fails closed.
+
+    Called while fix admissions are reserved, so no fix can create a receipt
+    between this snapshot and the update. Ordinary PR-review receipts are not
+    fixes. Cache a confirmed result, as reconcile does, for the next check.
+    """
+    with _LOCK:
+        rows = _read()
+    unresolved = [(key, row) for key, row in rows.items()
+                  if "result" not in row and (
+                      re.fullmatch(r"[^:/]+/[^:]+:\d+", row["scope"])
+                      or re.fullmatch(r"pr-fix:[^:]+#[0-9]+", row["scope"]))]
+    if not unresolved:
+        return "clear"
+    from workers import _get_hub_agent_client
+    client = _get_hub_agent_client()
+    if client is None:
+        return "unavailable"
+    key, row = unresolved[0]
+    try:
+        reply = _status(client, row)
+    except Exception:  # noqa: BLE001 - uncertain work must defer the update
+        return "unavailable"
+    status = reply.get("request_state") if isinstance(reply, dict) else None
+    if status != "done":
+        return status if status == "running" else "unknown"
+
+    def cache(current):
+        """Only store the terminal result against the same request identity."""
+        existing = current.get(key)
+        if existing and existing["request_id"] == row["request_id"]:
+            existing["result"] = reply
+
+    _change(cache)
+    return "checking" if len(unresolved) > 1 else "clear"
+
+
 def acknowledge_stopped(scope):
     """Discard only an operator-confirmed stopped operation, never from an automatic retry."""
     def remove(rows):
