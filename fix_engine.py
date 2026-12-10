@@ -3650,9 +3650,20 @@ def _lm_review_filters(config):
     if not isinstance(mapping, dict):
         mapping = {"review": "review", "review_deep": "review_deep"}
     return [{"key": "lm|%s" % task, "provider": "lm", "model": "lm:%s" % task,
-             "label": label, "lm_task": mapping[task], "available": True,
-             "_review_filter_tier": "lm_fallback"}
+             "label": label, "lm_task": mapping[task], "available": True}
             for task, label in _LM_REVIEW_PASSES if mapping.get(task)]
+
+
+def _review_filter_tier(candidate):
+    """Classify a review-filter seat from public candidate fields without private dict keys."""
+    if not isinstance(candidate, dict):
+        return None
+    prov = (candidate.get("provider") or "").lower().strip()
+    if prov == "lm":
+        return "lm_fallback"
+    if llm_client._is_openrouter_free_model(prov, candidate.get("model"), candidate.get("caps")):
+        return "openrouter_free"
+    return None
 
 
 def _review_ladder(config, builder_n=None, builder_key=None):
@@ -3699,8 +3710,9 @@ def _review_ladder(config, builder_n=None, builder_key=None):
             if not c.get("available", True) or _is_builder(c):
                 continue
             if llm_client._is_openrouter_free_model(c.get("provider"), c.get("model"), c.get("caps")):
-                or_free_filters.append({**c, "_review_filter_tier": "openrouter_free"})
+                or_free_filters.append(c)
         or_free_filters.sort(key=llm_client._openrouter_free_sort_key)
+        or_free_filters = or_free_filters[:llm_client._openrouter_free_max_attempts(config)]
 
     filters = or_free_filters + _lm_review_filters(config)
     for lid in policy.get("ladder", []):
@@ -4090,29 +4102,41 @@ def _ladder_result(votes, reviewers, failed_reviewers, verdict, confidence, stag
 def _run_review_filters(filters, reviewers, review_one, pass_confidence):
     """Run filter seats in order, returning their votes, failures and any rejection.
 
-    OpenRouter :free seats (``_review_filter_tier == 'openrouter_free'``) run
-    first, rotating on rate-limit/exhaustion until one succeeds. Once an
-    OpenRouter :free seat approves, remaining OpenRouter :free seats and
-    LM-worker fallback seats (``_review_filter_tier == 'lm_fallback'``) are
-    skipped. When all OpenRouter :free seats fail/exhaust, LM-worker seats run."""
-    votes, failed_reviewers = [], []
+    OpenRouter :free seats run first, rotating on rate-limit/exhaustion until one
+    succeeds. Once an OpenRouter :free seat approves, remaining OpenRouter :free
+    seats and LM-worker fallback seats are skipped. Exhausted/cooling OpenRouter
+    :free seats are omitted from ``failed_reviewers`` when a sibling :free seat or
+    LM-worker fallback completes the filter pass."""
+    votes, failed_reviewers, or_free_failed = [], [], []
     or_free_approved = False
+    lm_fallback_voted = False
     for r in filters:
-        tier = (r.get("candidate") or {}).get("_review_filter_tier")
+        tier = _review_filter_tier(r.get("candidate"))
         if or_free_approved and tier in ("openrouter_free", "lm_fallback"):
             continue
         vote, failed = review_one(r)
         if failed is not None or vote is None or "escalated_to" in vote:
-            failed_reviewers.append(failed or r["name"])
+            if tier == "openrouter_free":
+                or_free_failed.append(failed or r["name"])
+            else:
+                failed_reviewers.append(failed or r["name"])
             continue
         votes.append(vote)
+        if tier == "lm_fallback":
+            lm_fallback_voted = True
         if vote.get("verdict") == "Reject":
-            result = _ladder_result(votes, reviewers, failed_reviewers, "Reject",
+            effective_failed = (
+                failed_reviewers if (or_free_approved or lm_fallback_voted)
+                else or_free_failed + failed_reviewers
+            )
+            result = _ladder_result(votes, reviewers, effective_failed, "Reject",
                                     float(vote.get("confidence") or 0), "filter",
                                     pass_confidence)
-            return votes, failed_reviewers, result
+            return votes, effective_failed, result
         if tier == "openrouter_free":
             or_free_approved = True
+    if not or_free_approved and not lm_fallback_voted:
+        failed_reviewers = or_free_failed + failed_reviewers
     return votes, failed_reviewers, None
 
 
@@ -6591,7 +6615,7 @@ def _notify_human_hold(repo_obj, issue, issue_id):
         logger.warning("%s: could not post human-hold comment (%s)", issue_id, type(e).__name__)
 
 
-def process_single_issue(repo_name, issue_num, llm_preference=None):
+def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_cloud_attempts=False):
     """Core logic to fix a single issue. Used by poller and manual triggers."""
     global state
     from repo_tools import LocalFixRollbackError
@@ -6967,7 +6991,11 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                                    issue_info.get("fix_progress"))
             previous_model_out = {}
             attempt = 0
-            cloud_attempts = 0
+            if preserve_cloud_attempts and not llm_preference:
+                cloud_attempts = int(progress.data.get("cloud_attempts") or 0)
+            else:
+                progress.data["cloud_attempts"] = 0
+                cloud_attempts = 0
             unscored_errors = 0
             while True:
                 if unscored_errors >= max_attempts:
@@ -7009,6 +7037,9 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                         # excludes it and the next attempt climbs (JSON stored the key as a list).
                         if pending_fix.get("builder_key"):
                             used_model_out["key"] = tuple(pending_fix["builder_key"])
+                            if len(used_model_out["key"]) >= 3:
+                                used_model_out.setdefault("provider", used_model_out["key"][0])
+                                used_model_out.setdefault("model", used_model_out["key"][2])
                     # Otherwise generate a new fix (re-targeting after a review rejection) and apply
                     # it.
                     elif not pending_fix:
@@ -7417,8 +7448,13 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
                         last_failure["receipt_ids"] = sorted(set(
                             attempt_receipts + local_requests.evidence(issue_id)))
                         _used = used_model_out or {}
+                        _key = _used.get("key")
                         _prov = _used.get("provider")
                         _mod = _used.get("model")
+                        if _prov is None and isinstance(_key, (tuple, list)) and len(_key) >= 1 and _key[0]:
+                            _prov = _key[0]
+                        if _mod is None and isinstance(_key, (tuple, list)) and len(_key) >= 3 and _key[2]:
+                            _mod = _key[2]
                         _tier = _used.get("cost_tier")
                         _effective_prov = _prov if _prov is not None else ("lm" if not progress.cloud_allowed(config) else "cloud")
                         recorded = progress.record(last_failure, _effective_prov, model=_mod, cost_tier=_tier)
@@ -7437,6 +7473,25 @@ def process_single_issue(repo_name, issue_num, llm_preference=None):
 
             # All attempts failed.
             if not success:
+                if attempt == 0:
+                    # Resumed scan already exhausted its cloud cap before attempt 1:
+                    # keep prior failure diagnostics and avoid posting a duplicate comment.
+                    prior_reason = (issue_info.get("error")
+                                    or f"Cloud attempt cap already reached ({cloud_attempts}/{max_attempts})")
+                    def keep_failed(current):
+                        """Mark failed without clobbering stored failure diagnostics on a zero-attempt exit."""
+                        _prior = current.get(issue_id) or {}
+                        current[issue_id] = {
+                            **_prior,
+                            **_retry_budget(_prior),
+                            "status": "failed",
+                            "fix_progress": progress.data,
+                            "error": _prior.get("error") or prior_reason,
+                            "failure_kind": _prior.get("failure_kind") or "cloud_cap_reached",
+                        }
+                    update_processed(keep_failed)
+                    update_task_state(task_id=issue_id, action="end")
+                    return False, prior_reason
                 # "Failure" must mean "I could not fix it" — NOT "there was nothing
                 # to fix". Before recording a failure, for the kinds where no accepted
                 # change was produced, verify whether the reported problem is ALREADY

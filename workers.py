@@ -1684,7 +1684,13 @@ def scan_repo_issues(gh_current, config, processed):
                                  if f"{r}:{n}" not in retrying
                                  or _count_retry(f"{r}:{n}", processed, config)]
                         with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                            futures = [executor.submit(main.process_single_issue, r, n) for r, n in batch]
+                            futures = [
+                                executor.submit(
+                                    main.process_single_issue, r, n,
+                                    preserve_cloud_attempts=(f"{r}:{n}" not in retrying),
+                                )
+                                for r, n in batch
+                            ]
                             for future in futures:
                                 future.result()
 
