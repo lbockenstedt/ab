@@ -24,7 +24,7 @@ _FIX_NAMES = {
     "_review_policy", "_csv_models",
     "_resolve_builder",
     "_review_ladder",
-    "_lm_review_filters",
+    "_lm_review_filters", "_review_filter_tier",
     "_build_critique_reviews",
     "_ladder_result",
     "_run_review_filters", "_run_review_ladder",
@@ -56,16 +56,25 @@ def _load(enumerate_fn, policy_data):
         ast.get_source_segment(llm_src, node)
         for node in ast.parse(llm_src).body
         if isinstance(node, ast.FunctionDef) and node.name in {
-            "openrouter_free_first_enabled", "_is_openrouter_free_model", "_openrouter_free_sort_key",
+            "openrouter_free_first_enabled", "_is_openrouter_free_model",
+            "_openrouter_free_sort_key", "_openrouter_free_max_attempts",
         }
     ]
+    llm_assigns = [
+        ast.get_source_segment(llm_src, node)
+        for node in ast.parse(llm_src).body
+        if isinstance(node, ast.Assign) and any(
+            getattr(t, "id", None) == "_OPENROUTER_FREE_MAX_ATTEMPTS" for t in node.targets
+        )
+    ]
     llm_ns = {"model_registry": __import__("model_registry")}
-    exec("\n\n".join(llm_segs), llm_ns)
+    exec("\n\n".join(llm_assigns + llm_segs), llm_ns)
     llm = types.SimpleNamespace(
         _enumerate_candidates=enumerate_fn,
         openrouter_free_first_enabled=llm_ns["openrouter_free_first_enabled"],
         _is_openrouter_free_model=llm_ns["_is_openrouter_free_model"],
         _openrouter_free_sort_key=llm_ns["_openrouter_free_sort_key"],
+        _openrouter_free_max_attempts=llm_ns["_openrouter_free_max_attempts"],
     )
     ns = {"json": json, "os": os, "re": __import__("re"), "fnmatch": __import__("fnmatch"),
           "logger": _NoLog(), "llm_client": llm,
@@ -795,7 +804,7 @@ def _hold_issue(**overrides):
 
 
 def _run_issue_with_fake_pool(monkeypatch, records, issue, apply_fn=None, review=None, config=None,
-                              parse=None, reset=None):
+                              parse=None, reset=None, preserve_cloud_attempts=False):
     """Drive process_single_issue through clone, fix, review and persistence stubs.
 
     The fake clone creates the directory: apply_ai_fix routes natively only when
@@ -840,7 +849,7 @@ def _run_issue_with_fake_pool(monkeypatch, records, issue, apply_fn=None, review
         monkeypatch.setattr(fix_engine, "apply_ai_fix", apply_fn)
     monkeypatch.setattr(fix_engine, "review_fix", review or (lambda *a, **kw: {
         "verdict": "Approve", "confidence": 0.95, "critique": ""}))
-    return fix_engine.process_single_issue("o/r", 1)
+    return fix_engine.process_single_issue("o/r", 1, preserve_cloud_attempts=preserve_cloud_attempts)
 
 
 def test_issue_partial_fix_retries_without_review(monkeypatch):
@@ -918,6 +927,87 @@ def test_issue_free_only_loop_terminates_cleanly(monkeypatch):
     )
     assert result[0] is False
     assert attempts == [False, False, True]
+
+
+def test_issue_persists_cloud_attempts_across_scans_and_derives_provider_from_key(monkeypatch):
+    """Automatic rescans honor saved cloud_attempts; key fallback preserves free provider identity."""
+    from fix_progress import FixProgress
+
+    issue = _hold_issue()
+    posted = []
+    issue.create_comment = lambda text: posted.append(text)
+    saved = FixProgress([issue.body or "", "a" * 40])
+    saved.record({"kind": "no_edits", "detail": "d"}, "lm", model="lm:coding")
+    saved.record({"kind": "no_edits", "detail": "d"}, "lm", model="lm:coding")
+    saved.record({"kind": "no_edits", "detail": "d"}, "anthropic", model="claude-opus-5.5")
+    saved.record({"kind": "no_edits", "detail": "d"}, "anthropic", model="claude-opus-5.5")
+    saved.record({"kind": "no_edits", "detail": "d"}, "anthropic", model="claude-opus-5.5")
+    assert saved.data["cloud_attempts"] == 3
+
+    records = {"o/r:1": {"status": "awaiting_local", "auto_retries": 0,
+                         "failure_kind": "no_edits", "failure_detail": "prior detail",
+                         "error": "prior error", "fix_progress": saved.data}}
+    calls = []
+
+    def generate(path, body, error_context, **kwargs):
+        calls.append(kwargs)
+        return "{}"
+
+    # Automatic in-flight rescan (preserve_cloud_attempts=True) stops immediately when 3 cloud turns
+    # are already spent, without posting a duplicate comment or clobbering stored failure_kind/detail.
+    result = _run_issue_with_fake_pool(
+        monkeypatch, records, issue, generate,
+        review=lambda *a, **kw: {"verdict": "Approve", "confidence": 0.95},
+        parse=lambda *a, feedback_out, **kw: (False, {}, 0.0),
+        preserve_cloud_attempts=True,
+    )
+    assert result[0] is False
+    assert calls == [], "saved 3 cloud_attempts on same head must stop automatic rescan immediately"
+    assert records["o/r:1"]["failure_kind"] == "no_edits"
+    assert records["o/r:1"]["failure_detail"] == "prior detail"
+    assert posted == []
+
+    # Manual trigger (default preserve_cloud_attempts=False, used by Retry/Retry All/Chat/Reopen) starts fresh.
+    manual_calls = []
+
+    def gen_manual(path, body, error_context, **kwargs):
+        manual_calls.append(kwargs)
+        used = kwargs.get("used_model_out")
+        if isinstance(used, dict):
+            used.update(provider="anthropic", model="claude-opus-5.5")
+        return "{}"
+
+    records_manual = {"o/r:1": {"status": "failed", "auto_retries": 0, "fix_progress": dict(saved.data)}}
+    res_manual = _run_issue_with_fake_pool(
+        monkeypatch, records_manual, _hold_issue(), gen_manual,
+        review=lambda *a, **kw: {"verdict": "Approve", "confidence": 0.95},
+        parse=lambda *a, feedback_out, **kw: (feedback_out.__setitem__("last_reason", "no_edits"), (False, {}, 0.0))[1],
+        preserve_cloud_attempts=False,
+    )
+    assert res_manual[0] is False
+    assert len(manual_calls) == 3
+    assert records_manual["o/r:1"]["fix_progress"]["cloud_attempts"] == 3
+
+    # When used_model_out has key=("openrouter", "", "...:free") without provider, it stays free.
+    records2 = {"o/r:1": {"status": "failed", "auto_retries": 0}}
+    seen = []
+
+    def gen_key_only(path, body, error_context, **kwargs):
+        seen.append(kwargs.get("cloud_ok"))
+        used = kwargs.get("used_model_out")
+        if isinstance(used, dict):
+            used["key"] = ("openrouter", "", "nvidia/nemotron-3-ultra-550b-a55b:free")
+        return "{}"
+
+    res2 = _run_issue_with_fake_pool(
+        monkeypatch, records2, _hold_issue(), gen_key_only,
+        review=lambda *a, **kw: {"verdict": "Approve", "confidence": 0.95},
+        parse=lambda *a, feedback_out, **kw: (feedback_out.__setitem__("last_reason", "no_edits"), (False, {}, 0.0))[1],
+    )
+    assert res2[0] is False
+    assert seen == [False, False, True]
+    assert records2["o/r:1"]["fix_progress"]["cloud_attempts"] == 0
+    assert records2["o/r:1"]["fix_progress"]["free_attempts"] == 3
     assert records["o/r:1"]["status"] == "failed"
 
 
