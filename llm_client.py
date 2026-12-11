@@ -2743,7 +2743,7 @@ def _call_provider(provider, model, api_key, base_url, messages, tools, effectiv
         return _request_openai(model, api_key, effective_url, messages, tools, effective_stream, task_id, config,
                                provider_name="nvidia", usage_out=usage_out, json_schema=json_schema)
     if _is_lm_pool(p):
-        return _request_lm_pool(model, messages, task_id=task_id)
+        return _request_lm_pool(model, messages, task_id=task_id, tools=tools)
     if _is_lmstudio(p):
         # LM Studio exposes an OpenAI-compatible API; no auth key required.
         effective_url = _normalize_lmstudio_url(base_url)
@@ -3678,17 +3678,25 @@ def _fit_lm_prompt(prompt):
             + raw[-half:].decode("utf-8", errors="ignore"))
 
 
-def _lm_hub_request(task, prompt, response_format=None, request_scope=None, *,
-                    task_id=None, on_progress=None):
-    """Send one LLM_COMPLETE job, distinguishing no hub from an unknown dispatch outcome."""
+def _lm_hub_request(task, prompt=None, response_format=None, request_scope=None, *,
+                    task_id=None, on_progress=None, chat=None):
+    """Send one LLM_COMPLETE job, distinguishing no hub from an unknown dispatch outcome.
+
+    ``chat`` (a {"messages", "tools"} dict) switches the job to chat format: the
+    hub validates the messages + tool schemas itself and dispatches LLM_CHAT to
+    a supports_chat_v1 worker, replying with {"message": {...}} instead of
+    {"text": ...}. Prompt-only callers never pass it."""
     import inspect
     from workers import _get_hub_agent_client
     client = _get_hub_agent_client()
     if not client:
         return {"status": "ERROR", "code": "no_hub"}
-    payload = {"task": task, "prompt": prompt if response_format else _fit_lm_prompt(prompt)}
-    if response_format:
-        payload["format"] = response_format
+    if chat is not None:
+        payload = {"task": task, "format": "chat", "chat": chat}
+    else:
+        payload = {"task": task, "prompt": prompt if response_format else _fit_lm_prompt(prompt)}
+        if response_format:
+            payload["format"] = response_format
 
     # Detect whether the hub client supports HUB_PROGRESS callbacks + rolling idle timers.
     req_sync = getattr(client, "request_sync", None)
@@ -3754,23 +3762,98 @@ def _lm_hub_request(task, prompt, response_format=None, request_scope=None, *,
             "truncated_response", "invalid_response", "invalid_python") else "success"
         safe_task = task if task in ("scout", "summary", "pr_summary", "coding", "reasoning",
                                      "review", "review_deep", "docs", "orchestrator") else "other"
-        text = reply.get("text")
+        msg = reply.get("message")
+        text = msg.get("content") if isinstance(msg, dict) else reply.get("text")
         logger.info("LM completion diagnostics thread=%s task=%s outcome=%s done_reason=%s metrics=%s received_chars=%s",
                     threading.get_ident(), safe_task, outcome, reason, numbers,
                     len(text) if isinstance(text, str) else "unknown")
     return reply
 
 
-def _request_lm_pool(model, messages, *, task_id=None):
-    """Run a chat as one prompt-only job on the LM worker pool; ``model`` is the pool task.
+def _lm_chat_messages(messages):
+    """Normalize internal messages to the hub's strict chat contract.
+
+    The hub (llm_chat.native_request) accepts only string content, OpenAI-shaped
+    tool_calls ({"id", "type", "function"} with string JSON arguments) and
+    {"role", "content", "tool_call_id"} tool results, and rejects anything else
+    with an opaque "invalid chat". Coerce here so a slightly-off internal
+    message degrades into a valid request instead of a dispatch failure."""
+    out = []
+    for m in messages or []:
+        if not isinstance(m, dict):
+            continue
+        role = str(m.get("role") or "")
+        if role not in ("system", "user", "assistant", "tool"):
+            continue
+        if role == "tool":
+            content = m.get("content")
+            if not isinstance(content, str):
+                continue
+            out.append({"role": "tool", "content": content,
+                        "tool_call_id": str(m.get("tool_call_id") or "")})
+            continue
+        content = m.get("content")
+        if content is None:
+            content = ""
+        elif not isinstance(content, str):
+            content = str(content)
+        msg = {"role": role, "content": content}
+        calls = m.get("tool_calls")
+        if role == "assistant" and isinstance(calls, list) and calls:
+            norm = []
+            for i, tc in enumerate(calls):
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                args = fn.get("arguments")
+                if not isinstance(args, str):
+                    try:
+                        args = json.dumps(args if isinstance(args, dict) else {})
+                    except (TypeError, ValueError):
+                        args = "{}"
+                else:
+                    # The hub json.loads arguments and requires an object; anything
+                    # else would fail the whole chat request, so degrade to {}.
+                    try:
+                        if not isinstance(json.loads(args), dict):
+                            args = "{}"
+                    except (TypeError, ValueError):
+                        args = "{}"
+                norm.append({"id": str(tc.get("id") or f"call_{i}"), "type": "function",
+                             "function": {"name": str(fn.get("name") or ""), "arguments": args}})
+            if norm:
+                msg["tool_calls"] = norm
+        out.append(msg)
+    return out
+
+
+def _request_lm_pool(model, messages, *, task_id=None, tools=None):
+    """Run a chat on the LM worker pool; ``model`` is the pool task.
+
+    Prompt-only when no ``tools`` were offered (the pool takes text); with tools
+    the request goes out as a chat-format job the hub dispatches as LLM_CHAT to
+    a supports_chat_v1 worker, and the return contract matches _request_copilot's:
+    a bare string when no tools were offered, else {"text", "tool_calls"}.
 
     Unlike lm_complete, a miss raises, so the picker fails over to the next entry.
     """
-    # Flatten the chat into one prompt: the pool takes text, not messages.
-    prompt = "\n\n".join(str(m.get("content") or "") for m in (messages or []) if isinstance(m, dict))
+    chat = None
+    if tools:
+        msgs = _lm_chat_messages(messages)
+        if not msgs:
+            raise Exception("LM pool chat request had no usable messages")
+        chat = {"messages": msgs, "tools": _tools_to_openai(tools)}
     try:
-        opts = {"task_id": task_id} if task_id else {}
-        reply = _lm_hub_request(model, prompt, **opts)
+        if chat is not None:
+            opts = {"chat": chat}
+            if task_id:
+                opts["task_id"] = task_id
+            reply = _lm_hub_request(model, None, **opts)
+        else:
+            # Flatten the chat into one prompt: the pool takes text, not messages.
+            prompt = "\n\n".join(str(m.get("content") or "") for m in (messages or []) if isinstance(m, dict))
+            opts = {"task_id": task_id} if task_id else {}
+            reply = _lm_hub_request(model, prompt, **opts)
     except Exception as e:
         raise LmPoolDispatchUnknown("LM pool %s dispatch outcome unknown" % model) from e
     if not isinstance(reply, dict) or reply.get("status") != "SUCCESS":
@@ -3778,6 +3861,20 @@ def _request_lm_pool(model, messages, *, task_id=None):
         if code == "dispatch_outcome_unknown" or reply is None:
             raise LmPoolDispatchUnknown("LM pool %s dispatch outcome unknown" % model)
         raise Exception(f"LM pool {model} unavailable: {code}")
+    msg = reply.get("message")
+    if isinstance(msg, dict):
+        # Chat-format reply: {"role": "assistant", "content", "tool_calls"?}.
+        text = msg.get("content")
+        text = text if isinstance(text, str) else ("" if text is None else str(text))
+        raw_tcs = msg.get("tool_calls")
+        tool_calls = None
+        if isinstance(raw_tcs, list) and raw_tcs:
+            tool_calls = [
+                {"id": tc.get("id") or f"call_{i}", "function": {
+                    "name": (tc.get("function") or {}).get("name") or "",
+                    "arguments": (tc.get("function") or {}).get("arguments") or "{}"}}
+                for i, tc in enumerate(raw_tcs) if isinstance(tc, dict)]
+        return {"text": text, "tool_calls": tool_calls or None}
     text = reply.get("text")
     if not isinstance(text, str) or not text.strip():
         raise Exception(f"LM pool {model} returned no text")
