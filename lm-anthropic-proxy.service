@@ -1,0 +1,27 @@
+[Unit]
+Description=LM Anthropic Proxy for Claude CLI
+Documentation=file:///Users/lbockenstedt/vscode/ab/ANTHROPIC_PROXY_README.md
+After=network.target
+
+[Service]
+Type=simple
+User=lbockenstedt
+WorkingDirectory=/Users/lbockenstedt/vscode/ab
+Environment=ANTHROPIC_PROXY_PORT=8081
+Environment=ANTHROPIC_PROXY_KEY=CHANGE_ME_TO_A_SECURE_KEY
+Environment=ANTHROPIC_PROXY_TIMEOUT=300
+Environment=LM_POOL_TIMEOUT=600
+Environment=AB_CONFIG=/etc/ab/config.json
+ExecStart=/usr/bin/python3 /Users/lbockenstedt/vscode/ab/anthropic_proxy.py
+Restart=on-failure
+RestartSec=10
+
+# Security hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/Users/lbockenstedt/vscode/ab
+
+[Install]
+WantedBy=multi-user.target
