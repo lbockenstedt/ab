@@ -329,7 +329,7 @@ def _copilot_api_token(gh_token):
 
 
 #: Pool tasks an entry may use as its model (the hub's AppBuilder work rule must allow each).
-LM_POOL_TASKS = ("scout", "summary", "pr_summary", "coding", "reasoning", "review", "review_deep")
+LM_POOL_TASKS = ("scout", "summary", "pr_summary", "coding", "reasoning", "review", "review_deep", "orchestrator")
 
 
 def _is_lm_pool(provider):
@@ -3753,7 +3753,7 @@ def _lm_hub_request(task, prompt, response_format=None, request_scope=None, *,
         outcome = reply.get("code") if reply.get("code") in (
             "truncated_response", "invalid_response", "invalid_python") else "success"
         safe_task = task if task in ("scout", "summary", "pr_summary", "coding", "reasoning",
-                                     "review", "review_deep", "docs") else "other"
+                                     "review", "review_deep", "docs", "orchestrator") else "other"
         text = reply.get("text")
         logger.info("LM completion diagnostics thread=%s task=%s outcome=%s done_reason=%s metrics=%s received_chars=%s",
                     threading.get_ident(), safe_task, outcome, reason, numbers,
