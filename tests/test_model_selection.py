@@ -84,6 +84,13 @@ def main():
     result = sel.select_model(R(exclude_models=("a",)), [_cand("a"), _cand("b")])
     ok &= _check("exclude_models removes a specific ModelKey from consideration", result is not None and result.key == "b")
 
+    cli = _cand("c", provider="claude_cli", cost_tier="free")
+    result = sel.select_model(R(exclude_providers=("claude_cli",)), [cli, _cand("a")])
+    ok &= _check("exclude_providers bars a provider structurally (claude_cli behind the proxy)",
+                 result is not None and result.key == "a")
+    result = sel.select_model(R(exclude_providers=("claude_cli",)), [cli])
+    ok &= _check("exclude_providers leaves nothing eligible -> None", result is None)
+
     local = _cand("a", provider="ollama", cost_tier="free")
     cloud = _cand("b", provider="anthropic", cost_tier="frontier", complexity="large")
     result = sel.select_model(R(restrict="local"), [local, cloud])
