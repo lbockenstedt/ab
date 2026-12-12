@@ -179,10 +179,11 @@ DEFAULT_MODEL_RULES = [
      "supports_structured_output": False, "supports_batch": False, "supports_streaming": True,
      "speed_tier": "fast", "enabled": True, "notes": ""},
     {"id": "lm-pool", "provider": "lm_pool", "match": "*", "label": "LM worker pool (local CPU models)",
-     "cost_tier": "free", "max_complexity": "medium", "context_window": 32768,
-     "supports_tools": False, "native_agentic_tools": False, "supports_mutating_agent": False,
+     "cost_tier": "free", "max_complexity": "large", "context_window": 65536,
+     "supports_tools": True, "native_agentic_tools": False, "supports_mutating_agent": False,
      "supports_structured_output": False, "supports_batch": False, "supports_streaming": False,
-     "speed_tier": "slow", "enabled": True, "notes": "model = pool task (scout, review, coding, ...); queued on CPU workers via the hub"},
+     "speed_tier": "slow", "enabled": True, "notes": "model = pool task (scout, review, coding, ...); queued on CPU workers via the hub; "
+     "chat + tool calls run on workers advertising supports_chat_v1 (qwen4:35b-a3b, 64k ctx)"},
     {"id": "claude-cli", "provider": "claude_cli", "match": "*", "label": "Claude CLI (session auth)",
      "cost_tier": "frontier", "max_complexity": "large", "context_window": 200000,
      "supports_tools": False, "native_agentic_tools": True, "supports_mutating_agent": True,
@@ -884,6 +885,35 @@ def enable_copilot_tools(rules):
                 and r.get("provider") == "copilot" and r.get("supports_tools") is False):
             r = {**r, "supports_tools": True}
             changed = True
+        out.append(r)
+    return out, changed
+
+
+def upgrade_lm_pool_chat_support(rules):
+    """Return (new_rules, changed): a COPY of `rules` with the shipped lm-pool
+    rule's chat-tool capabilities refreshed.
+
+    The rule originally described a prompt-only pool (supports_tools=False,
+    32k ctx, medium ceiling). The hub now validates chat requests and dispatches
+    LLM_CHAT to workers advertising supports_chat_v1 (qwen4:35b-a3b, 64k ctx),
+    so tool-calling jobs — the claude-CLI-through-the-proxy route and the chat
+    module's tool turns — must be able to reach the pool. Same shape of repair
+    as enable_copilot_tools: only the id AppBuilder ships, only fields that are
+    still behind, idempotent; never reorders or adds."""
+    out = []
+    changed = False
+    for r in rules or []:
+        if isinstance(r, dict) and r.get("id") == "lm-pool" and r.get("provider") == "lm_pool":
+            fix = {}
+            if r.get("supports_tools") is not True:
+                fix["supports_tools"] = True
+            if (r.get("context_window") or 0) < 65536:
+                fix["context_window"] = 65536
+            if (r.get("max_complexity") or "") != "large":
+                fix["max_complexity"] = "large"
+            if fix:
+                r = {**r, **fix}
+                changed = True
         out.append(r)
     return out, changed
 
