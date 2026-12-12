@@ -2940,6 +2940,11 @@ async def settings_page(request: Request):
     # claude_binary lives in config (not DEFAULT_ENV), so expose it on `settings`
     # for the Settings form field to round-trip its saved value.
     settings["claude_binary"] = config.get("claude_binary", "")
+    # LLM router routing bounds — display-only defaults so the Settings form
+    # fields round-trip on a never-saved install (saved values ride in via
+    # the **config merge below).
+    settings.setdefault("llm_proxy_restrict", "")
+    settings.setdefault("llm_proxy_pin", "")
     settings["dashboard_mission_control"] = config.get("dashboard_mission_control", True)
     # Ollama preload settings.
     settings["ollama_preload_timeout_s"] = config.get("ollama_preload_timeout_s", 3600)
@@ -3264,6 +3269,7 @@ async def settings_page(request: Request):
     _curated, _mr_claude_models = _registry.upgrade_claude_cli_model_rules(_curated)
     _curated, _mr_copilot_models = _registry.upgrade_copilot_model_rules(_curated)
     _curated, _mr_pool = _registry.upgrade_lm_pool_rule(_curated)
+    _curated, _mr_pool_chat = _registry.upgrade_lm_pool_chat_support(_curated)
     _curated, _mr_oc_models = _registry.upgrade_ollama_cloud_model_rules(_curated)
     _curated, _mr_oc_tools = _registry.enable_ollama_cloud_tools(_curated)
     _curated, _mr_or_router = _registry.upgrade_openrouter_free_router_rule(_curated)
@@ -3630,6 +3636,12 @@ async def save_settings(request: Request):
     # let the agentic router trigger real fixes — still panel + boundary gated.
     config_data["llm_proxy_agentic_default"] = data.get("llm_proxy_agentic_default") == "on"
     config_data["llm_proxy_autofix_enabled"] = data.get("llm_proxy_autofix_enabled") == "on"
+    # LLM router routing bounds (normal, non-agentic mode): restrict to an
+    # endpoint class (local/cloud/claude; blank = no restriction) and/or pin one
+    # exact endpoint ("provider|base_url|model"). Pointing the claude CLI at this
+    # router with restrict=local keeps the whole loop on the LM pool.
+    config_data["llm_proxy_restrict"] = str(data.get("llm_proxy_restrict") or "").strip().lower()
+    config_data["llm_proxy_pin"] = str(data.get("llm_proxy_pin") or "").strip()
     # LLM router API key. /v1/* bypasses the WebUI session middleware and does
     # its own key check, and llm_proxy._authorized now FAILS CLOSED, so this is
     # the only thing standing between the router (and the agentic fix pipeline
@@ -3845,6 +3857,8 @@ async def save_settings(request: Request):
             config_data["model_registry"], _ = _registry_save.upgrade_copilot_model_rules(
                 config_data["model_registry"])
             config_data["model_registry"], _ = _registry_save.upgrade_lm_pool_rule(
+                config_data["model_registry"])
+            config_data["model_registry"], _ = _registry_save.upgrade_lm_pool_chat_support(
                 config_data["model_registry"])
             config_data["model_registry"], _ = _registry_save.upgrade_ollama_cloud_model_rules(
                 config_data["model_registry"])

@@ -2235,6 +2235,28 @@
                                     Allow Agentic Router to trigger fixes (full autonomy, panel + boundary gated)
                                 </label>
                             </div>
+                            <div class="space-y-2">
+                                <label class="text-sm font-medium text-slate-600" for="llm_proxy_restrict">LLM Router Restrict</label>
+                                <select name="llm_proxy_restrict" id="llm_proxy_restrict" class="w-full p-2 rounded-lg outline-none focus:ring-2 focus:ring-brand">
+                                    <option value="" {{ 'selected' if not settings.llm_proxy_restrict else '' }}>No restriction</option>
+                                    <option value="local" {{ 'selected' if settings.llm_proxy_restrict == 'local' else '' }}>local only (LM pool / self-hosted)</option>
+                                    <option value="cloud" {{ 'selected' if settings.llm_proxy_restrict == 'cloud' else '' }}>cloud only</option>
+                                </select>
+                                <p class="text-xs text-slate-500 leading-relaxed">
+                                    Bounds where normal (non-agentic) <code>/v1/messages</code> requests may
+                                    route. With the claude CLI pointed at this router, <code>local</code> keeps
+                                    the whole loop on the LM pool. claude_cli is always excluded here — calling
+                                    it would respawn the CLI that called the proxy.
+                                </p>
+                            </div>
+                            <div class="space-y-2">
+                                <label class="text-sm font-medium text-slate-600" for="llm_proxy_pin">LLM Router Pin</label>
+                                <input type="text" name="llm_proxy_pin" id="llm_proxy_pin" value="{{ settings.llm_proxy_pin or '' }}" placeholder="provider|base_url|model (blank = no pin)" class="w-full p-2 rounded-lg outline-none focus:ring-2 focus:ring-brand">
+                                <p class="text-xs text-slate-500 leading-relaxed">
+                                    Hard-pin one exact endpoint for normal router requests, e.g.
+                                    <code>lm_pool||coding</code>. Same format as the Chat provider pin.
+                                </p>
+                            </div>
                             <div class="flex items-center gap-3 p-4 bg-slate-50 rounded-lg border border-slate-200">
                                 <input type="checkbox" name="qa_enabled" id="qa_enabled" {{ 'checked' if settings.qa_enabled else '' }} class="w-4 h-4 text-primary-text focus:ring-brand">
                                 <label for="qa_enabled" class="text-xs font-medium text-slate-700">
