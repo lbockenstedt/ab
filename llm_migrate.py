@@ -195,6 +195,15 @@ def upgrade_registry(config, *, log=None):
         config["model_registry"] = _topped
         changed = True
         log.info("LLM registry: added the LM worker-pool rule %s.", _added_pool)
+    # Refresh the LM worker-pool rule's chat-tool capabilities (the hub now
+    # dispatches chat + tool jobs to supports_chat_v1 workers).
+    _topped, _pool_chat = model_registry.upgrade_lm_pool_chat_support(config["model_registry"])
+    if _pool_chat:
+        config["model_registry"] = _topped
+        changed = True
+        log.info("LLM registry: enabled chat/tool support on the LM worker-pool rule "
+                    "(hub dispatches LLM_CHAT to supports_chat_v1 workers; the stale "
+                    "prompt-only flags hard-excluded the pool from tool-requiring jobs).")
     # Add the OpenRouter free router rule.
     _topped, _added_router = model_registry.upgrade_openrouter_free_router_rule(config["model_registry"])
     if _added_router:
