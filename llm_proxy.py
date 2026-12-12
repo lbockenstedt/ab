@@ -207,12 +207,17 @@ def _run_agentic(system: Any, a_messages: List[Dict[str, Any]],
     prefer_capable = cfg.get("llm_proxy_agent_prefer_capable", True)
     restrict = cfg.get("llm_proxy_agent_restrict") or None
     pin = cfg.get("llm_proxy_agent_pin") or None
+    # Structural, both turns: this proxy is claude_cli's own upstream, so the
+    # agent loop must never select claude_cli (it would respawn the CLI that
+    # called the proxy — an infinite loop).
     tool_reqs = LlmRequirements(complexity=complexity, needs_tools=True,
                                 prefer_capable=bool(prefer_capable),
-                                restrict=restrict, pin_key=pin)
+                                restrict=restrict, pin_key=pin,
+                                exclude_providers=("claude_cli",))
     final_reqs = LlmRequirements(complexity=complexity,
                                  prefer_capable=bool(prefer_capable),
-                                 restrict=restrict, pin_key=pin)
+                                 restrict=restrict, pin_key=pin,
+                                 exclude_providers=("claude_cli",))
 
     # Run the agent loop and return its final text.
     final_text = _chat.run_agent_loop(
@@ -435,11 +440,44 @@ def _estimate_tokens(system: Any, messages: List[Dict[str, Any]]) -> int:
     return max(1, chars // 4)
 
 
+def _clamp_min_ctx(min_ctx: int, cfg: Dict[str, Any],
+                   restrict: Optional[str], pin: Optional[str]) -> int:
+    """Cap a context requirement at the largest window the configured fleet can offer.
+
+    select_model HARD-filters candidates whose context_window < min_ctx * 1.25.
+    Claude Code conversations grow past a CPU pool's 64k window (big system
+    prompt + large max_tokens), which would filter EVERY candidate and turn
+    each proxied turn into a 502 once the conversation got long. Clamping to
+    the best configured window routes the request instead of refusing it; the
+    worker fits or trims what it can."""
+    try:
+        import model_registry
+        from model_selection import _canon_key, _passes_restriction
+        best = 0
+        for e in (cfg or {}).get("llm_entries") or []:
+            if not isinstance(e, dict) or e.get("enabled") is False:
+                continue
+            provider = str(e.get("provider") or "")
+            if not _passes_restriction({"provider": provider}, restrict):
+                continue
+            key = _canon_key((provider, e.get("base_url") or "", e.get("model") or ""))
+            if pin and key != _canon_key(pin):
+                continue
+            caps = model_registry.resolve(provider, str(e.get("model") or ""), cfg)
+            best = max(best, int((caps or {}).get("context_window") or 0))
+        return min(min_ctx, best) if best else min_ctx
+    except Exception:  # noqa: BLE001 - clamping is best-effort; never break routing
+        return min_ctx
+
+
 def _build_requirements(system: Any, messages: List[Dict[str, Any]],
-                        has_tools: bool, max_tokens: int) -> LlmRequirements:
+                        has_tools: bool, max_tokens: int,
+                        cfg: Optional[Dict[str, Any]] = None) -> LlmRequirements:
     """Routing requirements for a request: complexity from its estimated size and tool use, plus the
-    minimum context window it needs.
+    minimum context window it needs. ``cfg`` supplies the operator routing knobs
+    (llm_proxy_restrict / llm_proxy_pin) and the structural claude_cli exclusion.
     """
+    cfg = cfg or {}
     # Pick complexity from the estimated input size (tools need at least medium).
     est_in = _estimate_tokens(system, messages)
     if est_in > 16000:
@@ -451,8 +489,16 @@ def _build_requirements(system: Any, messages: List[Dict[str, Any]],
     # Ask the picker for a model whose context window fits input + requested
     # output headroom (select_model applies its own 1.25x margin on top).
     min_ctx = est_in + max(256, int(max_tokens or 1024))
+    restrict = (str(cfg.get("llm_proxy_restrict") or "").strip().lower() or None)
+    pin = (str(cfg.get("llm_proxy_pin") or "").strip() or None)
+    min_ctx = _clamp_min_ctx(min_ctx, cfg, restrict, pin)
     return LlmRequirements(complexity=complexity, needs_tools=has_tools,
-                           min_context_tokens=min_ctx)
+                           min_context_tokens=min_ctx,
+                           restrict=restrict, pin_key=pin,
+                           # Structural: this proxy is the claude_cli route's own
+                           # upstream — selecting claude_cli here would respawn
+                           # the CLI that called the proxy (infinite loop).
+                           exclude_providers=("claude_cli",))
 
 
 # ── Response translation (internal -> Anthropic) ────────────────────────────
@@ -633,7 +679,7 @@ async def messages(request: Request):
     # Convert the request and work out routing requirements.
     internal_msgs = _to_internal_messages(system, a_messages)
     internal_tools = _to_internal_tools(a_tools)
-    reqs = _build_requirements(system, a_messages, bool(internal_tools), max_tokens)
+    reqs = _build_requirements(system, a_messages, bool(internal_tools), max_tokens, cfg=icfg)
 
     # Make one call_llm call in a worker thread, within the deadline; used records the model chosen.
     used: Dict[str, Any] = {}

@@ -56,6 +56,9 @@ class LlmRequirements:
     restrict: str | None = None                # "local"|"cloud"|"claude" — HARD filter
     pin_key: str | None = None                 # exact ModelKey "provider|base_url|model" — HARD pin (chat_pin)
     exclude_models: tuple = ()                 # ModelKeys or model names already burned (is_excluded)
+    exclude_providers: tuple = ()               # provider names structurally barred from this route
+                                               # (e.g. the Anthropic proxy bars claude_cli: calling
+                                               # it would respawn the CLI that called the proxy)
     prefer_capable: bool = False               # invert tier preference: pick the SMARTEST tier
                                                # first (frontier>cheap>free) instead of cheapest —
                                                # for the planner/router turn ("fast AND smart")
@@ -137,6 +140,8 @@ def _routing_exclusion(c, reqs):
         return "unavailable: " + str(c.get("unavailable_reason") or "cooldown")
     if is_excluded(c, reqs.exclude_models):
         return "excluded this run (already tried/burned)"
+    if (c.get("provider") or "").lower().strip() in reqs.exclude_providers:
+        return "provider excluded for this route"
     key = _canon_key(c.get("key"))
     if reqs.pin_key and key != _canon_key(reqs.pin_key):
         return "not the pinned endpoint (chat_pin)"
