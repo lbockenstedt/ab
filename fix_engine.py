@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from github import Github, GithubException
 
 # Boundary rules, the LLM client, and branch-naming/push policy.
+import ai_spend
 import feature_boundary
 import fix_update_guard
 import github_ops
@@ -4143,7 +4144,10 @@ def _run_review_ladder(reviewers, review_one, pass_confidence):
     ``queue_for_retry`` and a filter Reject ends the panel, both before the
     frontier is paid for. Only the frontier model's own verdict can Approve, and only at
     ``pass_confidence`` or more. A frontier that gives no verdict (or whose
-    seat was answered by an escalated fallback model) is queued for retry.
+    seat was answered by an escalated fallback model) is queued for retry —
+    UNLESS the LM filter seats all Approve at ``pass_confidence`` or more, in
+    which case a deliberate, logged fallback lets their verdict stand instead
+    of stalling every fix on a frontier outage.
     """
     *filters, frontier_r = reviewers
     votes, failed_reviewers, rejected = _run_review_filters(filters, reviewers, review_one, pass_confidence)
@@ -4152,6 +4156,20 @@ def _run_review_ladder(reviewers, review_one, pass_confidence):
     # The frontier reviewer's own verdict is the gate.
     vote, _failed = review_one(frontier_r)
     if vote is None or "escalated_to" in vote:
+        # Deliberate fallback, never silent: a frontier outage must not stall
+        # every fix. When the LM filter seats all Approve at or above the bar,
+        # their verdict stands in the frontier's place. (Every vote in ``votes``
+        # is a valid Approve here: a Reject or a failed seat returned before
+        # the frontier was ever called.) Below the bar, the fix cannot carry
+        # itself and is queued for retry as before.
+        filter_confs = [float(v.get("confidence") or 0) for v in votes]
+        if votes and all(c >= pass_confidence for c in filter_confs):
+            confidence = sum(filter_confs) / len(filter_confs)
+            logger.warning("review_fix: frontier reviewer %s gave no verdict — the LM filter "
+                           "panel Approve stands (confidence %.2f >= %.2f); stage local_fallback.",
+                           frontier_r["name"], confidence, pass_confidence)
+            return _ladder_result(votes, reviewers, failed_reviewers, "Approve", confidence,
+                                  "local_fallback", pass_confidence)
         logger.warning("review_fix: frontier reviewer %s gave no verdict; queued for retry.",
                        frontier_r["name"])
         return {"status": "queue_for_retry",
@@ -4163,6 +4181,166 @@ def _run_review_ladder(reviewers, review_one, pass_confidence):
     return _ladder_result(votes, reviewers, failed_reviewers,
                           "Approve" if passed else "Reject", confidence, "frontier",
                           pass_confidence)
+
+
+#: How many follow-up items one review may file: a reviewer listing more than
+#: this is misusing the section, and the first lines are the real ones.
+_FOLLOWUP_FILE_MAX = 10
+
+# A 'Follow-ups' section header (the section reviewer_prompt asks for), with an
+# optional bullet, bold markers or "(non-blocking)" aside, and an optional
+# colon followed by an inline item. Prose that merely mentions "follow-up"
+# without one of those shapes never matches.
+_FOLLOWUP_HEADER_RE = re.compile(
+    r"^\s*(?:[-*]\s*)?\*{0,2}\s*follow[\s\-]?ups?\*{0,2}\s*(?:\([^)]*\))?\s*(?::\s*(.*))?$",
+    re.IGNORECASE)
+# One follow-up line: "- a", "* a", "• a", "1. a" or "1) a".
+_FOLLOWUP_ITEM_RE = re.compile(r"^\s*(?:[-*•]|\d{1,2}[.)])\s+(.+?)\s*$")
+
+
+def _parse_review_followups(critique):
+    """The reviewer's non-blocking 'Follow-ups' items from a critique, one per line.
+
+    ``reviewer_prompt`` tells reviewers that a corner case which is unlikely,
+    fails safe and breaks nothing is NOT a blocker: list it under 'Follow-ups'
+    and still Approve. This recovers those lines so each can be filed as its
+    own tracked issue instead of dying in the critique prose. Tolerates the
+    header as a bare line ("Follow-ups", "**Follow-ups**", "- Follow-ups") or
+    with an inline item ("Follow-ups: a"); items are bullet/number lines.
+    Stops at the first non-item line after the header, so unrelated prose is
+    never mistaken for a follow-up. Dedupes (reviewers may list the same case
+    twice) and caps at ``_FOLLOWUP_FILE_MAX``.
+    """
+    critique = str(critique or "")
+    if "follow" not in critique.lower():
+        return []
+    items, in_section = [], False
+    for line in critique.splitlines():
+        m = _FOLLOWUP_HEADER_RE.match(line)
+        if m:
+            in_section = True
+            rest = (m.group(1) or "").strip()
+            if rest:
+                items.append(rest)
+            continue
+        if not in_section or not line.strip():
+            continue
+        m = _FOLLOWUP_ITEM_RE.match(line)
+        if m:
+            items.append(m.group(1).strip())
+        else:
+            break  # The section ended; anything after it is not a follow-up.
+    seen, out = set(), []
+    for item in items:
+        if item.lower() not in seen:
+            seen.add(item.lower())
+            out.append(item)
+    return out[:_FOLLOWUP_FILE_MAX]
+
+
+def _followup_title_exists(gh_current, repo_name, title):
+    """True when an open issue with this exact title already exists; None when
+    the search failed and the answer is unknown — the caller then files anyway
+    (the record-layer dedup covers retries, and losing a follow-up is worse
+    than a rare duplicate)."""
+    try:
+        found = gh_current.search_issues('repo:%s is:issue is:open in:title "%s"'
+                                         % (repo_name, title.replace('"', '\\"')))
+        return bool(getattr(found, "total_count", 0))
+    except Exception as e:  # noqa: BLE001 -- dedup search is best effort
+        logger.warning("Follow-up dedup search failed for %s: %s", repo_name, e)
+        return None
+
+
+def _file_review_followups(gh_current, repo_name, gh_repo, issue, issue_id, critique):
+    """File a review's non-blocking 'Follow-ups' as separate GitHub issues.
+
+    A reviewer that Approves may still list corner cases under 'Follow-ups'
+    (see ``reviewer_prompt``); they must not block the fix and must not be
+    lost, so each becomes its own tracked issue, worked separately. NON-BLOCKING
+    by contract: every failure is logged and swallowed — a review that Approves
+    is never held up or failed by filing. Deduplicated twice: against this
+    issue's processed record (retries never refile) and against open issues
+    with the same title (a re-run in another process does not duplicate
+    either). Returns the titles filed this call.
+    """
+    try:
+        items = _parse_review_followups(critique)
+        if not items:
+            return []
+        # Titles already filed for this issue, from its processed record.
+        rec = load_processed().get(issue_id) or {}
+        already = set(rec.get("review_followups") or [])
+        num = getattr(issue, "number", None)
+        todo = []
+        for item in items:
+            title = ("Review follow-up (#%s): %s" % (num if num is not None else "?", item))[:200]
+            if title in already:
+                continue
+            if _followup_title_exists(gh_current, repo_name, title):
+                # Already tracked (filed by an earlier run): remember it so
+                # this issue's retries stop searching for it.
+                already.add(title)
+                continue
+            todo.append((title, item))
+        filed = []
+        if todo:
+            # Ensure both labels exist once; cheap no-ops when already present.
+            for lbl in ("automated-fix", "review-followup"):
+                github_ops._ensure_label(gh_repo, lbl)
+            for title, item in todo:
+                body = ("🤖 **Review follow-up** — filed automatically by the review panel.\n\n"
+                        "The reviewers approved the fix but flagged this corner case as "
+                        "non-blocking. It is tracked here so it is worked separately and "
+                        "never holds up a fix again.\n\n"
+                        "> %s\n" % item)
+                if isinstance(num, int):
+                    body += "\nSource: https://github.com/%s/issues/%d" % (repo_name, num)
+                gh_repo.create_issue(title=title, body=body,
+                                     labels=["automated-fix", "review-followup"])
+                filed.append(title)
+                logger.info("Filed review follow-up for %s: %s", issue_id, title)
+        # Record the filed titles on the issue's record so retries never refile.
+        if filed or (already - set(rec.get("review_followups") or [])):
+            def _record(current):
+                """Append the known titles; a removed record is simply gone."""
+                cur = current.get(issue_id)
+                if cur is None:
+                    return
+                cur["review_followups"] = sorted(set(cur.get("review_followups") or []) | already)
+            update_processed(_record)
+        return filed
+    except Exception as e:  # noqa: BLE001 -- filing never blocks a review
+        logger.warning("Could not file review follow-ups for %s: %s", issue_id, e)
+        return []
+
+
+def _spend_gate_hold_seconds(config):
+    """Seconds this review should HOLD while the AI spend gate is shut, else 0.
+
+    Fleet rule 1.10: when today's paid AI spend reaches the gate, paid models
+    stop being offered (unavailable_reason "spend_gate") until local midnight
+    or a person's Continue. A review that needs such a model cannot run, so it
+    must HOLD and re-check when the gate reopens — queue_for_retry would burn
+    its bounded retries against a gate that stays shut for hours and escalate a
+    fix to a person over it. Returns >0 only when the gate is closed AND at
+    least one reviewer-eligible candidate is gate-blocked: the gate — not a
+    missing configuration — is why no reviewer could be seated.
+    """
+    try:
+        if not ai_spend.closed(config):
+            return 0.0
+        candidates = llm_client._enumerate_candidates(config)
+    except Exception as e:  # noqa: BLE001 -- the gate check must never block review
+        logger.debug("review_fix: spend-gate hold check failed: %s", e)
+        return 0.0
+    patterns = _panel_allowlist(config)
+    gated = [c for c in candidates
+             if not c.get("available", True) and c.get("unavailable_reason") == "spend_gate"
+             and (not patterns or _model_allowed(c.get("model"), patterns))]
+    if not gated:
+        return 0.0
+    return max(0.0, ai_spend.seconds_left_today())
 
 
 def _frontier_rework_local(last_failure, used_model_out):
@@ -4247,6 +4425,19 @@ def review_fix(repo_path, issue_body, proposed_fixes, force_cloud=None, task_id=
     panel_keys = {m.get("candidate", {}).get("key") for m in reviewers if m.get("candidate", {}).get("key")}
     for r in reviewers:
         r["seated_panel_keys"] = panel_keys
+
+    # The AI spend gate may be the very reason no reviewer could be seated:
+    # paid models stop being offered while it is shut. HOLD rather than
+    # queue_for_retry — the gate stays shut for hours, and burning the bounded
+    # retry budget against it would escalate a fix to a human over a gate that
+    # reopens on its own at local midnight (or on a person's Continue).
+    if not reviewers:
+        _hold_s = _spend_gate_hold_seconds(config)
+        if _hold_s > 0:
+            logger.warning("review_fix: AI spend gate is closed (%.0f s until it reopens); "
+                           "holding review instead of queueing for retry.", _hold_s)
+            return {"status": "spend_gate_hold", "reason": "ai_spend_gate_closed",
+                    "retry_after_s": _hold_s}
 
     if not reviewers and _panel_allowlist(config):
         # Frontier-only policy: never fall back to an arbitrary model.
@@ -6747,6 +6938,16 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                         return False, "Waiting for eligible local capacity"
                 except (ValueError, TypeError):
                     logger.warning("%s: invalid local retry timestamp or poll interval", issue_id)
+        if issue_info.get("status") == "awaiting_spend_gate":
+            # The AI spend gate was shut when this review was held. It reopens
+            # at local midnight or when a person continues spend — re-check now
+            # and resume the held fix the moment it does. No retry timer here:
+            # the gate, not the clock, decides when this runs again.
+            if ai_spend.closed(config):
+                return False, ("Review held: AI spend gate closed "
+                               "(resumes at local midnight or on Continue)")
+            logger.info("AI spend gate reopened; resuming held review for %s.", issue_id)
+            # Fall through: the saved pending_fix is reused below, like awaiting_review.
         if issue_info.get("status") == "awaiting_review":
             last_attempt = issue_info.get("timestamp")
             if last_attempt:
@@ -7054,7 +7255,7 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                     used_model_out = {}
 
                     # --- Resume from awaiting_review ---
-                    pending_fix = issue_info.get("pending_fix") if attempt == 1 and issue_info.get("status") in ("awaiting_review", "awaiting_local") else None
+                    pending_fix = issue_info.get("pending_fix") if attempt == 1 and issue_info.get("status") in ("awaiting_review", "awaiting_local", "awaiting_spend_gate") else None
                     parse_feedback = {}
                     if pending_fix:
                         logger.info(f"Resuming from queued review for {issue_id} using saved fix.")
@@ -7252,6 +7453,41 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                                 raise llm_client.LmPoolDispatchUnknown(review.get("reason") or "Local dispatch outcome unknown")
                             if isinstance(review, dict) and review.get("status") == "local_unavailable":
                                 raise llm_client.LmPoolUnavailable(review.get("reason") or "Local pool unavailable")
+                            if isinstance(review, dict) and review.get("status") == "spend_gate_hold":
+                                # The AI spend gate is shut and this review needs a
+                                # paid reviewer. HOLD — re-check when the gate reopens
+                                # (local midnight or Continue) instead of burning the
+                                # bounded retry budget and escalating a fix to a human
+                                # over a gate that reopens on its own.
+                                _hold_reason = review.get("reason") or "ai_spend_gate_closed"
+                                logger.info(f"Review held for {issue_id}: {_hold_reason}. "
+                                            f"Resumes when the AI spend gate reopens.")
+                                original_body = issue.body.strip() if issue.body else ""
+                                stamp = datetime.now().isoformat()
+
+                                def hold_spend_gate(current, stamp=stamp, confidence=confidence,
+                                                    fixes=fixes, original_body=original_body,
+                                                    builder_key=built_key, reason=_hold_reason):
+                                    """Replace pending review, retaining the retry budget
+                                    and any follow-ups already filed for this issue."""
+                                    prev = current.get(issue_id) or {}
+                                    current[issue_id] = {
+                                        **_retry_budget(prev),
+                                        "status": "awaiting_spend_gate",
+                                        "reason": reason,
+                                        "timestamp": stamp,
+                                        "pending_fix": {"confidence": confidence, "fixes": fixes,
+                                                        "builder_key": list(builder_key) if builder_key else None},
+                                        "original_body": original_body,
+                                    }
+                                    if prev.get("review_followups"):
+                                        current[issue_id]["review_followups"] = prev["review_followups"]
+
+                                update_processed(hold_spend_gate)
+                                local_requests.retire_completed(issue_id)
+                                update_task_state(task_id=issue_id, action="end")
+                                return False, ("Review held: AI spend gate closed "
+                                               "(resumes at local midnight or on Continue).")
                             pending_review_fix = None
                             # --- Handle Queue for Retry ---
                             if isinstance(review, dict) and review.get("status") == "queue_for_retry":
@@ -7263,15 +7499,19 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                                 def queue_review(current, stamp=stamp, confidence=confidence,
                                                  fixes=fixes, original_body=original_body,
                                                  builder_key=built_key):
-                                    """Replace pending review, retaining the fresh retry budget."""
+                                    """Replace pending review, retaining the fresh retry
+                                    budget and any follow-ups already filed for this issue."""
+                                    prev = current.get(issue_id) or {}
                                     current[issue_id] = {
-                                        **_retry_budget(current.get(issue_id)),
+                                        **_retry_budget(prev),
                                         "status": "awaiting_review",
                                         "timestamp": stamp,
                                         "pending_fix": {"confidence": confidence, "fixes": fixes,
                                                         "builder_key": list(builder_key) if builder_key else None},
                                         "original_body": original_body,
                                     }
+                                    if prev.get("review_followups"):
+                                        current[issue_id]["review_followups"] = prev["review_followups"]
 
                                 update_processed(queue_review)
                                 local_requests.retire_completed(issue_id)
@@ -7282,6 +7522,14 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                             review_conf = review.get("confidence", 0.0)
                             review_verdict = review.get("verdict", "Reject")
                             critique = review.get("critique", "")
+
+                            # An approved review may still list non-blocking corner
+                            # cases under 'Follow-ups'; file each as its own issue so
+                            # it is worked separately instead of dying in the critique.
+                            # Non-blocking by contract: failures are logged, never raised.
+                            if review_verdict == "Approve":
+                                _file_review_followups(gh_current, repo_name, repo_obj,
+                                                       issue, issue_id, critique)
 
                             # Rejected: pass the critique to the next attempt.
                             if review_verdict == "Reject":
