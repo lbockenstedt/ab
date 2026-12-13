@@ -4,7 +4,7 @@ import json
 import re
 
 FREE_STALL_LIMIT = 2   # consecutive non-improving free/local rounds before escalating or stopping
-FREE_MAX_ROUNDS = 20   # hard safety fuse on free/local rounds per head so oscillation cannot spin forever
+FREE_MAX_ROUNDS = 20   # unconditional safety fuse on free/local rounds per head (applies even when cloud escalation is unlocked) so oscillation cannot spin forever
 
 
 def is_free_provider(provider, model=None, cost_tier=None):
