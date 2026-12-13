@@ -741,7 +741,7 @@ def run_local_fix_agent(call_llm_fn, messages, repo_checkout_path, *, max_iterat
                 conversation.append({"role": "assistant", "content":
                                      "Final JSON not accepted: it proposes edits before a successful read_file."})
                 conversation.append({"role": "user", "content":
-                                     "Call read_file on each existing file you will change, then return the final JSON."})
+                                     "Before proposing edits to existing files, use read_file to inspect repository source. Call read_file on each existing file you will change, then return the final JSON."})
                 continue
             calls = result.get("tool_calls") or []
             if not calls:
