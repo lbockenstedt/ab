@@ -62,7 +62,8 @@ def _load_ns(want_funcs, extra_ns=None):
     segs = []
     want_assigns = {
         "_REVIEW_TOOLS", "_REVIEW_TOOL_MAX_ITER", "_REVIEW_TOOL_MAX_FILES",
-        "_REVIEW_FILE_MAX_CHARS", "_REVIEWER_JSON_SCHEMA", "_DIFF_FILE_HEADER_RE",
+        "_REVIEW_FILE_MAX_CHARS", "_REVIEW_CONTEXT_MAX_CHARS", "_REVIEWER_JSON_SCHEMA",
+        "_DIFF_FILE_HEADER_RE",
         "_PLAIN_FILE_HEADER_RE",
         "_REVIEW_PANEL_MAX", "_REVIEW_PANEL_MIN", "DEFAULT_PANEL_ALLOWLIST",
     }
