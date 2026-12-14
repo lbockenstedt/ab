@@ -532,9 +532,14 @@ class MutatingRepoToolExecutor(RepoToolExecutor):
             raise ValueError("file does not exist — use create_file for new files")
         if not search:
             raise ValueError("search must be non-empty exact text from the file")
-        # Read the file without newline translation so matches are byte-exact.
-        with open(target, "r", encoding="utf-8", newline="") as f:
+        # Read with universal newlines, like read_file and parse_and_apply, so CRLF
+        # files match the LF text the model saw; keep CRLF endings when writing.
+        with open(target, "rb") as f:
+            crlf = b"\r\n" in f.read()
+        with open(target, "r", encoding="utf-8") as f:
             text = f.read()
+        search = search.replace("\r\n", "\n")
+        replace = (replace or "").replace("\r\n", "\n")
         # The search text must occur exactly once.
         count = text.count(search)
         if count == 0:
@@ -545,7 +550,7 @@ class MutatingRepoToolExecutor(RepoToolExecutor):
                              "lines so it matches exactly once")
         # Save the original for rollback, then write the change.
         self._remember(target)
-        with open(target, "w", encoding="utf-8", newline="") as f:
+        with open(target, "w", encoding="utf-8", newline="\r\n" if crlf else "\n") as f:
             f.write(text.replace(search, replace or "", 1))
         self._edit_ops.append({"file": self._relpath(target), "search": search, "replace": replace or ""})
         self.edits += 1
@@ -741,7 +746,7 @@ def run_local_fix_agent(call_llm_fn, messages, repo_checkout_path, *, max_iterat
                 conversation.append({"role": "assistant", "content":
                                      "Final JSON not accepted: it proposes edits before a successful read_file."})
                 conversation.append({"role": "user", "content":
-                                     "Call read_file on each existing file you will change, then return the final JSON."})
+                                     "Before proposing edits to existing files, use read_file to inspect repository source. Call read_file on each existing file you will change, then return the final JSON."})
                 continue
             calls = result.get("tool_calls") or []
             if not calls:

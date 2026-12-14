@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from github import Github, GithubException
 
 # Boundary rules, the LLM client, and branch-naming/push policy.
+import ai_spend
 import feature_boundary
 import fix_update_guard
 import github_ops
@@ -2467,6 +2468,15 @@ _REVIEW_TOOL_MAX_ITER = 7  # >= _REVIEW_TOOL_MAX_FILES + 1, so the file budget b
 # Most files one reviewer may fetch, and the most characters returned per file.
 _REVIEW_TOOL_MAX_FILES = 5
 _REVIEW_FILE_MAX_CHARS = 20000
+# Total characters of inline "FULL FILE" context embedded up front. The old
+# build embedded up to _REVIEW_TOOL_MAX_FILES whole files at _REVIEW_FILE_MAX_CHARS
+# each (~100k chars / ~25k tokens) on top of a 60k-char diff, so a review
+# conversation could reach ~40k tokens — past the size at which the local pool
+# model (qwen4) degenerates into 18-140 char stub replies on the multi-turn
+# review format (measured 2026-12-13: 28k-token prompt -> 18 chars, 38k -> 140).
+# This cap keeps the inline context inside the model's working envelope; the
+# fetch_repo_file tool still covers genuinely out-of-context questions.
+_REVIEW_CONTEXT_MAX_CHARS = 24000
 # The reviewer's required output shape (confidence/verdict/critique) — passed
 # as claude_cli's --json-schema so the CLI itself validates + pre-parses the
 # response (structured_output) instead of the caller regex-extracting a
@@ -2690,13 +2700,24 @@ def _full_file_context(repo, head_sha, prompt, can_fetch_itself, checkout_path=N
     # Fetch each touched file (up to the file limit); failures are skipped.
     paths = _diff_context_paths(prompt, _REVIEW_TOOL_MAX_FILES)
     blocks = []
+    used = 0
+    omitted = []
     for p in paths:
         try:
             out = _fetch_repo_file_for_review(repo, head_sha, p, checkout_path=checkout_path)
         except Exception:  # noqa: BLE001 — context is optional; skip this file
             continue
-        if "content" in out:
-            blocks.append("\n--- FULL FILE: %s ---\n%s\n" % (p, out["content"]))
+        if "content" not in out:
+            continue
+        # Stop embedding whole files once the context budget is spent: the rest
+        # are reachable via fetch_repo_file (or are already windowed by pattern).
+        # A bounded context beats a complete one that pushes the model past its
+        # working envelope into stub replies.
+        if used + len(out["content"]) > _REVIEW_CONTEXT_MAX_CHARS:
+            omitted.append(p)
+            continue
+        blocks.append("\n--- FULL FILE: %s ---\n%s\n" % (p, out["content"]))
+        used += len(out["content"])
     # No files fetched: no addendum.
     if not blocks:
         return ""
@@ -2704,13 +2725,22 @@ def _full_file_context(repo, head_sha, prompt, can_fetch_itself, checkout_path=N
     why = ("this reviewer can't fetch files on its own"
            if not can_fetch_itself else
            "you do NOT need to spend your fetch budget re-reading them")
-    return (
+    addendum = (
         "\n\nThe file(s) below are shown in FULL (not just the diff above) — %s. "
         "Use them to verify whether a referenced symbol exists elsewhere in the "
         "file, an import is already present above the visible diff, etc. Do not "
         "reject or call something 'unverifiable' when the file below would "
         "settle it:\n" % why
-    ) + "".join(blocks)
+    )
+    if omitted and can_fetch_itself:
+        # Be explicit so a reviewer doesn't treat the missing files as "not there".
+        addendum += ("\nNote: %s %s shown in full to keep this review within the "
+                     "model's working context. Use fetch_repo_file (with a `pattern` "
+                     "argument for large files) to inspect them if a specific "
+                     "uncertainty requires it.\n"
+                     % ("were omitted" if len(omitted) > 1 else "was omitted",
+                        ", ".join(omitted)))
+    return addendum + "".join(blocks)
 
 
 def _run_reviewer_turn(prompt, system_prompt, reviewer_candidate, task_id, repo, head_sha,
@@ -2922,9 +2952,12 @@ def _run_reviewer_turn(prompt, system_prompt, reviewer_candidate, task_id, repo,
                                 "— decide from what you've already seen" % _REVIEW_TOOL_MAX_FILES}
             else:
                 out = {"error": f"unknown tool: {name}"}
-            # Feed the tool result back to the model, capped in size.
+            # Feed the tool result back to the model, capped in size. The cap is
+            # deliberately tighter than the inline-context budget: a reviewer that
+            # fetches several large files would otherwise re-grow the conversation
+            # past the size at which the local pool model degrades into stubs.
             messages.append({"role": "tool", "name": name or "unknown",
-                             "content": json.dumps(out)[:_REVIEW_FILE_MAX_CHARS + 500],
+                             "content": json.dumps(out)[:_REVIEW_CONTEXT_MAX_CHARS // 2],
                              "tool_call_id": tc.get("id") or f"call_{name}"})
     # Reached either by exhausting the iteration budget or by a narration-only
     # turn above. In both cases `last_text` is something the model said while
@@ -3758,6 +3791,34 @@ def _truncate_diff(text, limit):
         "one; use fetch_repo_file to read the omitted code.]" % (len(kept), len(text) - len(kept)))
 
 
+# One file's patch is capped here before the whole diff is capped, so a single
+# large file cannot consume the entire diff budget and starve the other changed
+# files the reviewer needs (the flat-cap-only issue path let this happen).
+_REVIEW_DIFF_PER_FILE_CHARS = 20000
+
+
+def _cap_diff_per_file(diff_text, per_file_chars):
+    """Cap each file's section of a unified diff independently, on a line boundary.
+
+    Splits on `diff --git` headers; content before the first header (rare) is
+    kept as-is. A file whose section exceeds `per_file_chars` is cut at the last
+    newline before the cap with a truncation marker, mirroring _truncate_diff.
+    """
+    if not diff_text or _DIFF_FILE_HEADER_RE.search(diff_text) is None:
+        return diff_text
+    # Split into (header_line, section) pairs; content before the first header
+    # becomes a leading section with an empty header.
+    parts = re.split(r"(?m)^(?=diff --git )", diff_text)
+    capped = []
+    for part in parts:
+        if not part:
+            continue
+        if len(part) > per_file_chars:
+            part = _truncate_diff(part, per_file_chars)
+        capped.append(part)
+    return "".join(capped)
+
+
 # Extra instruction added when a reviewer's reply had no JSON object.
 _REVIEWER_RETRY_NOTE = (
     "\n\nYour previous reply was not a JSON object. Reply with ONLY one JSON object and no "
@@ -4143,7 +4204,10 @@ def _run_review_ladder(reviewers, review_one, pass_confidence):
     ``queue_for_retry`` and a filter Reject ends the panel, both before the
     frontier is paid for. Only the frontier model's own verdict can Approve, and only at
     ``pass_confidence`` or more. A frontier that gives no verdict (or whose
-    seat was answered by an escalated fallback model) is queued for retry.
+    seat was answered by an escalated fallback model) is queued for retry —
+    UNLESS the LM filter seats all Approve at ``pass_confidence`` or more, in
+    which case a deliberate, logged fallback lets their verdict stand instead
+    of stalling every fix on a frontier outage.
     """
     *filters, frontier_r = reviewers
     votes, failed_reviewers, rejected = _run_review_filters(filters, reviewers, review_one, pass_confidence)
@@ -4152,6 +4216,20 @@ def _run_review_ladder(reviewers, review_one, pass_confidence):
     # The frontier reviewer's own verdict is the gate.
     vote, _failed = review_one(frontier_r)
     if vote is None or "escalated_to" in vote:
+        # Deliberate fallback, never silent: a frontier outage must not stall
+        # every fix. When the LM filter seats all Approve at or above the bar,
+        # their verdict stands in the frontier's place. (Every vote in ``votes``
+        # is a valid Approve here: a Reject or a failed seat returned before
+        # the frontier was ever called.) Below the bar, the fix cannot carry
+        # itself and is queued for retry as before.
+        filter_confs = [float(v.get("confidence") or 0) for v in votes]
+        if votes and all(c >= pass_confidence for c in filter_confs):
+            confidence = sum(filter_confs) / len(filter_confs)
+            logger.warning("review_fix: frontier reviewer %s gave no verdict — the LM filter "
+                           "panel Approve stands (confidence %.2f >= %.2f); stage local_fallback.",
+                           frontier_r["name"], confidence, pass_confidence)
+            return _ladder_result(votes, reviewers, failed_reviewers, "Approve", confidence,
+                                  "local_fallback", pass_confidence)
         logger.warning("review_fix: frontier reviewer %s gave no verdict; queued for retry.",
                        frontier_r["name"])
         return {"status": "queue_for_retry",
@@ -4163,6 +4241,166 @@ def _run_review_ladder(reviewers, review_one, pass_confidence):
     return _ladder_result(votes, reviewers, failed_reviewers,
                           "Approve" if passed else "Reject", confidence, "frontier",
                           pass_confidence)
+
+
+#: How many follow-up items one review may file: a reviewer listing more than
+#: this is misusing the section, and the first lines are the real ones.
+_FOLLOWUP_FILE_MAX = 10
+
+# A 'Follow-ups' section header (the section reviewer_prompt asks for), with an
+# optional bullet, bold markers or "(non-blocking)" aside, and an optional
+# colon followed by an inline item. Prose that merely mentions "follow-up"
+# without one of those shapes never matches.
+_FOLLOWUP_HEADER_RE = re.compile(
+    r"^\s*(?:[-*]\s*)?\*{0,2}\s*follow[\s\-]?ups?\*{0,2}\s*(?:\([^)]*\))?\s*(?::\s*(.*))?$",
+    re.IGNORECASE)
+# One follow-up line: "- a", "* a", "• a", "1. a" or "1) a".
+_FOLLOWUP_ITEM_RE = re.compile(r"^\s*(?:[-*•]|\d{1,2}[.)])\s+(.+?)\s*$")
+
+
+def _parse_review_followups(critique):
+    """The reviewer's non-blocking 'Follow-ups' items from a critique, one per line.
+
+    ``reviewer_prompt`` tells reviewers that a corner case which is unlikely,
+    fails safe and breaks nothing is NOT a blocker: list it under 'Follow-ups'
+    and still Approve. This recovers those lines so each can be filed as its
+    own tracked issue instead of dying in the critique prose. Tolerates the
+    header as a bare line ("Follow-ups", "**Follow-ups**", "- Follow-ups") or
+    with an inline item ("Follow-ups: a"); items are bullet/number lines.
+    Stops at the first non-item line after the header, so unrelated prose is
+    never mistaken for a follow-up. Dedupes (reviewers may list the same case
+    twice) and caps at ``_FOLLOWUP_FILE_MAX``.
+    """
+    critique = str(critique or "")
+    if "follow" not in critique.lower():
+        return []
+    items, in_section = [], False
+    for line in critique.splitlines():
+        m = _FOLLOWUP_HEADER_RE.match(line)
+        if m:
+            in_section = True
+            rest = (m.group(1) or "").strip()
+            if rest:
+                items.append(rest)
+            continue
+        if not in_section or not line.strip():
+            continue
+        m = _FOLLOWUP_ITEM_RE.match(line)
+        if m:
+            items.append(m.group(1).strip())
+        else:
+            break  # The section ended; anything after it is not a follow-up.
+    seen, out = set(), []
+    for item in items:
+        if item.lower() not in seen:
+            seen.add(item.lower())
+            out.append(item)
+    return out[:_FOLLOWUP_FILE_MAX]
+
+
+def _followup_title_exists(gh_current, repo_name, title):
+    """True when an open issue with this exact title already exists; None when
+    the search failed and the answer is unknown — the caller then files anyway
+    (the record-layer dedup covers retries, and losing a follow-up is worse
+    than a rare duplicate)."""
+    try:
+        found = gh_current.search_issues('repo:%s is:issue is:open in:title "%s"'
+                                         % (repo_name, title.replace('"', '\\"')))
+        return bool(getattr(found, "total_count", 0))
+    except Exception as e:  # noqa: BLE001 -- dedup search is best effort
+        logger.warning("Follow-up dedup search failed for %s: %s", repo_name, e)
+        return None
+
+
+def _file_review_followups(gh_current, repo_name, gh_repo, issue, issue_id, critique):
+    """File a review's non-blocking 'Follow-ups' as separate GitHub issues.
+
+    A reviewer that Approves may still list corner cases under 'Follow-ups'
+    (see ``reviewer_prompt``); they must not block the fix and must not be
+    lost, so each becomes its own tracked issue, worked separately. NON-BLOCKING
+    by contract: every failure is logged and swallowed — a review that Approves
+    is never held up or failed by filing. Deduplicated twice: against this
+    issue's processed record (retries never refile) and against open issues
+    with the same title (a re-run in another process does not duplicate
+    either). Returns the titles filed this call.
+    """
+    try:
+        items = _parse_review_followups(critique)
+        if not items:
+            return []
+        # Titles already filed for this issue, from its processed record.
+        rec = load_processed().get(issue_id) or {}
+        already = set(rec.get("review_followups") or [])
+        num = getattr(issue, "number", None)
+        todo = []
+        for item in items:
+            title = ("Review follow-up (#%s): %s" % (num if num is not None else "?", item))[:200]
+            if title in already:
+                continue
+            if _followup_title_exists(gh_current, repo_name, title):
+                # Already tracked (filed by an earlier run): remember it so
+                # this issue's retries stop searching for it.
+                already.add(title)
+                continue
+            todo.append((title, item))
+        filed = []
+        if todo:
+            # Ensure both labels exist once; cheap no-ops when already present.
+            for lbl in ("automated-fix", "review-followup"):
+                github_ops._ensure_label(gh_repo, lbl)
+            for title, item in todo:
+                body = ("🤖 **Review follow-up** — filed automatically by the review panel.\n\n"
+                        "The reviewers approved the fix but flagged this corner case as "
+                        "non-blocking. It is tracked here so it is worked separately and "
+                        "never holds up a fix again.\n\n"
+                        "> %s\n" % item)
+                if isinstance(num, int):
+                    body += "\nSource: https://github.com/%s/issues/%d" % (repo_name, num)
+                gh_repo.create_issue(title=title, body=body,
+                                     labels=["automated-fix", "review-followup"])
+                filed.append(title)
+                logger.info("Filed review follow-up for %s: %s", issue_id, title)
+        # Record the filed titles on the issue's record so retries never refile.
+        if filed or (already - set(rec.get("review_followups") or [])):
+            def _record(current):
+                """Append the known titles; a removed record is simply gone."""
+                cur = current.get(issue_id)
+                if cur is None:
+                    return
+                cur["review_followups"] = sorted(set(cur.get("review_followups") or []) | already)
+            update_processed(_record)
+        return filed
+    except Exception as e:  # noqa: BLE001 -- filing never blocks a review
+        logger.warning("Could not file review follow-ups for %s: %s", issue_id, e)
+        return []
+
+
+def _spend_gate_hold_seconds(config):
+    """Seconds this review should HOLD while the AI spend gate is shut, else 0.
+
+    Fleet rule 1.10: when today's paid AI spend reaches the gate, paid models
+    stop being offered (unavailable_reason "spend_gate") until local midnight
+    or a person's Continue. A review that needs such a model cannot run, so it
+    must HOLD and re-check when the gate reopens — queue_for_retry would burn
+    its bounded retries against a gate that stays shut for hours and escalate a
+    fix to a person over it. Returns >0 only when the gate is closed AND at
+    least one reviewer-eligible candidate is gate-blocked: the gate — not a
+    missing configuration — is why no reviewer could be seated.
+    """
+    try:
+        if not ai_spend.closed(config):
+            return 0.0
+        candidates = llm_client._enumerate_candidates(config)
+    except Exception as e:  # noqa: BLE001 -- the gate check must never block review
+        logger.debug("review_fix: spend-gate hold check failed: %s", e)
+        return 0.0
+    patterns = _panel_allowlist(config)
+    gated = [c for c in candidates
+             if not c.get("available", True) and c.get("unavailable_reason") == "spend_gate"
+             and (not patterns or _model_allowed(c.get("model"), patterns))]
+    if not gated:
+        return 0.0
+    return max(0.0, ai_spend.seconds_left_today())
 
 
 def _frontier_rework_local(last_failure, used_model_out):
@@ -4248,6 +4486,19 @@ def review_fix(repo_path, issue_body, proposed_fixes, force_cloud=None, task_id=
     for r in reviewers:
         r["seated_panel_keys"] = panel_keys
 
+    # The AI spend gate may be the very reason no reviewer could be seated:
+    # paid models stop being offered while it is shut. HOLD rather than
+    # queue_for_retry — the gate stays shut for hours, and burning the bounded
+    # retry budget against it would escalate a fix to a human over a gate that
+    # reopens on its own at local midnight (or on a person's Continue).
+    if not reviewers:
+        _hold_s = _spend_gate_hold_seconds(config)
+        if _hold_s > 0:
+            logger.warning("review_fix: AI spend gate is closed (%.0f s until it reopens); "
+                           "holding review instead of queueing for retry.", _hold_s)
+            return {"status": "spend_gate_hold", "reason": "ai_spend_gate_closed",
+                    "retry_after_s": _hold_s}
+
     if not reviewers and _panel_allowlist(config):
         # Frontier-only policy: never fall back to an arbitrary model.
         patterns = _panel_allowlist(config)
@@ -4295,11 +4546,12 @@ def review_fix(repo_path, issue_body, proposed_fixes, force_cloud=None, task_id=
             logger.debug(f"review_fix: git diff unavailable ({e}); using file bodies")
             diff_text = ""
         # No caller-side budgeting on this path (raw working-tree diff, not the
-        # per-file-capped PR diff above) — cap it ourselves. Matches _PANEL_DIFF_CHARS
-        # in pr_review.py and d504df3's reasoning: local Ollama models default to
-        # num_ctx=32768 tokens (~130K+ chars), so this is still comfortably inside
-        # every configured provider's context window.
-        diff_text = _truncate_diff(diff_text, 60000)
+        # per-file-capped PR diff above) — cap it ourselves. A flat cap alone lets
+        # one large file's diff consume the entire budget, starving the other
+        # changed files the reviewer needs; cap each file's patch first (as
+        # _pr_diff_text does), then the total. Matches _PANEL_DIFF_CHARS /
+        # _PANEL_PATCH_CHARS in pr_review.py.
+        diff_text = _truncate_diff(_cap_diff_per_file(diff_text, _REVIEW_DIFF_PER_FILE_CHARS), 60000)
     # Use the diff if there is one; otherwise list the proposed file contents (capped).
     if diff_text.strip():
         fix_details = diff_details(diff_text)
@@ -5233,6 +5485,13 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
     relevant_files = list(files_override) if files_override else identify_files_to_fix(repo_path, _loc, error_context, retarget=retarget, avoid_paths=avoid_paths)
     if not relevant_files:
         logger.warning(f"No specific files identified for issue. Attempting general fix.")
+    # Record the localization outcome for the caller's fix loop: an issue whose
+    # files could not be localized is underspecified — too little detail to know
+    # what is wrong — and the loop's escalation handler classifies on this signal
+    # before holding for human review (see classify_fix_failure). Written before
+    # the LLM call so it survives a picker dead-end.
+    if isinstance(used_model_out, dict):
+        used_model_out["files_identified"] = bool(relevant_files)
     # Bound the prompt: cap file count, per-file chars, and total chars so the
     # request stays under provider limits (groq 413, ollama truncation) and the
     # returned fix JSON parses cleanly instead of hitting "unmatched '}'".
@@ -5526,6 +5785,91 @@ def next_attempt_requirements(prev_reqs, failure_kind, tried_key, config):
         must_escalate_to_human=prev_reqs.must_escalate_to_human,
         pin_key=prev_reqs.pin_key,
         exclude_models=tuple(exclude),
+    )
+
+
+# Failure kinds that mean the run never had enough to act on: the provider died
+# mid-attempt, or the model returned nothing applicable. These are diagnostic
+# gaps in the ISSUE's detail, not difficulty of the fix.
+_UNDERSPECIFIED_FAILURE_KINDS = frozenset(
+    {"error", "no_edits", "empty_response", "no_json"})
+
+# Failure kinds where a fix was actually attempted and failed on merit: review
+# rejection, low confidence, QA failure, partial application, or anchor misses
+# on an identified file. The fix is hard; the issue is not vague.
+_COMPLEX_FIX_FAILURE_KINDS = frozenset(
+    {"review_rejected", "low_confidence", "qa_failed", "partial_edit_rejected",
+     "edit_anchor_miss"})
+
+
+def classify_fix_failure(last_failure, files_identified):
+    """Classify a fix run that dead-ended as "complex_fix" or
+    "underspecified_issue" before the human-escalation path fires.
+
+    The fix loop holds for human review whenever the picker dead-ends (every
+    candidate excluded, or nothing meets the requirements). That conflates two
+    very different situations, so this splits them:
+
+    - "underspecified_issue": there is too little detail to know what is
+      wrong — localization could not identify any file to target
+      (``files_identified is False``), or the run died diagnostically (a
+      provider error, or nothing applicable came back) before a fix could take
+      shape. These SHOULD escalate to a human, with a comment that asks for the
+      missing detail.
+    - "complex_fix": the issue was localizable and a fix was actually attempted
+      but failed on merit (review rejection, low confidence, QA failure,
+      partial application, anchor misses), or candidates were burned while a
+      fix was being attempted. These should NOT escalate yet: the loop gets one
+      more autonomous attempt with a rotated candidate set
+      (rotated_attempt_requirements) before considering a human.
+
+    ``last_failure`` is the run's structured failure record ({"kind": ...}), or
+    {} when no attempt recorded one; ``files_identified`` is the latest
+    localization outcome — True when identify_files_to_fix named at least one
+    file, False when it named none, None when localization never ran (or its
+    outcome is unknown). Pure: no LLM call, no I/O."""
+    kind = str((last_failure or {}).get("kind") or "")
+    # Primary underspecified signal: localization named no target file. No
+    # candidate rotation can supply the detail the issue is missing.
+    if files_identified is False:
+        return "underspecified_issue"
+    # A fix was attempted and failed on merit: the fix is hard, not the issue
+    # vague. (An unlocalized issue already returned above.)
+    if kind in _COMPLEX_FIX_FAILURE_KINDS:
+        return "complex_fix"
+    # Diagnostic failure: the model never had enough to act on.
+    if kind in _UNDERSPECIFIED_FAILURE_KINDS:
+        return "underspecified_issue"
+    # A localized target plus any other kind (malformed JSON, unsafe rewrite,
+    # fleet-owned file, ...) means candidates were burned while a fix was
+    # actually being attempted — complex.
+    if files_identified is True:
+        return "complex_fix"
+    # No signal at all (e.g. a resumed run whose first attempt never localized):
+    # keep the old human-escalation default rather than guess.
+    return "underspecified_issue"
+
+
+def rotated_attempt_requirements(prev_reqs):
+    """One autonomous second chance for a complex fix (see classify_fix_failure).
+
+    The accumulated ``exclude_models`` is what dead-ends the picker on a
+    well-specified issue: every failed attempt adds the model it just tried,
+    and once every candidate is excluded select_model() returns nothing. This
+    resets that exclusion set so the full candidate set is reconsidered —
+    ranked as usual — while every other requirement (complexity, context,
+    routing restriction, ``must_escalate_to_human``) is preserved unchanged:
+    the review panel and QA gates are not bypassed, and if the rotated set
+    still dead-ends, the escalation semantics stand."""
+    from model_selection import LlmRequirements
+    return LlmRequirements(
+        complexity=prev_reqs.complexity,
+        needs_structured_output=prev_reqs.needs_structured_output,
+        min_context_tokens=prev_reqs.min_context_tokens,
+        restrict=prev_reqs.restrict,
+        must_escalate_to_human=prev_reqs.must_escalate_to_human,
+        pin_key=prev_reqs.pin_key,
+        exclude_models=(),
     )
 
 
@@ -6747,6 +7091,16 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                         return False, "Waiting for eligible local capacity"
                 except (ValueError, TypeError):
                     logger.warning("%s: invalid local retry timestamp or poll interval", issue_id)
+        if issue_info.get("status") == "awaiting_spend_gate":
+            # The AI spend gate was shut when this review was held. It reopens
+            # at local midnight or when a person continues spend — re-check now
+            # and resume the held fix the moment it does. No retry timer here:
+            # the gate, not the clock, decides when this runs again.
+            if ai_spend.closed(config):
+                return False, ("Review held: AI spend gate closed "
+                               "(resumes at local midnight or on Continue)")
+            logger.info("AI spend gate reopened; resuming held review for %s.", issue_id)
+            # Fall through: the saved pending_fix is reused below, like awaiting_review.
         if issue_info.get("status") == "awaiting_review":
             last_attempt = issue_info.get("timestamp")
             if last_attempt:
@@ -6899,6 +7253,15 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
             # cause instead of truncating it away.
             last_failure = {}
             review_rejections = 0  # reviewer Rejects this run, kept apart from pre-review failures
+            # Complex-fix vs underspecified-issue classification for the
+            # human-escalation path (classify_fix_failure / rotated_attempt_
+            # requirements below): files_identified carries the latest
+            # localization outcome; the rotation flags grant exactly one extra
+            # autonomous attempt to a complex fix before any hold for human
+            # review fires.
+            files_identified = None
+            complex_rotation_done = False
+            rotation_pending = False
             # Final verdict and confidence; reject by default.
             final_verdict = "Reject"
             final_confidence = 0.0
@@ -7035,10 +7398,15 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                 cloud_attempts = 0
             unscored_errors = 0
             while True:
-                if unscored_errors >= max_attempts:
-                    break
-                if not progress.can_continue(config, cloud_attempts, max_attempts):
-                    break
+                # A granted complex-fix rotation (see the LlmHumanEscalationNeeded
+                # handler below) runs one extra autonomous attempt even when the
+                # normal gates would stop the loop; after it, the gates stand.
+                if not rotation_pending:
+                    if unscored_errors >= max_attempts:
+                        break
+                    if not progress.can_continue(config, cloud_attempts, max_attempts):
+                        break
+                rotation_pending = False
                 attempt += 1
                 failure_before = last_failure
                 attempt_receipts = []
@@ -7054,7 +7422,7 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                     used_model_out = {}
 
                     # --- Resume from awaiting_review ---
-                    pending_fix = issue_info.get("pending_fix") if attempt == 1 and issue_info.get("status") in ("awaiting_review", "awaiting_local") else None
+                    pending_fix = issue_info.get("pending_fix") if attempt == 1 and issue_info.get("status") in ("awaiting_review", "awaiting_local", "awaiting_spend_gate") else None
                     parse_feedback = {}
                     if pending_fix:
                         logger.info(f"Resuming from queued review for {issue_id} using saved fix.")
@@ -7252,6 +7620,41 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                                 raise llm_client.LmPoolDispatchUnknown(review.get("reason") or "Local dispatch outcome unknown")
                             if isinstance(review, dict) and review.get("status") == "local_unavailable":
                                 raise llm_client.LmPoolUnavailable(review.get("reason") or "Local pool unavailable")
+                            if isinstance(review, dict) and review.get("status") == "spend_gate_hold":
+                                # The AI spend gate is shut and this review needs a
+                                # paid reviewer. HOLD — re-check when the gate reopens
+                                # (local midnight or Continue) instead of burning the
+                                # bounded retry budget and escalating a fix to a human
+                                # over a gate that reopens on its own.
+                                _hold_reason = review.get("reason") or "ai_spend_gate_closed"
+                                logger.info(f"Review held for {issue_id}: {_hold_reason}. "
+                                            f"Resumes when the AI spend gate reopens.")
+                                original_body = issue.body.strip() if issue.body else ""
+                                stamp = datetime.now().isoformat()
+
+                                def hold_spend_gate(current, stamp=stamp, confidence=confidence,
+                                                    fixes=fixes, original_body=original_body,
+                                                    builder_key=built_key, reason=_hold_reason):
+                                    """Replace pending review, retaining the retry budget
+                                    and any follow-ups already filed for this issue."""
+                                    prev = current.get(issue_id) or {}
+                                    current[issue_id] = {
+                                        **_retry_budget(prev),
+                                        "status": "awaiting_spend_gate",
+                                        "reason": reason,
+                                        "timestamp": stamp,
+                                        "pending_fix": {"confidence": confidence, "fixes": fixes,
+                                                        "builder_key": list(builder_key) if builder_key else None},
+                                        "original_body": original_body,
+                                    }
+                                    if prev.get("review_followups"):
+                                        current[issue_id]["review_followups"] = prev["review_followups"]
+
+                                update_processed(hold_spend_gate)
+                                local_requests.retire_completed(issue_id)
+                                update_task_state(task_id=issue_id, action="end")
+                                return False, ("Review held: AI spend gate closed "
+                                               "(resumes at local midnight or on Continue).")
                             pending_review_fix = None
                             # --- Handle Queue for Retry ---
                             if isinstance(review, dict) and review.get("status") == "queue_for_retry":
@@ -7263,15 +7666,19 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                                 def queue_review(current, stamp=stamp, confidence=confidence,
                                                  fixes=fixes, original_body=original_body,
                                                  builder_key=built_key):
-                                    """Replace pending review, retaining the fresh retry budget."""
+                                    """Replace pending review, retaining the fresh retry
+                                    budget and any follow-ups already filed for this issue."""
+                                    prev = current.get(issue_id) or {}
                                     current[issue_id] = {
-                                        **_retry_budget(current.get(issue_id)),
+                                        **_retry_budget(prev),
                                         "status": "awaiting_review",
                                         "timestamp": stamp,
                                         "pending_fix": {"confidence": confidence, "fixes": fixes,
                                                         "builder_key": list(builder_key) if builder_key else None},
                                         "original_body": original_body,
                                     }
+                                    if prev.get("review_followups"):
+                                        current[issue_id]["review_followups"] = prev["review_followups"]
 
                                 update_processed(queue_review)
                                 local_requests.retire_completed(issue_id)
@@ -7282,6 +7689,14 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                             review_conf = review.get("confidence", 0.0)
                             review_verdict = review.get("verdict", "Reject")
                             critique = review.get("critique", "")
+
+                            # An approved review may still list non-blocking corner
+                            # cases under 'Follow-ups'; file each as its own issue so
+                            # it is worked separately instead of dying in the critique.
+                            # Non-blocking by contract: failures are logged, never raised.
+                            if review_verdict == "Approve":
+                                _file_review_followups(gh_current, repo_name, repo_obj,
+                                                       issue, issue_id, critique)
 
                             # Rejected: pass the critique to the next attempt.
                             if review_verdict == "Reject":
@@ -7414,23 +7829,60 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                             except Exception:  # noqa: BLE001
                                 pass
                             reqs = next_attempt_requirements(reqs, last_failure["kind"], built_key, config)
-                # No model meets the requirements: reset, tell the issue it needs a human, record
-                # that, and stop.
+                # The picker dead-ended on this attempt. Before holding for a
+                # human, classify the failure (classify_fix_failure): an
+                # underspecified issue escalates now with a comment that asks
+                # for the missing detail; a complex fix gets one more autonomous
+                # attempt with a rotated candidate set and only escalates if
+                # that also fails.
                 except llm_client.LlmHumanEscalationNeeded as _human_esc:
                     logger.warning(f"{issue_id}: no candidate meets the fix-generation requirements "
-                                   f"({_human_esc}); holding for human review instead of a silent "
-                                   f"safety-floor fallback.")
+                                   f"({_human_esc}).")
                     try:
                         repo_git.git.reset("--hard", "HEAD")
                         repo_git.git.clean("-fd")
                     except Exception:  # noqa: BLE001
                         pass
+                    # The latest localization outcome wins; earlier attempts'
+                    # signal is kept when this one never localized (a resumed
+                    # run's first attempt, say).
+                    _located = (used_model_out or {}).get("files_identified")
+                    if _located is not None:
+                        files_identified = _located
+                    _classification = classify_fix_failure(last_failure, files_identified)
+                    if _classification == "complex_fix" and not complex_rotation_done:
+                        # Well-specified but hard: spend one more autonomous
+                        # effort before a human — reset the accumulated
+                        # exclusions so the picker can reach an untried or
+                        # stronger candidate again instead of dead-ending.
+                        complex_rotation_done = True
+                        rotation_pending = True
+                        reqs = rotated_attempt_requirements(reqs)
+                        logger.info(f"{issue_id}: classified complex_fix — rotating the candidate "
+                                    f"exclusions for one more autonomous attempt before any human "
+                                    f"escalation.")
+                        continue
+                    _underspecified = _classification == "underspecified_issue"
+                    _hold_reason = ("issue lacks the detail needed to localize a fix"
+                                    if _underspecified
+                                    else "no configured model meets this fix's requirements")
+                    logger.warning(f"{issue_id}: holding for human review instead of a silent "
+                                   f"safety-floor fallback ({_classification}).")
                     try:
-                        issue.create_comment(
-                            "🧑‍⚖️ **AppBuilder — held for human review**\n\nNo configured model currently "
-                            "meets the current fix attempt's requirements. Earlier attempts may have "
-                            "run; a human should review. Once reviewed, remove the ab-needs-human label "
-                            "and then use Retry in AppBuilder.")
+                        if _underspecified:
+                            issue.create_comment(
+                                "🧑‍⚖️ **AppBuilder — held for human review**\n\nThis issue does not "
+                                "carry enough detail to localize a fix: file identification could not "
+                                "find any file to target, or the attempts never produced an applicable "
+                                "change. Please add the missing detail — what happens, where it happens, "
+                                "and any error text, stack trace or reproduction steps — then remove the "
+                                "ab-needs-human label and use Retry in AppBuilder.")
+                        else:
+                            issue.create_comment(
+                                "🧑‍⚖️ **AppBuilder — held for human review**\n\nNo configured model currently "
+                                "meets the current fix attempt's requirements. Earlier attempts may have "
+                                "run; a human should review. Once reviewed, remove the ab-needs-human label "
+                                "and then use Retry in AppBuilder.")
                         issue.add_to_labels("ab-needs-human")
                     except Exception as ce:  # noqa: BLE001
                         logger.warning(f"human-review note failed for {issue_id}: {ce}")
@@ -7438,19 +7890,20 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                     original_body = issue.body or ""
                     stamp = datetime.now().isoformat()
 
-                    def await_human(current, stamp=stamp, original_body=original_body):
+                    def await_human(current, stamp=stamp, original_body=original_body,
+                                    reason=_hold_reason):
                         """Retain the fresh retry budget while replacing the outcome."""
                         current[issue_id] = {
                             **_retry_budget(current.get(issue_id)),
                             "status": "awaiting_human",
                             "timestamp": stamp,
-                            "reason": "no configured model meets this fix's requirements",
+                            "reason": reason,
                             "original_body": original_body,
                         }
 
                     update_processed(await_human)
                     update_task_state(task_id=issue_id, action="end")
-                    return False, "Held for human review (no model meets this fix's requirements)"
+                    return False, f"Held for human review ({_hold_reason})"
                 # Other errors: stop if no LLM providers exist at all.
                 except (ProcessedStoreError, FixCheckoutResetError, LocalFixRollbackError):
                     # A storage or checkout failure cannot be repaired by another LLM attempt.
