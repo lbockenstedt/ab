@@ -451,7 +451,11 @@ def test_issue_retry_remembers_frontier_builder(monkeypatch, provider, expected)
 
     monkeypatch.setattr(fix_engine, "apply_ai_fix", generate)
     fix_engine.process_single_issue("o/r", 1)
-    assert calls == [False, expected]
+    # The second dead-end is classified complex_fix (review_rejected): one
+    # rotated autonomous attempt runs before the hold, so generate is called
+    # three times — and the frontier feedback still goes to the local coder
+    # only when a cloud coder wrote the fix.
+    assert calls == [False, expected, expected]
 
 
 def test_apply_ai_fix_tries_lm_before_the_cloud_when_local_first():
@@ -1771,4 +1775,7 @@ def test_spend_gate_hold_parks_and_resumes_the_fix(monkeypatch):
         parse=parse)
     assert res[0] is False
     assert "marker.py" in parsed[0], "the held fix must resume from pending_fix, not regenerate"
-    assert generated == [True], "only the post-rejection attempt regenerates"
+    # The post-rejection regeneration dead-ends and is classified complex_fix
+    # (review_rejected): exactly one rotated autonomous attempt regenerates
+    # again before the hold for a human.
+    assert generated == [True, True]

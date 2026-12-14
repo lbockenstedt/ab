@@ -5424,6 +5424,13 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
     relevant_files = list(files_override) if files_override else identify_files_to_fix(repo_path, _loc, error_context, retarget=retarget, avoid_paths=avoid_paths)
     if not relevant_files:
         logger.warning(f"No specific files identified for issue. Attempting general fix.")
+    # Record the localization outcome for the caller's fix loop: an issue whose
+    # files could not be localized is underspecified — too little detail to know
+    # what is wrong — and the loop's escalation handler classifies on this signal
+    # before holding for human review (see classify_fix_failure). Written before
+    # the LLM call so it survives a picker dead-end.
+    if isinstance(used_model_out, dict):
+        used_model_out["files_identified"] = bool(relevant_files)
     # Bound the prompt: cap file count, per-file chars, and total chars so the
     # request stays under provider limits (groq 413, ollama truncation) and the
     # returned fix JSON parses cleanly instead of hitting "unmatched '}'".
@@ -5717,6 +5724,91 @@ def next_attempt_requirements(prev_reqs, failure_kind, tried_key, config):
         must_escalate_to_human=prev_reqs.must_escalate_to_human,
         pin_key=prev_reqs.pin_key,
         exclude_models=tuple(exclude),
+    )
+
+
+# Failure kinds that mean the run never had enough to act on: the provider died
+# mid-attempt, or the model returned nothing applicable. These are diagnostic
+# gaps in the ISSUE's detail, not difficulty of the fix.
+_UNDERSPECIFIED_FAILURE_KINDS = frozenset(
+    {"error", "no_edits", "empty_response", "no_json"})
+
+# Failure kinds where a fix was actually attempted and failed on merit: review
+# rejection, low confidence, QA failure, partial application, or anchor misses
+# on an identified file. The fix is hard; the issue is not vague.
+_COMPLEX_FIX_FAILURE_KINDS = frozenset(
+    {"review_rejected", "low_confidence", "qa_failed", "partial_edit_rejected",
+     "edit_anchor_miss"})
+
+
+def classify_fix_failure(last_failure, files_identified):
+    """Classify a fix run that dead-ended as "complex_fix" or
+    "underspecified_issue" before the human-escalation path fires.
+
+    The fix loop holds for human review whenever the picker dead-ends (every
+    candidate excluded, or nothing meets the requirements). That conflates two
+    very different situations, so this splits them:
+
+    - "underspecified_issue": there is too little detail to know what is
+      wrong — localization could not identify any file to target
+      (``files_identified is False``), or the run died diagnostically (a
+      provider error, or nothing applicable came back) before a fix could take
+      shape. These SHOULD escalate to a human, with a comment that asks for the
+      missing detail.
+    - "complex_fix": the issue was localizable and a fix was actually attempted
+      but failed on merit (review rejection, low confidence, QA failure,
+      partial application, anchor misses), or candidates were burned while a
+      fix was being attempted. These should NOT escalate yet: the loop gets one
+      more autonomous attempt with a rotated candidate set
+      (rotated_attempt_requirements) before considering a human.
+
+    ``last_failure`` is the run's structured failure record ({"kind": ...}), or
+    {} when no attempt recorded one; ``files_identified`` is the latest
+    localization outcome — True when identify_files_to_fix named at least one
+    file, False when it named none, None when localization never ran (or its
+    outcome is unknown). Pure: no LLM call, no I/O."""
+    kind = str((last_failure or {}).get("kind") or "")
+    # Primary underspecified signal: localization named no target file. No
+    # candidate rotation can supply the detail the issue is missing.
+    if files_identified is False:
+        return "underspecified_issue"
+    # A fix was attempted and failed on merit: the fix is hard, not the issue
+    # vague. (An unlocalized issue already returned above.)
+    if kind in _COMPLEX_FIX_FAILURE_KINDS:
+        return "complex_fix"
+    # Diagnostic failure: the model never had enough to act on.
+    if kind in _UNDERSPECIFIED_FAILURE_KINDS:
+        return "underspecified_issue"
+    # A localized target plus any other kind (malformed JSON, unsafe rewrite,
+    # fleet-owned file, ...) means candidates were burned while a fix was
+    # actually being attempted — complex.
+    if files_identified is True:
+        return "complex_fix"
+    # No signal at all (e.g. a resumed run whose first attempt never localized):
+    # keep the old human-escalation default rather than guess.
+    return "underspecified_issue"
+
+
+def rotated_attempt_requirements(prev_reqs):
+    """One autonomous second chance for a complex fix (see classify_fix_failure).
+
+    The accumulated ``exclude_models`` is what dead-ends the picker on a
+    well-specified issue: every failed attempt adds the model it just tried,
+    and once every candidate is excluded select_model() returns nothing. This
+    resets that exclusion set so the full candidate set is reconsidered —
+    ranked as usual — while every other requirement (complexity, context,
+    routing restriction, ``must_escalate_to_human``) is preserved unchanged:
+    the review panel and QA gates are not bypassed, and if the rotated set
+    still dead-ends, the escalation semantics stand."""
+    from model_selection import LlmRequirements
+    return LlmRequirements(
+        complexity=prev_reqs.complexity,
+        needs_structured_output=prev_reqs.needs_structured_output,
+        min_context_tokens=prev_reqs.min_context_tokens,
+        restrict=prev_reqs.restrict,
+        must_escalate_to_human=prev_reqs.must_escalate_to_human,
+        pin_key=prev_reqs.pin_key,
+        exclude_models=(),
     )
 
 
@@ -7100,6 +7192,15 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
             # cause instead of truncating it away.
             last_failure = {}
             review_rejections = 0  # reviewer Rejects this run, kept apart from pre-review failures
+            # Complex-fix vs underspecified-issue classification for the
+            # human-escalation path (classify_fix_failure / rotated_attempt_
+            # requirements below): files_identified carries the latest
+            # localization outcome; the rotation flags grant exactly one extra
+            # autonomous attempt to a complex fix before any hold for human
+            # review fires.
+            files_identified = None
+            complex_rotation_done = False
+            rotation_pending = False
             # Final verdict and confidence; reject by default.
             final_verdict = "Reject"
             final_confidence = 0.0
@@ -7236,10 +7337,15 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                 cloud_attempts = 0
             unscored_errors = 0
             while True:
-                if unscored_errors >= max_attempts:
-                    break
-                if not progress.can_continue(config, cloud_attempts, max_attempts):
-                    break
+                # A granted complex-fix rotation (see the LlmHumanEscalationNeeded
+                # handler below) runs one extra autonomous attempt even when the
+                # normal gates would stop the loop; after it, the gates stand.
+                if not rotation_pending:
+                    if unscored_errors >= max_attempts:
+                        break
+                    if not progress.can_continue(config, cloud_attempts, max_attempts):
+                        break
+                rotation_pending = False
                 attempt += 1
                 failure_before = last_failure
                 attempt_receipts = []
@@ -7662,23 +7768,60 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                             except Exception:  # noqa: BLE001
                                 pass
                             reqs = next_attempt_requirements(reqs, last_failure["kind"], built_key, config)
-                # No model meets the requirements: reset, tell the issue it needs a human, record
-                # that, and stop.
+                # The picker dead-ended on this attempt. Before holding for a
+                # human, classify the failure (classify_fix_failure): an
+                # underspecified issue escalates now with a comment that asks
+                # for the missing detail; a complex fix gets one more autonomous
+                # attempt with a rotated candidate set and only escalates if
+                # that also fails.
                 except llm_client.LlmHumanEscalationNeeded as _human_esc:
                     logger.warning(f"{issue_id}: no candidate meets the fix-generation requirements "
-                                   f"({_human_esc}); holding for human review instead of a silent "
-                                   f"safety-floor fallback.")
+                                   f"({_human_esc}).")
                     try:
                         repo_git.git.reset("--hard", "HEAD")
                         repo_git.git.clean("-fd")
                     except Exception:  # noqa: BLE001
                         pass
+                    # The latest localization outcome wins; earlier attempts'
+                    # signal is kept when this one never localized (a resumed
+                    # run's first attempt, say).
+                    _located = (used_model_out or {}).get("files_identified")
+                    if _located is not None:
+                        files_identified = _located
+                    _classification = classify_fix_failure(last_failure, files_identified)
+                    if _classification == "complex_fix" and not complex_rotation_done:
+                        # Well-specified but hard: spend one more autonomous
+                        # effort before a human — reset the accumulated
+                        # exclusions so the picker can reach an untried or
+                        # stronger candidate again instead of dead-ending.
+                        complex_rotation_done = True
+                        rotation_pending = True
+                        reqs = rotated_attempt_requirements(reqs)
+                        logger.info(f"{issue_id}: classified complex_fix — rotating the candidate "
+                                    f"exclusions for one more autonomous attempt before any human "
+                                    f"escalation.")
+                        continue
+                    _underspecified = _classification == "underspecified_issue"
+                    _hold_reason = ("issue lacks the detail needed to localize a fix"
+                                    if _underspecified
+                                    else "no configured model meets this fix's requirements")
+                    logger.warning(f"{issue_id}: holding for human review instead of a silent "
+                                   f"safety-floor fallback ({_classification}).")
                     try:
-                        issue.create_comment(
-                            "🧑‍⚖️ **AppBuilder — held for human review**\n\nNo configured model currently "
-                            "meets the current fix attempt's requirements. Earlier attempts may have "
-                            "run; a human should review. Once reviewed, remove the ab-needs-human label "
-                            "and then use Retry in AppBuilder.")
+                        if _underspecified:
+                            issue.create_comment(
+                                "🧑‍⚖️ **AppBuilder — held for human review**\n\nThis issue does not "
+                                "carry enough detail to localize a fix: file identification could not "
+                                "find any file to target, or the attempts never produced an applicable "
+                                "change. Please add the missing detail — what happens, where it happens, "
+                                "and any error text, stack trace or reproduction steps — then remove the "
+                                "ab-needs-human label and use Retry in AppBuilder.")
+                        else:
+                            issue.create_comment(
+                                "🧑‍⚖️ **AppBuilder — held for human review**\n\nNo configured model currently "
+                                "meets the current fix attempt's requirements. Earlier attempts may have "
+                                "run; a human should review. Once reviewed, remove the ab-needs-human label "
+                                "and then use Retry in AppBuilder.")
                         issue.add_to_labels("ab-needs-human")
                     except Exception as ce:  # noqa: BLE001
                         logger.warning(f"human-review note failed for {issue_id}: {ce}")
@@ -7686,19 +7829,20 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                     original_body = issue.body or ""
                     stamp = datetime.now().isoformat()
 
-                    def await_human(current, stamp=stamp, original_body=original_body):
+                    def await_human(current, stamp=stamp, original_body=original_body,
+                                    reason=_hold_reason):
                         """Retain the fresh retry budget while replacing the outcome."""
                         current[issue_id] = {
                             **_retry_budget(current.get(issue_id)),
                             "status": "awaiting_human",
                             "timestamp": stamp,
-                            "reason": "no configured model meets this fix's requirements",
+                            "reason": reason,
                             "original_body": original_body,
                         }
 
                     update_processed(await_human)
                     update_task_state(task_id=issue_id, action="end")
-                    return False, "Held for human review (no model meets this fix's requirements)"
+                    return False, f"Held for human review ({_hold_reason})"
                 # Other errors: stop if no LLM providers exist at all.
                 except (ProcessedStoreError, FixCheckoutResetError, LocalFixRollbackError):
                     # A storage or checkout failure cannot be repaired by another LLM attempt.
