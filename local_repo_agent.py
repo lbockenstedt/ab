@@ -84,6 +84,10 @@ class PoolToolAdapter:
         for message in messages:
             if message.get("role") != "tool" or message.get("name") != "read_file":
                 continue
+            # An elided message has lost its original content; we cannot trust
+            # it as evidence of a successful read.
+            if message.get("elided"):
+                continue
             try:
                 result = json.loads(message.get("content") or "")
             except (TypeError, ValueError):
