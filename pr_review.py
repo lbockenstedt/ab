@@ -1170,6 +1170,10 @@ def _render_review_body(review, header, blurb):
     if stage == "filter":
         out += ["_Review ladder: the cheap filter model rejected, so the frontier reviewer "
                 "was not run._", ""]
+    elif stage == "local_fallback":
+        out += ["_Review ladder: the frontier reviewer gave no verdict, so the LM filter "
+                "panel's Approve stands — a deliberate, logged fallback so a frontier "
+                "outage does not stall every fix._", ""]
     elif stage:
         out += ["_Review ladder: only the frontier reviewer's verdict (%s) gates; it must "
                 "Approve at %s or more._" % ((review.get("panel_models") or ["?"])[-1],
@@ -3429,6 +3433,14 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
                     # cost is still recorded, as unscored.
                     _outcome("unscored", ["other"], f"review not run: {_q_reason}")
                     return False, f"Reviewer panel could not run ({_q_reason}) — click Fix again shortly."
+                if isinstance(review, dict) and review.get("status") == "spend_gate_hold":
+                    # The AI spend gate is shut — the panel could not run through no
+                    # fault of the fix, and it stays shut for hours. Record the
+                    # attempt as unscored and stop; the gate reopens at local
+                    # midnight (or on Continue) and the next pass reviews again.
+                    _outcome("unscored", ["other"], "review not run: ai_spend_gate_closed")
+                    return False, ("Reviewer panel held: AI spend gate closed "
+                                   "(resumes at local midnight or on Continue).")
                 # Read the panel's confidence, verdict and critique.
                 review_conf = review.get("confidence", 0.0) if isinstance(review, dict) else 0.0
                 review_verdict = review.get("verdict", "Reject") if isinstance(review, dict) else "Reject"
