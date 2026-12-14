@@ -82,6 +82,7 @@ def _build(dispatch_results):
         "_REVIEW_TOOL_MAX_ITER": _constant("_REVIEW_TOOL_MAX_ITER"),
         "_REVIEW_TOOL_MAX_FILES": _constant("_REVIEW_TOOL_MAX_FILES"),
         "_REVIEW_FILE_MAX_CHARS": 20000,
+        "_REVIEW_CONTEXT_MAX_CHARS": _constant("_REVIEW_CONTEXT_MAX_CHARS"),
         "_REVIEWER_JSON_SCHEMA": {},
         "_DIFF_FILE_HEADER_RE": re.compile(r"\+\+\+ b/(\S+)"),
         # See test_reviewer_full_file_context: _full_file_context resolves paths
