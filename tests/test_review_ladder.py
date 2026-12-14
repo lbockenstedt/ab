@@ -191,10 +191,28 @@ def test_escalated_filter_queues_before_frontier(ns, verdict):
     (None, "sol"),
     ({"reviewer": "sol", "verdict": "Approve", "confidence": 0.95, "escalated_to": "other"}, None),
 ])
-def test_frontier_without_own_verdict_retries(ns, frontier_answer):
-    """No frontier vote, or one answered by an escalated model, is queued for retry, not judged."""
+def test_frontier_without_own_verdict_falls_back_to_filters(ns, frontier_answer):
+    """No frontier vote (or an escalated answer) with the filters at/above the bar:
+    the LM panel's Approve stands — a deliberate, logged fallback, not a stalled fix."""
+    review_one, asked = _runner({
+        "mai": ({"reviewer": "mai", "verdict": "Approve", "confidence": 0.93}, None),
+        "sol": frontier_answer})
+    result = ns["_run_review_ladder"](_seats(), review_one, 0.9)
+    assert asked == ["mai", "sol"]
+    assert result["verdict"] == "Approve"
+    assert result["ladder_stage"] == "local_fallback"
+    assert result["confidence"] == 0.93
+    assert [r["reviewer"] for r in result["reviews"]] == ["mai"]
+
+
+@pytest.mark.parametrize("frontier_answer", [
+    (None, "sol"),
+    ({"reviewer": "sol", "verdict": "Approve", "confidence": 0.95, "escalated_to": "other"}, None),
+])
+def test_frontier_without_own_verdict_queues_when_filters_below_bar(ns, frontier_answer):
+    """Filters below the bar cannot carry the fix: a missing frontier verdict still queues."""
     review_one, _ = _runner({
-        "mai": ({"reviewer": "mai", "verdict": "Approve", "confidence": 0.9}, None),
+        "mai": ({"reviewer": "mai", "verdict": "Approve", "confidence": 0.85}, None),
         "sol": frontier_answer})
     result = ns["_run_review_ladder"](_seats(), review_one, 0.9)
     assert result["status"] == "queue_for_retry"
@@ -433,7 +451,11 @@ def test_issue_retry_remembers_frontier_builder(monkeypatch, provider, expected)
 
     monkeypatch.setattr(fix_engine, "apply_ai_fix", generate)
     fix_engine.process_single_issue("o/r", 1)
-    assert calls == [False, expected]
+    # The second dead-end is classified complex_fix (review_rejected): one
+    # rotated autonomous attempt runs before the hold, so generate is called
+    # three times — and the frontier feedback still goes to the local coder
+    # only when a cloud coder wrote the fix.
+    assert calls == [False, expected, expected]
 
 
 def test_apply_ai_fix_tries_lm_before_the_cloud_when_local_first():
@@ -649,7 +671,8 @@ def test_unconfigured_local_triage_and_file_selection_fail_open(monkeypatch, tmp
     assert "module.py" in fix_engine.identify_files_to_fix(str(tmp_path), "bad_symbol")
 
 
-@pytest.mark.parametrize("status", ["awaiting_local", "dispatch_outcome_unknown", "local_unavailable"])
+@pytest.mark.parametrize("status", ["awaiting_local", "dispatch_outcome_unknown", "local_unavailable",
+                                    "spend_gate_hold"])
 def test_feature_guardrails_do_not_treat_local_wait_as_rejection(monkeypatch, status):
     import main  # noqa: F401
     import feature_build
@@ -1638,3 +1661,121 @@ def test_review_filter_override_is_gone_from_ui_config_and_save():
     assert "LM pool review filters" in html
     routes = open("routes.py", encoding="utf-8").read()
     assert '"REVIEW_FRONTIER_FOR_CLAUDE", "REVIEW_FRONTIER_FOR_OTHER", "FIX_LADDER_MODELS"' in routes
+
+
+# ---------------------------------------------------------------------------
+# AI spend gate hold: a review that needs a gate-blocked paid reviewer HOLDS
+# (status spend_gate_hold) instead of queueing for bounded retries; the held
+# fix is parked as awaiting_spend_gate and resumes when the gate reopens.
+# ---------------------------------------------------------------------------
+def test_spend_gate_hold_seconds(monkeypatch):
+    """Hold seconds only when the gate is closed AND a reviewer-eligible candidate is gate-blocked."""
+    import main  # noqa: F401  (import order: main before llm_client avoids a cycle)
+    import fix_engine
+
+    monkeypatch.setattr(fix_engine.ai_spend, "closed", lambda config: True)
+    monkeypatch.setattr(fix_engine.ai_spend, "seconds_left_today", lambda: 4320.0)
+    monkeypatch.setattr(fix_engine.llm_client, "_enumerate_candidates", lambda cfg: [
+        {"model": "claude-opus-5", "available": False, "unavailable_reason": "spend_gate"}])
+    assert fix_engine._spend_gate_hold_seconds({}) == 4320.0
+    # Gate open: never hold, whatever the candidates look like.
+    monkeypatch.setattr(fix_engine.ai_spend, "closed", lambda config: False)
+    assert fix_engine._spend_gate_hold_seconds({}) == 0.0
+    # Gate closed, but the blocked candidate failed for another reason: not the gate's doing.
+    monkeypatch.setattr(fix_engine.ai_spend, "closed", lambda config: True)
+    monkeypatch.setattr(fix_engine.llm_client, "_enumerate_candidates", lambda cfg: [
+        {"model": "claude-opus-5", "available": False, "unavailable_reason": "offline"}])
+    assert fix_engine._spend_gate_hold_seconds({}) == 0.0
+    # Gate closed and blocked, but the model is not a panel reviewer: nothing to hold for.
+    monkeypatch.setattr(fix_engine.llm_client, "_enumerate_candidates", lambda cfg: [
+        {"model": "gemini-3.5-flash", "available": False, "unavailable_reason": "spend_gate"}])
+    assert fix_engine._spend_gate_hold_seconds({}) == 0.0
+
+    def boom(cfg):
+        raise RuntimeError("enumeration down")
+
+    monkeypatch.setattr(fix_engine.llm_client, "_enumerate_candidates", boom)
+    # Enumeration failure fails open: the old queue_for_retry path stands.
+    assert fix_engine._spend_gate_hold_seconds({}) == 0.0
+
+
+def test_review_fix_holds_when_spend_gate_closed(monkeypatch):
+    """The panel's only reviewer-eligible candidate is gate-blocked: HOLD, not queue."""
+    import main  # noqa: F401
+    import fix_engine
+
+    monkeypatch.setattr(fix_engine, "load_config", lambda: {})
+    monkeypatch.setattr(fix_engine, "_review_ladder", lambda *a, **k: None)
+    monkeypatch.setattr(fix_engine, "_select_review_panel", lambda *a, **k: [])
+    monkeypatch.setattr(fix_engine.ai_spend, "closed", lambda config: True)
+    monkeypatch.setattr(fix_engine.ai_spend, "seconds_left_today", lambda: 1234.0)
+    monkeypatch.setattr(fix_engine.llm_client, "_enumerate_candidates", lambda cfg: [
+        {"model": "claude-opus-5", "available": False, "unavailable_reason": "spend_gate"}])
+    result = fix_engine.review_fix(None, "issue", {}, diff_override="diff")
+    assert result["status"] == "spend_gate_hold"
+    assert result["reason"] == "ai_spend_gate_closed"
+    assert result["retry_after_s"] == 1234.0
+
+
+def test_spend_gate_hold_parks_and_resumes_the_fix(monkeypatch):
+    """A held review parks the fix as awaiting_spend_gate; when the gate reopens the
+    saved fix resumes (no regeneration) and the panel runs again."""
+    import main  # noqa: F401
+    import fix_engine
+    import llm_client
+
+    records = {"o/r:1": {"status": "failed", "auto_retries": 0}}
+    gate = {"closed": True}
+    monkeypatch.setattr(fix_engine.ai_spend, "closed", lambda config: gate["closed"])
+    monkeypatch.setattr(fix_engine.ai_spend, "seconds_left_today", lambda: 3600.0)
+    generated, parsed = [], []
+
+    def generate(*args, **kwargs):
+        generated.append(True)
+        kwargs["used_model_out"].update(provider="lm", key=("lm_pool", "", "coding"))
+        return "{}"
+
+    def parse(data, *a, **kw):
+        parsed.append(data)
+        return True, {"marker.py": "x"}, 0.9
+
+    # Phase 1: the gate is closed — the review holds and the fix is parked.
+    res = _run_issue_with_fake_pool(
+        monkeypatch, records, _hold_issue(), generate,
+        review=lambda *a, **kw: {"status": "spend_gate_hold", "reason": "ai_spend_gate_closed"},
+        parse=parse)
+    assert res[0] is False and "AI spend gate closed" in res[1]
+    record = records["o/r:1"]
+    assert record["status"] == "awaiting_spend_gate"
+    assert record["pending_fix"]["fixes"] == {"marker.py": "x"}
+    assert len(generated) == 1
+
+    # Phase 2: still closed — the held issue returns without regenerating or re-reviewing.
+    def never(*args, **kwargs):
+        pytest.fail("a held issue must not regenerate while the gate is closed")
+
+    res = _run_issue_with_fake_pool(
+        monkeypatch, records, _hold_issue(), never,
+        review=lambda *a, **kw: pytest.fail("a held issue must not re-review while the gate is closed"))
+    assert res[0] is False and "AI spend gate closed" in res[1]
+    assert records["o/r:1"]["status"] == "awaiting_spend_gate"
+
+    # Phase 3: the gate reopens — the saved fix resumes and the panel runs again.
+    gate["closed"] = False
+    generated.clear()
+    parsed.clear()
+
+    def gen_stop(*args, **kwargs):
+        generated.append(True)
+        raise llm_client.LlmHumanEscalationNeeded("test stop")
+
+    res = _run_issue_with_fake_pool(
+        monkeypatch, records, _hold_issue(), gen_stop,
+        review=lambda *a, **kw: {"verdict": "Reject", "confidence": 0.9, "critique": "bug"},
+        parse=parse)
+    assert res[0] is False
+    assert "marker.py" in parsed[0], "the held fix must resume from pending_fix, not regenerate"
+    # The post-rejection regeneration dead-ends and is classified complex_fix
+    # (review_rejected): exactly one rotated autonomous attempt regenerates
+    # again before the hold for a human.
+    assert generated == [True, True]

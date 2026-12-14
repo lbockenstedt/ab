@@ -189,6 +189,7 @@ _LABEL_COLORS = {
     "Bug": "b60205",            # red (classic GitHub bug color)
     "bug": "b60205",
     "log-detected": "fbca04",   # yellow
+    "review-followup": "fbca04",  # yellow — non-blocking corner case filed from a review
     "critical": "b60205",
     "high-priority": "d93f0b",
     "enhancement": "a2eeef",           # GitHub's own default enhancement blue
