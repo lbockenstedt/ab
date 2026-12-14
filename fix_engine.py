@@ -2905,6 +2905,25 @@ def _run_reviewer_turn(prompt, system_prompt, reviewer_candidate, task_id, repo,
                 {"role": "user", "content": prompt}]
     files_fetched = 0
     last_text = ""
+    # _compact_history (local_repo_agent) can only elide TOOL-role messages, so
+    # assistant replies are the one growth axis left unbounded in this loop: a
+    # reasoning model (deepseek-r1 at num_predict=8192) emits ~25-33 KB of
+    # narration per turn, and up to _REVIEW_TOOL_MAX_ITER of those plus the
+    # prompt overflowed the PoolToolAdapter's 156 KB input budget ("Local
+    # repository-tool conversation exceeds its input budget", seen twice in 24h
+    # on LM-AB). Cap the copy that is fed BACK to the model — the full text
+    # stays in `last_text` for verdict parsing and the return path. A quarter
+    # of the inline-context budget keeps the elision-proof floor (system +
+    # user + 7 assistant turns ~ 116k chars) inside the adapter's budget even
+    # after _compact_history strips every tool result.
+    _assistant_cap = _REVIEW_CONTEXT_MAX_CHARS // 4
+
+    def _cap_assistant(reply):
+        if len(reply) <= _assistant_cap:
+            return reply
+        return (reply[:_assistant_cap]
+                + "\n[... earlier reasoning truncated for conversation budget ...]")
+
     # Each turn: call the model with the fetch tool available.
     for _ in range(_REVIEW_TOOL_MAX_ITER):
         result = _dispatch(messages, tools=_REVIEW_TOOLS)
@@ -2926,10 +2945,12 @@ def _run_reviewer_turn(prompt, system_prompt, reviewer_candidate, task_id, repo,
             if _extract_reviewer_verdict(text) is not None:
                 return text
             if text.strip():
-                messages.append({"role": "assistant", "content": text})
+                messages.append({"role": "assistant",
+                                 "content": _cap_assistant(text)})
             break
         # Record the assistant turn, then run each tool call.
-        messages.append({"role": "assistant", "content": text, "tool_calls": tool_calls})
+        messages.append({"role": "assistant", "content": _cap_assistant(text),
+                         "tool_calls": tool_calls})
         for tc in tool_calls:
             # Tool name and its arguments (JSON string or dict).
             fn = tc.get("function") or {}
