@@ -2477,6 +2477,14 @@ _REVIEW_FILE_MAX_CHARS = 20000
 # This cap keeps the inline context inside the model's working envelope; the
 # fetch_repo_file tool still covers genuinely out-of-context questions.
 _REVIEW_CONTEXT_MAX_CHARS = 24000
+# Total characters of the ENTIRE reviewer prompt (issue + diff + rules + inline
+# context). The two caps above are applied independently and nothing bounded
+# their sum, so a working-tree review could stack a large diff on a full inline
+# context and push the local pool model past its ~24k-token stub threshold
+# (measured 2026-12-14: a 24276-token prompt returned a 128-char stub, wedging
+# the review panel — lm:2463/2477). LM review seats size their inline context
+# to what is left of this budget after the prompt.
+_REVIEW_TOTAL_MAX_CHARS = 72000
 # The reviewer's required output shape (confidence/verdict/critique) — passed
 # as claude_cli's --json-schema so the CLI itself validates + pre-parses the
 # response (structured_output) instead of the caller regex-extracting a
@@ -2684,7 +2692,8 @@ def _diff_context_paths(prompt, limit):
     return paths[:limit]
 
 
-def _full_file_context(repo, head_sha, prompt, can_fetch_itself, checkout_path=None):
+def _full_file_context(repo, head_sha, prompt, can_fetch_itself, checkout_path=None,
+                       context_budget=None):
     """Full text of the files this diff touches, as a prompt addendum ("" if none).
 
     Reviewers overwhelmingly reject on one question: "does this symbol exist /
@@ -2702,6 +2711,10 @@ def _full_file_context(repo, head_sha, prompt, can_fetch_itself, checkout_path=N
     blocks = []
     used = 0
     omitted = []
+    # Effective inline-context cap: the flat budget, or the caller's remaining
+    # total budget when it is tighter (LM review seats, which stub past ~24k
+    # tokens regardless of how the diff and context stack).
+    cap = _REVIEW_CONTEXT_MAX_CHARS if context_budget is None else min(_REVIEW_CONTEXT_MAX_CHARS, context_budget)
     for p in paths:
         try:
             out = _fetch_repo_file_for_review(repo, head_sha, p, checkout_path=checkout_path)
@@ -2713,7 +2726,7 @@ def _full_file_context(repo, head_sha, prompt, can_fetch_itself, checkout_path=N
         # are reachable via fetch_repo_file (or are already windowed by pattern).
         # A bounded context beats a complete one that pushes the model past its
         # working envelope into stub replies.
-        if used + len(out["content"]) > _REVIEW_CONTEXT_MAX_CHARS:
+        if used + len(out["content"]) > cap:
             omitted.append(p)
             continue
         blocks.append("\n--- FULL FILE: %s ---\n%s\n" % (p, out["content"]))
@@ -2845,7 +2858,8 @@ def _run_reviewer_turn(prompt, system_prompt, reviewer_candidate, task_id, repo,
     # With tools disabled/unavailable, retain bounded inline context and local routing.
     if provider == "lm" and local_adapter is None:
         file_ctx = _full_file_context(repo, head_sha, prompt, can_fetch_itself=False,
-                                      checkout_path=repo_checkout_path)
+                                      checkout_path=repo_checkout_path,
+                                      context_budget=max(0, _REVIEW_TOTAL_MAX_CHARS - len(prompt)))
         text = llm_client.lm_complete(reviewer_candidate["lm_task"], prompt + file_ctx, system_prompt,
                                       {**config, "lm_llm_tasks": {reviewer_candidate["lm_task"]: reviewer_candidate["lm_task"]}},
                                       defer_local=True, request_scope=task_id)
@@ -2887,8 +2901,13 @@ def _run_reviewer_turn(prompt, system_prompt, reviewer_candidate, task_id, repo,
     # in fact confirmed fine by the OTHER reviewer on the same panel. Hand them
     # the same files up front; the tool then covers only genuinely out-of-diff
     # questions.
+    # Bound the whole prompt for LM reviewers — the local pool stubs past
+    # ~24k tokens. Cloud seats have headroom, so they keep the flat cap.
+    _ctx_budget = (max(0, _REVIEW_TOTAL_MAX_CHARS - len(prompt))
+                   if provider == "lm" else None)
     file_ctx = _full_file_context(repo, head_sha, prompt, can_fetch_itself=True,
-                                  checkout_path=repo_checkout_path)
+                                  checkout_path=repo_checkout_path,
+                                  context_budget=_ctx_budget)
     prompt = prompt + (
         "\n\nThe diff above may be TRUNCATED (large files/diffs are capped). "
         "You have a fetch_repo_file tool that reads the ACTUAL file at this "
@@ -4549,9 +4568,13 @@ def review_fix(repo_path, issue_body, proposed_fixes, force_cloud=None, task_id=
         # per-file-capped PR diff above) — cap it ourselves. A flat cap alone lets
         # one large file's diff consume the entire budget, starving the other
         # changed files the reviewer needs; cap each file's patch first (as
-        # _pr_diff_text does), then the total. Matches _PANEL_DIFF_CHARS /
-        # _PANEL_PATCH_CHARS in pr_review.py.
-        diff_text = _truncate_diff(_cap_diff_per_file(diff_text, _REVIEW_DIFF_PER_FILE_CHARS), 60000)
+        # _pr_diff_text does), then the total. This total is tighter than
+        # _PANEL_DIFF_CHARS (60000) because this path ALSO appends inline
+        # full-file context: the whole reviewer prompt must stay inside
+        # _REVIEW_TOTAL_MAX_CHARS or the local pool model stubs past its ~24k
+        # working envelope. 40000 leaves room for the full 24000 context cap in
+        # the common case.
+        diff_text = _truncate_diff(_cap_diff_per_file(diff_text, _REVIEW_DIFF_PER_FILE_CHARS), 40000)
     # Use the diff if there is one; otherwise list the proposed file contents (capped).
     if diff_text.strip():
         fix_details = diff_details(diff_text)
