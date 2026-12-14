@@ -25,6 +25,7 @@ _PANEL_NAMES = {
     "_resolve_builder", "_review_ladder", "_review_policy", "_csv_models", "_lm_review_filters",
     "_is_openrouter_candidate",
     "_build_critique_reviews", "_ladder_result", "_run_review_filters", "_run_review_ladder",
+    "_spend_gate_hold_seconds",
 }
 _PANEL_ASSIGNS = {
     "_REVIEW_PANEL_MAX", "_REVIEW_PANEL_MIN", "DEFAULT_PANEL_ALLOWLIST",
@@ -49,6 +50,18 @@ class _RecLog:
         return _log
 
 
+class _AiSpendOpen:
+    """ai_spend stub: the spend gate is open, so no review ever holds."""
+
+    @staticmethod
+    def closed(config):
+        return False
+
+    @staticmethod
+    def seconds_left_today():
+        return 0.0
+
+
 def _load_fix_engine(extra_ns=None):
     src = open("fix_engine.py").read()
     segs = []
@@ -59,7 +72,7 @@ def _load_fix_engine(extra_ns=None):
                 getattr(t, "id", None) in _PANEL_ASSIGNS for t in node.targets):
             segs.append(ast.get_source_segment(src, node))
     ns = {"re": re, "json": json, "os": os, "fnmatch": fnmatch, "logger": _NoLog(),
-          "__file__": "fix_engine.py"}
+          "ai_spend": _AiSpendOpen, "__file__": "fix_engine.py"}
     ns.update(extra_ns or {})
     exec("\n\n".join(segs), ns)
     return ns
@@ -390,6 +403,28 @@ def test_review_fix_empty_allowlist_never_uses_unpinned_default_reviewer():
     res = ns["review_fix"](None, "issue", {"a.py": "x"}, builder_n=0, diff_override="diff")
     assert res["status"] == "queue_for_retry"
     assert res["reason"] == "no_reviewers_configured"
+
+
+def test_review_fix_holds_when_spend_gate_closed():
+    """The only allowlisted candidate is gate-blocked: review_fix HOLDs (the gate
+    reopens on its own) instead of queueing for bounded retries."""
+    gated = {**_cand("copilot", "claude-opus-5", tier="frontier"),
+             "available": False, "unavailable_reason": "spend_gate"}
+
+    class Gate:
+        @staticmethod
+        def closed(config):
+            return True
+
+        @staticmethod
+        def seconds_left_today():
+            return 3600.0
+
+    ns = _engine([gated], ai_spend=Gate, _run_reviewer_turn=_boom)
+    res = ns["review_fix"](None, "issue", {"a.py": "x"}, builder_n=0, diff_override="diff")
+    assert res["status"] == "spend_gate_hold"
+    assert res["reason"] == "ai_spend_gate_closed"
+    assert res["retry_after_s"] == 3600.0
 
 
 def test_review_fix_success_reports_panel_models():

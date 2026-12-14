@@ -807,7 +807,11 @@ def test_actual_pipeline_replacements_use_fresh_retained_fields(history, name, s
     ns = dict(vars(fix_engine), issue_id="o/r:1", stamp="now", confidence=.95,
               fixes=[], original_body="body", request_msg="needs detail",
               failure_reason="review rejected", last_failure={}, max_attempts=3,
-              built_key=("copilot", "claude-haiku-4.5"))
+              built_key=("copilot", "claude-haiku-4.5"),
+              # Closure capture of the await_human callback: the hold reason
+              # classified before the escalation comment (fix_engine's
+              # LlmHumanEscalationNeeded handler).
+              _hold_reason="no configured model meets this fix's requirements")
     exec(compile(ast.Module(body=[node], type_ignores=[]), "pipeline_callback", "exec"), ns)
     app.update_processed(ns[name])
     rec = storage.load_processed()["o/r:1"]
