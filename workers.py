@@ -2454,6 +2454,97 @@ def pr_review_fast_worker():
         time.sleep(max(60, interval))
 
 
+def _retry_lane_due(processed, now=None, threshold_s=3600):
+    """(issue_id, age_seconds) pairs whose review-retry timer has expired, oldest first.
+
+    Mirrors the gate in fix_engine.process_single_issue: only ``awaiting_review``
+    records are the clock's to resume. ``awaiting_spend_gate`` resumes when the
+    spend gate reopens, ``awaiting_local`` when its tracked dispatch finishes,
+    and terminal statuses are finished work. Unparseable timestamps, malformed
+    records and ids that are not "repo:number" are skipped rather than guessed
+    at — a junk id must not consume one of the lane's resume slots."""
+    now = now or datetime.now()
+    due = []
+    for issue_id, rec in (processed or {}).items():
+        if not isinstance(rec, dict) or rec.get("status") != "awaiting_review":
+            continue
+        repo_name, _, num = issue_id.rpartition(":")
+        if not repo_name or not num.isdigit():
+            continue
+        try:
+            age = (now - datetime.fromisoformat(rec["timestamp"] or "")).total_seconds()
+        except (KeyError, TypeError, ValueError):
+            continue
+        if age >= threshold_s:
+            due.append((issue_id, age))
+    due.sort(key=lambda item: -item[1])
+    return due
+
+
+def retry_lane_pass(processed, max_resume=3):
+    """Resume up to ``max_resume`` due queued fixes; return how many were resumed.
+
+    One tick of the retry lane, oldest first. Each resume goes through
+    process_single_issue's own claim guard, so a resume racing the main scan
+    cycle for the same issue is skipped, not doubled — and the saved retry
+    budget travels with the record, so the lane cannot spend attempts the
+    pipeline already refused. One issue's failure must not stop the rest."""
+    resumed = 0
+    for issue_id, age in _retry_lane_due(processed)[:max_resume]:
+        repo_name, _, num = issue_id.rpartition(":")
+        logger.info("Retry lane: resuming %s — review retry due %.1fh after queueing.",
+                    issue_id, age / 3600)
+        try:
+            main.process_single_issue(repo_name, int(num))
+            resumed += 1
+        except Exception as e:  # noqa: BLE001 — one issue must not stop the lane
+            logger.error("Retry lane: resume of %s failed: %s", issue_id, e)
+    return resumed
+
+
+def retry_lane_worker():
+    """Resume fixes queued for review retry the moment their 1-hour timer expires.
+
+    The "retry in 1 hour" promise in process_single_issue was only ever
+    evaluated when a full scan cycle happened to reach the issue — and scan
+    cycles are long (a capped batch of slow local-model fixes), sleep
+    POLL_INTERVAL_SECONDS between runs, and MAX_ISSUES_PER_CYCLE can defer a
+    retry past a whole cycle when more issues are open than the cap allows.
+    Measured result: retries fired ~12-14h late instead of 1h, so queued
+    fixes (lm:2463/2477 and friends) sat idle overnight. This lane checks the
+    processed store every ``retry_lane_poll_s`` (default 300) and resumes any
+    issue whose timer has expired — bypassing the batch cap and the cycle.
+    0 disables it; the worker re-reads the config every minute so it can be
+    turned back on."""
+    while True:
+        try:
+            cfg = load_config()
+            interval = int(cfg.get("retry_lane_poll_s", 300) or 300)
+        except Exception as e:  # noqa: BLE001 — a bad config read must not kill the loop
+            logger.error("Retry lane: could not load config: %s", e)
+            time.sleep(60)
+            continue
+        if interval <= 0:
+            time.sleep(60)
+            continue
+        token = cfg.get("GITHUB_TOKEN") or os.getenv("GITHUB_TOKEN")
+        # Honor the operator's pause and the same startup gates the poller
+        # honors: a resumed fix must not pay a cold-load cost the poller is
+        # specifically waiting to avoid.
+        if not token or state.get("paused") or _startup_grace_remaining() or (
+                cfg.get("gate_scans_on_model_preload", True)
+                and not state.get("models_preloaded")):
+            time.sleep(max(60, interval))
+            continue
+        try:
+            resumed = retry_lane_pass(load_processed())
+            if resumed:
+                logger.info("Retry lane: resumed %d queued fix(es) this tick.", resumed)
+        except Exception as e:  # noqa: BLE001 — never let a pass crash the worker
+            logger.error("Retry lane: pass failed: %s", e)
+        time.sleep(max(60, interval))
+
+
 def promote_scheduler_worker():
     """Open promotion PRs on a fixed cadence (dev->qa and, if enabled, qa->main).
 
