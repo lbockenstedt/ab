@@ -773,6 +773,16 @@ def test_pipeline_nonactionable_keeps_fresh_budget_and_handoff(history, monkeypa
     assert_view()
 
 
+def test_success_count_excludes_records_awaiting_verification(history):
+    """The outcome counters are disjoint: the landed vocabulary (which includes
+    pending_verification) feeds the Fixed/Resolved chips, but a record awaiting
+    verification belongs to the pending bucket — never also counted a success."""
+    seed({"o/r:1": {"status": "resolved"}, "o/r:2": {"status": "pending_verification"}})
+    assert app.state["success_count"] == 1
+    assert app.state["pending_verification_count"] == 1
+    assert_view()
+
+
 def test_pipeline_storage_failure_is_not_rewritten_or_sent_to_another_model(history, monkeypatch):
     seed({"o/r:1": {"status": "resolved", "keep": True}})
     before = history.read_bytes()

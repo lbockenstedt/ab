@@ -218,8 +218,10 @@ def main():
         shown = sum(1 for i in rows.values() if i.get("status") in statuses)
         ok &= _check(f"feed_counts[{bucket!r}] == rows its filter shows ({shown})",
                      counts[bucket] == shown)
+    # "resolved" is 3, not 2: pending_verification (which never ages out of the
+    # feed) joined the landed vocabulary the Resolved bucket counts.
     ok &= _check("feed_counts: aged closed/resolved drop out of the counts too",
-                 counts["closed"] == 2 and counts["resolved"] == 2)
+                 counts["closed"] == 2 and counts["resolved"] == 3)
 
     # ── every All activity filter chip's count comes from feed_counts(), on the
     # chip whose click filters to that bucket.

@@ -106,9 +106,11 @@ def test_issues_route_by_status_and_only_recent_finishes_count():
     # A plain close is an outcome but not a fix.
     assert [o["id"] for o in mc["outcomes"]] == ["o/lm:6", "o/lm:8"]
     # In progress never counts what needs you (o/lm:2 is a flight card and needs you).
+    # o/lm:2 (pending_verification) counts as landed now — the landed vocabulary
+    # includes it — so fixed_7d is 2 (o/lm:2 + o/lm:6) and success is 2/(2+1).
     assert mc["kpis"] == {"needs_you": 8, "running": 1, "in_flight": 1, "in_progress": 2,
-                          "fixed_7d": 1, "fixed_delta": 1, "auto_merged_7d": 0, "failed_7d": 1,
-                          "success_pct": 50, "median_fix_min": None}
+                          "fixed_7d": 2, "fixed_delta": 2, "auto_merged_7d": 0, "failed_7d": 1,
+                          "success_pct": 67, "median_fix_min": None}
     assert mc["groups"] == {"pr": 1, "failed": 1, "verify": 1, "feature": 2, "other": 3}
 
 
@@ -500,13 +502,46 @@ def test_kpis_compare_weeks_and_take_the_median_fix_time():
         "o/lm:3": {"status": "resolved", "timestamp": _ago(6), "opened_at": _ago(7)},
         "o/lm:4": {"status": "failed", "timestamp": _ago(3)},
         "o/lm:5": {"status": "fixed", "timestamp": _ago(24 * 9)},
-        # Committed but not yet verified: not counted (the tile matches the Resolved filter).
+        # Committed but not yet verified: counted now — pending_verification is in
+        # the landed vocabulary (the tile still matches the Resolved filter).
         "o/lm:6": {"status": "pending_verification", "timestamp": _ago(2)},
     }
     k = mission_control.build(processed, {}, now=NOW)["kpis"]
-    assert (k["fixed_7d"], k["fixed_delta"], k["failed_7d"], k["success_pct"]) == (3, 2, 1, 75)
+    assert (k["fixed_7d"], k["fixed_delta"], k["failed_7d"], k["success_pct"]) == (4, 3, 1, 80)
     assert k["median_fix_min"] == 45 and mission_control.fmt_minutes(k["median_fix_min"]) == "45m"
     assert mission_control.fmt_minutes(mission_control.build({}, {}, now=NOW)["kpis"]["median_fix_min"]) == "—"
+
+
+def test_landed_fixes_count_by_fixed_at_or_landed_status():
+    """The KPI counts a record as landed when its publication is confirmed
+    (fixed_at — the only evidence the fix flow writes for one, and it also lands
+    on "closed" records) OR its status is in the landed set."""
+    processed = {
+        # A confirmed publication recorded as pending_verification: counts.
+        "o/lm:1": {"status": "pending_verification", "timestamp": _ago(3), "fixed_at": _ago(2)},
+        # A confirmed publication recorded as closed: counts.
+        "o/lm:2": {"status": "closed", "timestamp": _ago(5), "fixed_at": _ago(4)},
+        # Not fixes: no fixed_at and no landed status. None of these counts.
+        "o/lm:3": {"status": "failed", "timestamp": _ago(1)},
+        "o/lm:4": {"status": "non-actionable", "timestamp": _ago(1)},
+        "o/lm:5": {"status": "awaiting_human", "timestamp": _ago(1)},
+        # The already_fixed path: resolved with no fixed_at still counts.
+        "o/lm:6": {"status": "resolved", "timestamp": _ago(6), "resolution": "already_fixed"},
+    }
+    k = mission_control.build(processed, {}, now=NOW)["kpis"]
+    assert k["fixed_7d"] == 3  # o/lm:1, o/lm:2 and o/lm:6; nothing else landed
+    assert k["fixed_delta"] == 3  # nothing older than 7 days: fixed_prev is 0
+    assert k["success_pct"] == 75  # 3 landed / (3 landed + 1 failed)
+
+
+def test_landed_fix_older_than_the_window_counts_in_the_previous_week():
+    """A landed record older than 7 days leaves fixed_7d and lands in fixed_prev
+    (the 7-14 day band), per the existing window structure."""
+    processed = {"o/lm:1": {"status": "closed", "timestamp": _ago(24 * 9), "fixed_at": _ago(24 * 9)}}
+    k = mission_control.build(processed, {}, now=NOW)["kpis"]
+    assert k["fixed_7d"] == 0
+    # fixed_prev counted it: the week-over-week delta is 0 - 1.
+    assert k["fixed_delta"] == -1
 
 
 def test_attention_labels_fit_the_state():
