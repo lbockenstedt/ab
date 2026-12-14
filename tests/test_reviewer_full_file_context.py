@@ -69,7 +69,7 @@ FILES = {
 
 
 def _build(dispatch_results, fetch=None, fetch_log=None, config=None,
-           context_max_chars=24000):
+           context_max_chars=24000, total_max_chars=72000):
     ns = {
         "json": json,
         "re": re,
@@ -80,6 +80,7 @@ def _build(dispatch_results, fetch=None, fetch_log=None, config=None,
         "_REVIEW_TOOL_MAX_FILES": 5,
         "_REVIEW_FILE_MAX_CHARS": 20000,
         "_REVIEW_CONTEXT_MAX_CHARS": context_max_chars,
+        "_REVIEW_TOTAL_MAX_CHARS": total_max_chars,
         "_REVIEWER_JSON_SCHEMA": {},
         "_DIFF_FILE_HEADER_RE": re.compile(r"\+\+\+ b/(\S+)"),
         # _full_file_context now resolves paths via _diff_context_paths, which
@@ -455,3 +456,60 @@ def test_per_file_capping_leaves_small_diffs_untouched():
     ns, _ = _build([{"text": VERDICT, "tool_calls": []}])
     small = _big_diff(n_files=2, per_file=100)
     assert ns["_cap_diff_per_file"](small, 20000) == small
+
+
+def test_context_budget_tightens_the_inline_cap():
+    """A caller-supplied context_budget shrinks the cap below the flat budget."""
+    big = "y" * 15000
+    files = {"a.py": big, "b.py": big}
+    diff = ("Review.\n" + "".join(
+        "--- a/%s\n+++ b/%s\n@@\n+x\n" % (p, p) for p in files))
+
+    def fetch(repo, head_sha, path, **kw):
+        if path in files:
+            return {"content": files[path]}
+        return {"error": "not found"}
+
+    ns, _ = _build([{"text": VERDICT, "tool_calls": []}], fetch=fetch)
+    # Flat 24000 budget: the first 15k file fits, the second (30k) is omitted.
+    assert ns["_full_file_context"](object(), "abc", diff, True).count("--- FULL FILE:") == 1
+    # Tight 10000 budget (< 15000 per file): even the first file is dropped.
+    assert ns["_full_file_context"](object(), "abc", diff, True,
+                                    context_budget=10000) == ""
+
+
+def test_lm_reviewer_sizes_inline_context_to_the_total_budget():
+    """LM inline context is what's left of the total budget after the prompt.
+
+    With a tight total budget, a 15k-char touched file cannot fit after the
+    diff, so the reviewer receives the diff with NO inline context — the whole
+    prompt stays inside the local model's working envelope instead of stacking
+    diff + context into the ~24k-token stub zone that wedged lm:2463/2477.
+    """
+    big = "y" * 15000
+    files = {"core/src/a.py": big, "core/src/b.py": big}
+    diff = ("Review this diff.\n" + "".join(
+        "--- a/%s\n+++ b/%s\n@@\n+x\n" % (p, p) for p in files))
+
+    def fetch(repo, head_sha, path, **kw):
+        if path in files:
+            return {"content": files[path]}
+        return {"error": "not found"}
+
+    # total_max_chars=10000 leaves context_budget = 10000 - len(diff) < 15000.
+    ns, _ = _build([], config={"LM_REPO_TOOLS": False}, fetch=fetch,
+                   total_max_chars=10000)
+    lm_calls = []
+
+    def _lm_complete(*args, **kwargs):
+        lm_calls.append((args, kwargs))
+        return VERDICT
+
+    ns["llm_client"].lm_complete = _lm_complete
+    out = ns["_run_reviewer_turn"](diff, "sys",
+                                   {"provider": "lm", "model": "lm:review",
+                                    "lm_task": "review"},
+                                   "t", object(), "abc123")
+    assert json.loads(out)["verdict"] == "Approve"
+    body = json.dumps(lm_calls[0], default=str)
+    assert "FULL FILE" not in body, "tight total budget should drop inline context"
