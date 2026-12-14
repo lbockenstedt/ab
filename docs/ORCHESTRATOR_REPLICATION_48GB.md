@@ -76,9 +76,10 @@ STEP 4 — Set the launchd environment so Ollama picks it up no matter how it
 
 STEP 5 — Install the ask-local delegation stack.
   The orchestrator needs `ask-local` (dispatches work to local models, makes it
-  reviewable) and the `delegation-status` SessionStart hook. If this machine
-  already has the `ab` repo cloned, run its setup. Otherwise, copy these from a
-  machine that has them, or recreate them:
+  reviewable) and the `delegation-status` SessionStart hook. Full reference for
+  both tools (subcommands, config files, gotchas) is in Part 5 of this guide.
+  If this machine already has the `ab` repo cloned, run its setup. Otherwise,
+  copy these from a machine that has them, or recreate them:
     - ask-local           -> ~/.local/bin/ask-local   (chmod +x)
     - delegation-status   -> ~/claude/bin/delegation-status (chmod +x)
     - providers.json      -> ~/.gemini/config/registry/providers.json (chmod 600)
@@ -266,3 +267,105 @@ the 48 GB Mac's `ask-local` / `providers.json` at it over the network. The
 add the 128 GB box as a remote host and let the Mac dispatch there. This keeps
 the Mac's 48 GB free for Claude Code while the heavy inference stays on the big
 machine.
+
+---
+
+## Part 5 — Delegation tooling reference (`ask-local` + `delegation-status`)
+
+These are the two tools that make a Claude session an *orchestrator* rather than
+a chat loop. Both are small Python scripts; the setup in Parts 1–2 installs
+them. This section documents what each one is and how to confirm it works.
+
+### 5.1 `ask-local` — `~/.local/bin/ask-local`
+
+**What it is.** A dispatcher that sends bulk work to a local model and makes the
+result reviewable. The pattern is AppBuilder's: a *worker* does the work
+unattended, and a *skeptical reviewer* (the Claude session that dispatched it)
+decides whether the result is acceptable.
+
+**Mechanism.** `claude -p` is the agent harness; `ANTHROPIC_BASE_URL` decides
+which brain runs it. Pointed at Ollama, a local model gets the full Claude Code
+tool surface (Read/Edit/Bash/Grep) against a scoped directory, so it can do real
+work — not just emit text. Jobs run **detached** so the dispatcher does not
+block: submit several, keep working, collect later. For a job that edited a git
+repo, `diff` returns the patch it produced — the artifact worth reviewing.
+
+**Subcommands:**
+
+| Command | Purpose |
+|---|---|
+| `submit --provider P [--dir D] [--build] "<task>"` | dispatch a job in the background |
+| `run --provider P "<task>"` | dispatch and wait (synchronous) |
+| `status` | list jobs and their state |
+| `result <job>` | print a job's answer |
+| `diff <job>` | print the patch a job produced |
+| `wait <job>` | block until a job finishes |
+| `cancel <job>` | kill a running job |
+| `providers` | list configured providers (**never prints keys**) |
+| `gather --dir D "<symptom>"` | phase 1: read-only investigate, citations required |
+| `stats` | per-model success rate and median duration |
+| `verify <job> [--reviewer M]` | have a **peer** model skeptically review a finished job |
+| `cooldown` | show or clear model cooldowns |
+
+**Config it reads:**
+- `~/.gemini/config/registry/providers.json` (chmod 600) — provider registry.
+- `~/.gemini/config/registry/state/cooldown.json` — live cooldown state.
+
+**Gotchas to know before relying on it:**
+- `total_cost_usd` on a local run is **fabricated** — Claude Code prices an
+  unrecognised model name from its own table. Nothing is billed.
+- `gather` refuses to return a report with fewer than `--min-citations`
+  `file:line` references, because an uncited report means nobody looked.
+- `verify` picks a peer reviewer that is **never the author** of the job.
+
+### 5.2 `delegation-status` — `~/claude/bin/delegation-status`
+
+**What it is.** The SessionStart health check for the local-model stack.
+`CLAUDE.md` describes the stack *statically*; this supplies the **live** state it
+cannot know — so every new session opens knowing what is actually available right
+now.
+
+**What it reports** (as a `SessionStart` hook `additionalContext` string):
+- `ollama <version> up` — or `ollama DOWN` with the fix (`ollama serve`).
+- `resident: <model> (<N>GB)` — models currently loaded in memory.
+- `providers ready: <name> -> <default model> [mode]` — usable providers.
+- `providers unavailable: <name> (disabled / no key / placeholder key)`.
+- `in cooldown, do not select: <model> (<N>m, <N> fails)` — live cooldowns.
+
+**Design constraints:**
+- **Fast and fail-open.** It runs before every session, uses 2-second timeouts,
+  and never blocks startup on a slow network. A broken health check must never
+  block a session — on any exception it prints a one-line "status check failed"
+  context and exits 0.
+- **Never prints API key values** — only provider names, default models, and
+  modes.
+- Reads `providers.json` from `~/.gemini/config/registry/` (falling back to the
+  legacy `~/claude/` dir) and cooldowns from `state/cooldown.json`.
+
+**Wiring.** It is registered as a `SessionStart` command hook in
+`~/.claude/settings.json` (see Part 2.7):
+
+```json
+"hooks": { "SessionStart": [ { "hooks": [ {
+  "type": "command",
+  "command": "$HOME/claude/bin/delegation-status 2>/dev/null || true",
+  "timeout": 10,
+  "statusMessage": "Checking delegation stack..."
+} ] } ] }
+```
+
+### 5.3 Confirm both work
+
+```bash
+# ask-local sees the providers and never leaks keys:
+ask-local providers
+
+# delegation-status prints the live stack as a SessionStart envelope:
+~/claude/bin/delegation-status
+# expect: {"hookSpecificOutput": {"hookEventName": "SessionStart",
+#          "additionalContext": "Delegation stack: ollama 0.x up | resident: ... | providers ready: ..."}}
+
+# end-to-end: a cited gather report proves the whole loop:
+ask-local gather --dir <a-small-repo> "what does this repo do" \
+  --provider ollama --model <your-coord-model>
+```
