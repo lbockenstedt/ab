@@ -2468,6 +2468,15 @@ _REVIEW_TOOL_MAX_ITER = 7  # >= _REVIEW_TOOL_MAX_FILES + 1, so the file budget b
 # Most files one reviewer may fetch, and the most characters returned per file.
 _REVIEW_TOOL_MAX_FILES = 5
 _REVIEW_FILE_MAX_CHARS = 20000
+# Total characters of inline "FULL FILE" context embedded up front. The old
+# build embedded up to _REVIEW_TOOL_MAX_FILES whole files at _REVIEW_FILE_MAX_CHARS
+# each (~100k chars / ~25k tokens) on top of a 60k-char diff, so a review
+# conversation could reach ~40k tokens — past the size at which the local pool
+# model (qwen4) degenerates into 18-140 char stub replies on the multi-turn
+# review format (measured 2026-12-13: 28k-token prompt -> 18 chars, 38k -> 140).
+# This cap keeps the inline context inside the model's working envelope; the
+# fetch_repo_file tool still covers genuinely out-of-context questions.
+_REVIEW_CONTEXT_MAX_CHARS = 24000
 # The reviewer's required output shape (confidence/verdict/critique) — passed
 # as claude_cli's --json-schema so the CLI itself validates + pre-parses the
 # response (structured_output) instead of the caller regex-extracting a
@@ -2691,13 +2700,24 @@ def _full_file_context(repo, head_sha, prompt, can_fetch_itself, checkout_path=N
     # Fetch each touched file (up to the file limit); failures are skipped.
     paths = _diff_context_paths(prompt, _REVIEW_TOOL_MAX_FILES)
     blocks = []
+    used = 0
+    omitted = []
     for p in paths:
         try:
             out = _fetch_repo_file_for_review(repo, head_sha, p, checkout_path=checkout_path)
         except Exception:  # noqa: BLE001 — context is optional; skip this file
             continue
-        if "content" in out:
-            blocks.append("\n--- FULL FILE: %s ---\n%s\n" % (p, out["content"]))
+        if "content" not in out:
+            continue
+        # Stop embedding whole files once the context budget is spent: the rest
+        # are reachable via fetch_repo_file (or are already windowed by pattern).
+        # A bounded context beats a complete one that pushes the model past its
+        # working envelope into stub replies.
+        if used + len(out["content"]) > _REVIEW_CONTEXT_MAX_CHARS:
+            omitted.append(p)
+            continue
+        blocks.append("\n--- FULL FILE: %s ---\n%s\n" % (p, out["content"]))
+        used += len(out["content"])
     # No files fetched: no addendum.
     if not blocks:
         return ""
@@ -2705,13 +2725,22 @@ def _full_file_context(repo, head_sha, prompt, can_fetch_itself, checkout_path=N
     why = ("this reviewer can't fetch files on its own"
            if not can_fetch_itself else
            "you do NOT need to spend your fetch budget re-reading them")
-    return (
+    addendum = (
         "\n\nThe file(s) below are shown in FULL (not just the diff above) — %s. "
         "Use them to verify whether a referenced symbol exists elsewhere in the "
         "file, an import is already present above the visible diff, etc. Do not "
         "reject or call something 'unverifiable' when the file below would "
         "settle it:\n" % why
-    ) + "".join(blocks)
+    )
+    if omitted and can_fetch_itself:
+        # Be explicit so a reviewer doesn't treat the missing files as "not there".
+        addendum += ("\nNote: %s %s shown in full to keep this review within the "
+                     "model's working context. Use fetch_repo_file (with a `pattern` "
+                     "argument for large files) to inspect them if a specific "
+                     "uncertainty requires it.\n"
+                     % ("were omitted" if len(omitted) > 1 else "was omitted",
+                        ", ".join(omitted)))
+    return addendum + "".join(blocks)
 
 
 def _run_reviewer_turn(prompt, system_prompt, reviewer_candidate, task_id, repo, head_sha,
@@ -2923,9 +2952,12 @@ def _run_reviewer_turn(prompt, system_prompt, reviewer_candidate, task_id, repo,
                                 "— decide from what you've already seen" % _REVIEW_TOOL_MAX_FILES}
             else:
                 out = {"error": f"unknown tool: {name}"}
-            # Feed the tool result back to the model, capped in size.
+            # Feed the tool result back to the model, capped in size. The cap is
+            # deliberately tighter than the inline-context budget: a reviewer that
+            # fetches several large files would otherwise re-grow the conversation
+            # past the size at which the local pool model degrades into stubs.
             messages.append({"role": "tool", "name": name or "unknown",
-                             "content": json.dumps(out)[:_REVIEW_FILE_MAX_CHARS + 500],
+                             "content": json.dumps(out)[:_REVIEW_CONTEXT_MAX_CHARS // 2],
                              "tool_call_id": tc.get("id") or f"call_{name}"})
     # Reached either by exhausting the iteration budget or by a narration-only
     # turn above. In both cases `last_text` is something the model said while
@@ -3759,6 +3791,34 @@ def _truncate_diff(text, limit):
         "one; use fetch_repo_file to read the omitted code.]" % (len(kept), len(text) - len(kept)))
 
 
+# One file's patch is capped here before the whole diff is capped, so a single
+# large file cannot consume the entire diff budget and starve the other changed
+# files the reviewer needs (the flat-cap-only issue path let this happen).
+_REVIEW_DIFF_PER_FILE_CHARS = 20000
+
+
+def _cap_diff_per_file(diff_text, per_file_chars):
+    """Cap each file's section of a unified diff independently, on a line boundary.
+
+    Splits on `diff --git` headers; content before the first header (rare) is
+    kept as-is. A file whose section exceeds `per_file_chars` is cut at the last
+    newline before the cap with a truncation marker, mirroring _truncate_diff.
+    """
+    if not diff_text or _DIFF_FILE_HEADER_RE.search(diff_text) is None:
+        return diff_text
+    # Split into (header_line, section) pairs; content before the first header
+    # becomes a leading section with an empty header.
+    parts = re.split(r"(?m)^(?=diff --git )", diff_text)
+    capped = []
+    for part in parts:
+        if not part:
+            continue
+        if len(part) > per_file_chars:
+            part = _truncate_diff(part, per_file_chars)
+        capped.append(part)
+    return "".join(capped)
+
+
 # Extra instruction added when a reviewer's reply had no JSON object.
 _REVIEWER_RETRY_NOTE = (
     "\n\nYour previous reply was not a JSON object. Reply with ONLY one JSON object and no "
@@ -4486,11 +4546,12 @@ def review_fix(repo_path, issue_body, proposed_fixes, force_cloud=None, task_id=
             logger.debug(f"review_fix: git diff unavailable ({e}); using file bodies")
             diff_text = ""
         # No caller-side budgeting on this path (raw working-tree diff, not the
-        # per-file-capped PR diff above) — cap it ourselves. Matches _PANEL_DIFF_CHARS
-        # in pr_review.py and d504df3's reasoning: local Ollama models default to
-        # num_ctx=32768 tokens (~130K+ chars), so this is still comfortably inside
-        # every configured provider's context window.
-        diff_text = _truncate_diff(diff_text, 60000)
+        # per-file-capped PR diff above) — cap it ourselves. A flat cap alone lets
+        # one large file's diff consume the entire budget, starving the other
+        # changed files the reviewer needs; cap each file's patch first (as
+        # _pr_diff_text does), then the total. Matches _PANEL_DIFF_CHARS /
+        # _PANEL_PATCH_CHARS in pr_review.py.
+        diff_text = _truncate_diff(_cap_diff_per_file(diff_text, _REVIEW_DIFF_PER_FILE_CHARS), 60000)
     # Use the diff if there is one; otherwise list the proposed file contents (capped).
     if diff_text.strip():
         fix_details = diff_details(diff_text)

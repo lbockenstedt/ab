@@ -47,7 +47,16 @@ class PoolToolAdapter:
         prompt = json.dumps({"conversation": history, "tools": tools or []},
                             ensure_ascii=True)
         if len(prompt.encode("utf-8")) > self.max_prompt_bytes:
-            raise ValueError("Local repository-tool conversation exceeds its input budget; narrow the task")
+            # Second chance before giving up: elide ALL tool results (including the
+            # most recent) so a review that fits with older context dropped still runs.
+            # Partial context beats a failed review. If it still overflows, the
+            # oversized content is a user/system message, which elision cannot shrink —
+            # that case needs the caller to narrow the task, not a raised cap.
+            repo_tools._compact_history(history, self.max_prompt_bytes // 2, keep_recent=0)
+            prompt = json.dumps({"conversation": history, "tools": tools or []},
+                                ensure_ascii=True)
+            if len(prompt.encode("utf-8")) > self.max_prompt_bytes:
+                raise ValueError("Local repository-tool conversation exceeds its input budget; narrow the task")
         reply = self.complete(prompt)
         self.turn += 1
         result = self._decode(reply, tools)

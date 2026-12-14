@@ -68,7 +68,8 @@ FILES = {
 }
 
 
-def _build(dispatch_results, fetch=None, fetch_log=None, config=None):
+def _build(dispatch_results, fetch=None, fetch_log=None, config=None,
+           context_max_chars=24000):
     ns = {
         "json": json,
         "re": re,
@@ -78,6 +79,7 @@ def _build(dispatch_results, fetch=None, fetch_log=None, config=None):
         "_REVIEW_TOOL_MAX_ITER": 7,
         "_REVIEW_TOOL_MAX_FILES": 5,
         "_REVIEW_FILE_MAX_CHARS": 20000,
+        "_REVIEW_CONTEXT_MAX_CHARS": context_max_chars,
         "_REVIEWER_JSON_SCHEMA": {},
         "_DIFF_FILE_HEADER_RE": re.compile(r"\+\+\+ b/(\S+)"),
         # _full_file_context now resolves paths via _diff_context_paths, which
@@ -111,7 +113,7 @@ def _build(dispatch_results, fetch=None, fetch_log=None, config=None):
 
     ns["llm_client"] = _FakeLlmClient
     exec(_extract({"_run_reviewer_turn", "_full_file_context", "_diff_context_paths",
-                   "_extract_reviewer_verdict",
+                   "_extract_reviewer_verdict", "_truncate_diff", "_cap_diff_per_file",
                    "_parse_reviewer_json", "_has_verdict_key", "_canon_verdict_keys",
                    "_balanced_brace_span"}), ns)  # noqa: S102 — repo-standard test pattern
     return ns, calls
@@ -372,3 +374,84 @@ def test_local_review_dispatch_signal_is_never_swallowed(fail_at_wrapup):
     assert err.value is marker
     assert len(turns) == (ns["_REVIEW_TOOL_MAX_ITER"] + 1 if fail_at_wrapup else 1)
     assert cloud_calls == []
+
+
+# --- Review-conversation scoping (qwen4 stub regression) -------------------
+# Measured 2026-12-13: the local pool model (qwen4) degenerates into 18-140
+# char stub replies on review conversations of ~28-40k tokens, even though its
+# num_ctx is 65536 and it physically processes 70k+ token prompts. The strict
+# envelope correctly rejects those stubs, so the failure surfaced as
+# "invalid tool-call envelope" (lm:2463) and "input budget exceeded" (lm:2477).
+# The fix keeps the review conversation inside the model's working envelope:
+# the inline FULL-FILE context is budgeted, and the per-file diff is capped so
+# one large file cannot starve the rest. These tests pin that scoping.
+
+
+def _big_diff(n_files=4, per_file=30000):
+    """A unified diff where each file's section is large (exercises the cap)."""
+    parts = ["diff --git a/f%d.py b/f%d.py\n" % (i, i) for i in range(n_files)]
+    body = []
+    for i in range(n_files):
+        body.append("diff --git a/f%d.py b/f%d.py\n" % (i, i))
+        body.append("--- a/f%d.py\n+++ b/f%d.py\n@@\n" % (i, i))
+        body.append("+" + ("x" * per_file) + "\n")
+    return "".join(body)
+
+
+def test_inline_file_context_is_budgeted_not_unbounded():
+    """Whole files are embedded only up to _REVIEW_CONTEXT_MAX_CHARS."""
+    big = "y" * 15000  # each file's content is 15k chars
+    files = {"a.py": big, "b.py": big, "c.py": big}
+    diff = ("Review.\n" + "".join(
+        "--- a/%s\n+++ b/%s\n@@\n+x\n" % (p, p) for p in files))
+
+    def fetch(repo, head_sha, path, **kw):
+        if path in files:
+            return {"content": files[path]}
+        return {"error": "not found"}
+
+    ns, _ = _build([{"text": VERDICT, "tool_calls": []}], fetch=fetch,
+                   context_max_chars=24000)
+    ctx = ns["_full_file_context"](object(), "abc", diff, True)
+    embedded = ctx.count("--- FULL FILE:")
+    # 24000 budget / 15000 per file => at most 1 whole file embedded (2 would be 30k).
+    assert embedded <= 1, f"embedded {embedded} whole files; budget should cap at 1"
+    assert len(ctx) < 24000 + 2000, "context addendum exceeds its budget"
+
+
+def test_omitted_files_are_flagged_for_the_fetch_tool():
+    """A file dropped by the budget is named so the reviewer fetches it, not guesses."""
+    big = "y" * 15000
+    files = {"a.py": big, "b.py": big}
+    diff = ("Review.\n" + "".join(
+        "--- a/%s\n+++ b/%s\n@@\n+x\n" % (p, p) for p in files))
+
+    def fetch(repo, head_sha, path, **kw):
+        if path in files:
+            return {"content": files[path]}
+        return {"error": "not found"}
+
+    ns, _ = _build([{"text": VERDICT, "tool_calls": []}], fetch=fetch,
+                   context_max_chars=24000)
+    ctx = ns["_full_file_context"](object(), "abc", diff, True)
+    # One file fits (15k <= 24k); the second (30k total) is omitted and named.
+    assert "--- FULL FILE: a.py ---" in ctx
+    assert "b.py" in ctx and "omitted" in ctx, "omitted file must be named for fetch_repo_file"
+
+
+def test_per_file_diff_capping_keeps_every_changed_file():
+    """One huge file's diff cannot consume the whole diff budget."""
+    ns, _ = _build([{"text": VERDICT, "tool_calls": []}])
+    diff = _big_diff(n_files=4, per_file=30000)
+    capped = ns["_cap_diff_per_file"](diff, 20000)
+    # Every file header survives, and no single section exceeds the per-file cap.
+    assert capped.count("diff --git") == 4, "per-file capping dropped a file's section"
+    for i in range(4):
+        seg = capped.split("diff --git a/f%d.py" % i)[1].split("diff --git")[0]
+        assert len(seg) <= 20000 + 200, f"file f{i} section not capped"
+
+
+def test_per_file_capping_leaves_small_diffs_untouched():
+    ns, _ = _build([{"text": VERDICT, "tool_calls": []}])
+    small = _big_diff(n_files=2, per_file=100)
+    assert ns["_cap_diff_per_file"](small, 20000) == small
