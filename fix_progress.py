@@ -43,7 +43,7 @@ class FixProgress:
         kind = failure.get("kind")
         ranks = {
             "no_json": 0, "invalid_json": 0, "truncated_json": 0, "empty_response": 0,
-            "no_edits": 1, "edit_anchor_miss": 1, "unsafe_rewrite": 1, "fleet_owned_file": 1,
+            "no_edits": 1, "edit_anchor_miss": 1, "partial_edit_rejected": 1, "unsafe_rewrite": 1, "fleet_owned_file": 1,
             "syntax": 1, "fleet_rules": 1, "review_rejected": 2,
             "tests_failed": 3, "qa_failed": 3, "low_confidence": 4,
         }
