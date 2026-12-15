@@ -3355,7 +3355,7 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
                     # search anchors missed is what stops retries converging.
                     _reason = parse_feedback.get("last_reason") or "invalid_json"
                     _kind = ("empty_response" if _reason == "empty" else
-                             "edit_anchor_miss" if _reason == "partial_edit_rejected" else _reason)
+                             "partial_edit_rejected" if _reason == "partial_edit_rejected" else _reason)
                     _misses = parse_feedback.get("last_failures") or []
                     if _reason == "partial_edit_rejected":
                         last_failure = (
