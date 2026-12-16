@@ -1265,7 +1265,7 @@ def sync_github_issue_state(gh_current, limit=GITHUB_SYNC_PER_CYCLE, shared=None
 FAILED_RETRY_STATUSES = ("failed", "non-actionable")
 NEEDS_HUMAN_LABEL = "ab-needs-human"
 NONRECURRING_FIX_FAILURES = frozenset({
-    "no_json", "no_edits", "edit_anchor_miss", "review_rejected", "held_no_model",
+    "no_json", "no_edits", "edit_anchor_miss", "partial_edit_rejected", "review_rejected", "held_no_model",
 })
 
 
