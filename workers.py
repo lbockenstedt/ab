@@ -1266,6 +1266,7 @@ FAILED_RETRY_STATUSES = ("failed", "non-actionable")
 NEEDS_HUMAN_LABEL = "ab-needs-human"
 NONRECURRING_FIX_FAILURES = frozenset({
     "no_json", "no_edits", "edit_anchor_miss", "review_rejected", "held_no_model",
+    "partial_edit_rejected",
 })
 
 
