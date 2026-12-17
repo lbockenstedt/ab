@@ -5521,7 +5521,9 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
     from repo_tools import LocalFixRollbackError
     # Load the size limits from settings (with defaults).
     config = load_config()
-    max_files = int(config.get("FIX_MAX_FILES", CHAT_CONFIG_DEFAULTS["FIX_MAX_FILES"]) or CHAT_CONFIG_DEFAULTS["FIX_MAX_FILES"])
+    # Local fix edit mode: allow higher file budget for multi-file fixes + test files.
+    enable_native_tools = config.get("LOCAL_FIX_EDIT_TOOLS", True)
+    max_files = int(config.get("LOCAL_FIX_MAX_FILES", 8) or 8) if enable_native_tools else int(config.get("FIX_MAX_FILES", CHAT_CONFIG_DEFAULTS["FIX_MAX_FILES"]) or CHAT_CONFIG_DEFAULTS["FIX_MAX_FILES"])
     max_file_chars = int(config.get("FIX_MAX_FILE_CHARS", CHAT_CONFIG_DEFAULTS["FIX_MAX_FILE_CHARS"]) or CHAT_CONFIG_DEFAULTS["FIX_MAX_FILE_CHARS"])
     max_ctx_chars = int(config.get("FIX_MAX_CONTEXT_CHARS", CHAT_CONFIG_DEFAULTS["FIX_MAX_CONTEXT_CHARS"]) or CHAT_CONFIG_DEFAULTS["FIX_MAX_CONTEXT_CHARS"])
     # Target files: the caller's list, or ones guessed from localization text.
