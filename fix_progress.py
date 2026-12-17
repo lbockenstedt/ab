@@ -47,7 +47,7 @@ class FixProgress:
             "syntax": 1, "fleet_rules": 1, "review_rejected": 2,
             "tests_failed": 3, "qa_failed": 3, "low_confidence": 4,
         }
-        if kind not in ranks:
+        if kind is None or kind not in ranks:
             return False
         receipts = sorted(failure.get("receipt_ids") or [])
         if receipts and any(event.get("receipt_ids") == receipts for event in self.data["events"]):
