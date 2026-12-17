@@ -1267,11 +1267,14 @@ NEEDS_HUMAN_LABEL = "ab-needs-human"
 NONRECURRING_FIX_FAILURES = frozenset({
     "no_json", "no_edits", "edit_anchor_miss", "review_rejected", "held_no_model",
 })
+# Transient infrastructure failures that should retry with backoff, never needs_human.
+TRANSIENT_INFRA_FAILURES = frozenset({"empty_response", "lm_pool_deferred", "provider_timeout", "rate_limited"})
 
 
 def failed_retry_decision(rec, config, now=None):
     """"retry", "needs_human" or "wait" for a failed/non-actionable record.
     A known failed fix may retry without recurrence; other failures must recur.
+    Transient infra failures retry with backoff, never needs_human.
     The wait runs from the last run's timestamp."""
     # Retries switched off.
     cap = int(float(config.get("failed_retry_max", 2) or 0))
@@ -1290,8 +1293,20 @@ def failed_retry_decision(rec, config, now=None):
     except ValueError:
         recurred_at = None
     recurred = recurred_at is not None and recurred_at > failed_at
-    recoverable = rec.get("status") == "failed" and rec.get("failure_kind") in NONRECURRING_FIX_FAILURES
+    recoverable = rec.get("status") == "failed" and rec.get("failure_kind") in (NONRECURRING_FIX_FAILURES | TRANSIENT_INFRA_FAILURES)
     if not recurred and not recoverable:
+        return "wait"
+    # Transient infra failures: retry with backoff, never needs_human.
+    if rec.get("failure_kind") in TRANSIENT_INFRA_FAILURES:
+        if int(rec.get("auto_retries") or 0) >= cap:
+            # Apply backoff: hours * 3600 or minimum 3600s
+            backoff = max(int(hours * 3600), 3600) if hours > 0 else 3600
+            if ((now or datetime.now()) - failed_at).total_seconds() < backoff:
+                return "wait"
+            return "retry"
+        # Under cap: retry immediately if past failed_retry_hours
+        if ((now or datetime.now()) - failed_at).total_seconds() >= hours * 3600:
+            return "retry"
         return "wait"
     # Budget spent: hand it to a person once.
     if int(rec.get("auto_retries") or 0) >= cap:
@@ -1536,6 +1551,128 @@ def close_shipped_features(gh_current, config, limit=SHIPPED_CHECK_PER_CYCLE, sh
     return sorted(changed)
 
 
+def close_merged_ai_fixes(gh_current, config, limit=SHIPPED_CHECK_PER_CYCLE, shared=None):
+    """Close open GitHub issues for merged AI Fix PRs and reconcile resolved zombies.
+
+    Finds two candidate sets without issue_closed_at:
+      (a) Records with status in (pending_verification, fixed, resolved, pr_opened)
+          and pr_url matching _PR_URL_RE, where PR is merged to dev or deployed branch.
+      (b) Records with status == "resolved" and no pr_url (already_fixed/zombie records).
+
+    For (a): fetch PR, check if merged to dev/deployed branch, fetch issue, close if open.
+    For (b): fetch issue, close if open with comment.
+
+    Atomically persist fix_close_checked_at (and issue_closed_at/status for closed).
+    Returns sorted list of closed issue_ids.
+    """
+    processed = load_processed()
+    candidates = []
+    now = datetime.now().isoformat()
+
+    # (a) PR-based candidates and (b) resolved records without pr_url (excluding already closed)
+    for issue_id, rec in processed.items():
+        if rec.get("issue_closed_at"):
+            continue
+        status = rec.get("status")
+        pr_url = rec.get("pr_url")
+        if (status in ("pending_verification", "fixed", "resolved", "pr_opened")
+                and pr_url and _PR_URL_RE.search(str(pr_url))):
+            candidates.append((issue_id, rec, "pr_based"))
+        elif status == "resolved" and not pr_url:
+            candidates.append((issue_id, rec, "zombie"))
+
+    # Sort by oldest unset fix_close_checked_at first
+    candidates.sort(key=lambda x: x[1].get("fix_close_checked_at") or "")
+
+    closed_issues = []
+    checked_ids = []
+
+    for issue_id, rec, kind in candidates[:limit]:
+        checked_ids.append(issue_id)
+        try:
+            if kind == "pr_based":
+                # Fetch PR from pr_url
+                match = _PR_URL_RE.search(str(rec.get("pr_url", "")))
+                if not match:
+                    continue
+                pr_repo_name, pr_num = match.groups()
+                pr_repo = gh_current.get_repo(pr_repo_name)
+                pr = pr_repo.get_pull(int(pr_num))
+
+                # Check if PR qualifies for closing
+                if not pr.merged:
+                    continue
+
+                # Determine if PR is on dev or deployed branch
+                branch_config = config.get("close_ai_fix_on_dev_merge", True)
+                pr_on_deployed = _pr_on_deployed_branch(pr_repo, pr, config)
+
+                if not (branch_config and pr.base.ref == "dev") and not pr_on_deployed:
+                    continue
+
+                # Fetch the issue and close if open
+                repo_name, _, number = issue_id.rpartition(":")
+                repo = pr_repo if repo_name == pr_repo_name else gh_current.get_repo(repo_name)
+                issue = repo.get_issue(int(number))
+
+                if issue.state != "closed":
+                    # Post concise comment
+                    issue.create_comment(
+                        f"✅ **AppBuilder** — merged: {pr.html_url} to `{pr.base.ref}`. "
+                        f"Closing issue.")
+                    main._apply_closed_label(repo, issue, issue_id)
+                    issue.edit(state="closed")
+                    closed_issues.append(issue_id)
+                    # Update record
+                    rec["issue_closed_at"] = now
+                    rec["status"] = "resolved"
+            elif kind == "zombie":
+                # Fetch issue and close if open
+                repo_name, _, number = issue_id.rpartition(":")
+                repo = gh_current.get_repo(repo_name)
+                issue = repo.get_issue(int(number))
+
+                if issue.state != "closed":
+                    # Post concise comment
+                    issue.create_comment(
+                        f"✅ **AppBuilder** — resolved: {rec.get('resolution') or 'resolved'}. "
+                        f"Closing issue.")
+                    main._apply_closed_label(repo, issue, issue_id)
+                    issue.edit(state="closed")
+                    closed_issues.append(issue_id)
+                    # Update record
+                    rec["issue_closed_at"] = now
+                    rec["status"] = "resolved"
+        except Exception as e:  # noqa: BLE001 - one bad record must not stop the sweep
+            logger.debug(f"AI Fix close skipped {issue_id}: {e}")
+
+    if not checked_ids:
+        return []
+
+    # Atomically persist changes
+    def apply_closed(current):
+        """Record check timestamps and mark closed issues as resolved."""
+        changed, applied = [], {}
+        for issue_id in checked_ids:
+            rec = current.get(issue_id)
+            if not rec:
+                continue
+            rec["fix_close_checked_at"] = now
+            if issue_id in closed_issues:
+                rec["issue_closed_at"] = now
+                rec["status"] = "resolved"
+                changed.append(issue_id)
+            applied[issue_id] = dict(rec)
+        return changed, applied
+
+    changed, applied = update_processed(apply_closed)
+    if shared is not None:
+        shared.update(applied)
+    if changed:
+        logger.info(f"Closed {len(changed)} AI Fix issue(s): {', '.join(changed)}")
+    return sorted(closed_issues)
+
+
 def _can_attempt_local_issue(config):
     """Local hub tasks are independent of the cloud-provider cooldown gate."""
     from llm_client import DEFAULT_LM_TASKS, lm_pool_only
@@ -1750,6 +1887,10 @@ def scan_repo_issues(gh_current, config, processed):
             close_shipped_features(gh_current, config, shared=processed)
         except Exception as e:  # noqa: BLE001
             logger.warning(f"Shipped-feature sweep failed: {e}")
+        try:
+            close_merged_ai_fixes(gh_current, config, shared=processed)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"AI Fix close sweep failed: {e}")
     except Exception as e:
         logger.exception(f"scan_repo_issues failed: {e}")
     # Always mark the scan task as finished.
