@@ -390,6 +390,46 @@ BUILD_TOOLS = REPO_TOOLS + [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_tests",
+            "description": "Run pytest on repo-relative test file or directory paths with optional -k filter. Returns JSON with ok, returncode, and output.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "paths": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Repo-relative test file or directory paths."
+                    },
+                    "keyword": {
+                        "type": "string",
+                        "description": "Optional safe pytest -k filter expression."
+                    }
+                },
+                "required": []
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_checks",
+            "description": "Run syntax checks on repo-relative .py or .js files (defaults to currently modified files). Returns JSON with ok, checked count, and errors.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "paths": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Repo-relative .py or .js files to check (defaults to currently modified files)."
+                    }
+                },
+                "required": []
+            },
+        },
+    },
 ]
 
 # Extra system-prompt text for the build agent.
@@ -465,11 +505,12 @@ class MutatingRepoToolExecutor(RepoToolExecutor):
     back before the next candidate model starts on the same checkout."""
 
     def __init__(self, repo_checkout_path: str, **kwargs: Any):
-        """Set up the base executor, plus storage for original file contents and an edit count."""
+        """Set up the base executor, plus storage for original file contents, an edit count, and test status."""
         super().__init__(repo_checkout_path, **kwargs)
         self._originals: Dict[str, Optional[bytes]] = {}
         self._edit_ops: List[Dict[str, str]] = []
         self.edits = 0
+        self._last_tests_passed: Optional[bool] = None
 
     def _resolve_writable(self, path: Optional[str]) -> str:
         """Resolve a path for writing, refusing the repo root and protected folders."""
@@ -573,6 +614,151 @@ class MutatingRepoToolExecutor(RepoToolExecutor):
         return self._bounded_json({"path": self._relpath(target), "created": True,
                                    "syntax": check_file_syntax(target)})
 
+    def run_tests(self, paths: Optional[List[str]] = None, keyword: Optional[str] = None) -> str:
+        """Run pytest on repo-relative paths with optional -k filter; returns ok/returncode/output.
+
+        Resolves paths via _resolve (rejecting traversal and absolute paths), validates keyword
+        for safe characters only, finds test runner from venvs, and executes pytest with timeout.
+        """
+        import subprocess
+        import shutil
+        import sys
+        import re
+
+        # Resolve paths: reject non-strings, traversal, and absolute paths.
+        resolved = []
+        if paths:
+            for p in paths:
+                if not isinstance(p, str):
+                    raise ValueError("path must be a string")
+                target = self._resolve(p)
+                resolved.append(target)
+
+        # Default to ["tests"] if no paths provided and tests dir exists.
+        if not resolved:
+            tests_dir = os.path.join(self.root, "tests")
+            if os.path.isdir(tests_dir):
+                resolved.append(tests_dir)
+            else:
+                resolved.append(self.root)
+
+        # Validate keyword: allow only safe characters (no shell injection).
+        if keyword:
+            if not re.match(r"^[A-Za-z0-9_ .:-]+$", keyword):
+                return self._bounded_json({
+                    "ok": False, "returncode": -1, "output": "Invalid keyword expression",
+                    "errors": ["Keyword contains unsafe characters"]
+                })
+
+        # Find test runner from available venvs.
+        runner = None
+        for venv_rel in ["core/venv/bin/python", "venv/bin/python", ".venv/bin/python"]:
+            venv_py = os.path.join(self.root, venv_rel)
+            if os.path.isfile(venv_py) and os.access(venv_py, os.X_OK):
+                try:
+                    result = subprocess.run(
+                        [venv_py, "-m", "pytest", "--version"],
+                        capture_output=True, timeout=10
+                    )
+                    if result.returncode == 0:
+                        runner = venv_py
+                        break
+                except (subprocess.TimeoutExpired, OSError):
+                    continue
+
+        # Build pytest command: only pass "-m pytest" to a Python interpreter, never to the pytest binary.
+        use_module = True
+        if not runner:
+            try:
+                if subprocess.run([sys.executable, "-m", "pytest", "--version"],
+                                  capture_output=True, timeout=10).returncode == 0:
+                    runner = sys.executable
+            except (subprocess.TimeoutExpired, OSError):
+                runner = None
+        if not runner:
+            runner = shutil.which("pytest")
+            if runner:
+                use_module = False
+            else:
+                runner = sys.executable
+
+        # Build pytest command: use core/ dir if all paths are core-relative.
+        all_core = bool(resolved) and os.path.isdir(os.path.join(self.root, "core")) and all(
+            p.startswith("core/") for p in (paths or [])
+        )
+        cmd = [runner, "-m", "pytest", "-q", "--tb=short"] if use_module else [runner, "-q", "--tb=short"]
+        if resolved:
+            # Strip "core/" prefix for pytest when running from core/ dir.
+            pytest_paths = [p[5:] if p.startswith("core/") else p for p in (self._relpath(r) for r in resolved)]
+            cmd.extend(pytest_paths)
+        if keyword:
+            cmd.extend(["-k", keyword])
+
+        # Set cwd to core/ if all paths are core-relative, else use self.root.
+        cwd = os.path.join(self.root, "core") if all_core else self.root
+        env = os.environ.copy()
+        env["PYTHONPATH"] = "."
+
+        # Run pytest with timeout.
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=90, cwd=cwd, env=env)
+            self._last_tests_passed = (proc.returncode == 0)
+            return self._bounded_json({
+                "ok": proc.returncode == 0,
+                "returncode": proc.returncode,
+                "output": (proc.stdout or "") + (proc.stderr or "")
+            })
+        except subprocess.TimeoutExpired:
+            self._last_tests_passed = False
+            return self._bounded_json({
+                "ok": False, "returncode": -1, "output": "Test execution timed out"
+            })
+        except Exception as e:
+            self._last_tests_passed = False
+            return self._bounded_json({
+                "ok": False, "returncode": -1, "output": f"Test execution failed: {str(e)}"
+            })
+
+    def run_checks(self, paths: Optional[List[str]] = None) -> str:
+        """Run syntax checks on repo-relative .py/.js files; defaults to modified files.
+
+        Resolves paths via _resolve, checks each file using compile/compile/node --check,
+        and returns ok/checked count/errors.
+        """
+        import sys
+
+        # Resolve paths: reject non-strings, traversal, and absolute paths.
+        resolved = []
+        if paths:
+            for p in paths:
+                if not isinstance(p, str):
+                    continue
+                try:
+                    target = self._resolve(p)
+                    resolved.append(target)
+                except (ValueError, TypeError):
+                    pass
+
+        # Default to currently modified files.
+        if not resolved and self._originals:
+            resolved = [t for t in self._originals.keys() if t is not None]
+
+        # Check each file for syntax errors.
+        errors = []
+        for target in resolved:
+            if not os.path.isfile(target):
+                errors.append(f"{self._relpath(target)}: file not found")
+                continue
+            result = check_file_syntax(target, timeout_s=60)
+            if not result.get("ok", False):
+                errors.append(f"{self._relpath(target)}: {result.get('output', 'syntax error')}")
+
+        return self._bounded_json({
+            "ok": not errors,
+            "checked": len(resolved),
+            "errors": errors
+        })
+
     def execute(self, name: str, args: Dict[str, Any]) -> str:
         """Run a write tool by name; read tools fall through to the base executor."""
         # Dispatch to the write tools.
@@ -583,6 +769,10 @@ class MutatingRepoToolExecutor(RepoToolExecutor):
                 return self.create_file(args.get("path"), args.get("content"))
             if name == "check_syntax":
                 return self.check_syntax(args.get("path"))
+            if name == "run_tests":
+                return self.run_tests(paths=args.get("paths"), keyword=args.get("keyword"))
+            if name == "run_checks":
+                return self.run_checks(paths=args.get("paths"))
         # Report the error to the model so it can correct itself.
         except Exception as e:  # noqa: BLE001 - tool errors are returned to the model
             return self._bounded_json({"error": str(e), "tool": name})
@@ -710,10 +900,11 @@ def run_mutating_agent(call_llm_fn: Callable[[List[Dict[str, Any]], Optional[Lis
 _LOCAL_FIX_EDIT_INSTRUCTIONS = (
     "Use the supplied repository tools to inspect and make the fix. Read each file "
     "with read_file immediately before each edit_file call. Use create_file for new "
-    "files, and correct any reported syntax errors. When finished return only JSON "
-    "with confidence from 0 to 1; do not repeat tool edits in the final JSON. If no "
-    "code change is needed, return a no_change explanation. The host converts tool "
-    "edits into the existing reviewed fix format."
+    "files, run_checks and run_tests to validate changes, and correct any reported "
+    "syntax errors or test failures. When finished return only JSON with confidence "
+    "from 0 to 1; do not repeat tool edits in the final JSON. If no code change is "
+    "needed, return a no_change explanation. The host converts tool edits into the "
+    "existing reviewed fix format."
 )
 
 
@@ -727,12 +918,36 @@ class LocalFixRollbackError(RuntimeError):
 
 def run_local_fix_agent(call_llm_fn, messages, repo_checkout_path, *, max_iterations=40,
                         max_result_chars=12000):
-    """Turn guarded temporary edits into the normal fix response, then restore the tree."""
+    """Turn guarded temporary edits into the normal fix response, then restore the tree.
+
+    When changed files exist: parse final with markdown-safe _parse_local_fix_final,
+    allow prose/markdown, omit confidence (default to 0.9 if tests passed), and return
+    JSON with edits/fixes preserved. When no changes: raise LocalFixError on empty final.
+    """
     executor = MutatingRepoToolExecutor(repo_checkout_path, max_output_chars=max_result_chars)
     conversation = [dict(message) for message in messages]
     conversation.insert(0, {"role": "system", "content": _LOCAL_FIX_EDIT_INSTRUCTIONS})
     read_paths, syntax_errors = set(), {}
     created_dirs = set()
+
+    def _parse_local_fix_final(raw_text: str) -> dict:
+        """Parse LLM final output, stripping optional markdown fences and returning dict or {}.
+
+        Strips ```json ... ``` or ``` ... ``` fences, then attempts json.loads; returns {}
+        on parse failure or non-dict result to allow prose/markdown final responses.
+        """
+        import re
+        # Strip markdown fences: ```json ... ``` or ``` ... ```
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.MULTILINE)
+        cleaned = cleaned.strip()
+        try:
+            parsed = json.loads(cleaned)
+            if isinstance(parsed, dict):
+                return parsed
+        except (json.JSONDecodeError, ValueError):
+            pass
+        return {}
+
     try:
         # Run bounded pool turns against the temporary checkout.
         for _ in range(max(1, int(max_iterations))):
@@ -750,34 +965,44 @@ def run_local_fix_agent(call_llm_fn, messages, repo_checkout_path, *, max_iterat
                 continue
             calls = result.get("tool_calls") or []
             if not calls:
-                # Translate only a complete, error-free tool session into fix edits.
-                try:
-                    final = json.loads(result.get("text") or "")
-                except ValueError as exc:
-                    raise LocalFixError("Local fix final output is not valid JSON") from exc
-                if not isinstance(final, dict):
-                    raise LocalFixError("Local fix agent must return a JSON object")
-                if syntax_errors:
-                    raise LocalFixError("Local fix has unresolved syntax errors")
+                # Compute changed files FIRST (before any parsing).
                 changed = {}
                 for path, original in executor._originals.items():
                     with open(path, "rb") as source:
                         current = source.read()
                     if original != current:
                         changed[executor._relpath(path)] = (original, current)
+
+                # When no files were modified: strict JSON validation as before.
                 if not changed:
+                    if syntax_errors:
+                        raise LocalFixError("Local fix has unresolved syntax errors")
+                    try:
+                        final = json.loads(result.get("text") or "")
+                    except ValueError as exc:
+                        raise LocalFixError("Local fix final output is not valid JSON") from exc
+                    if not isinstance(final, dict):
+                        raise LocalFixError("Local fix agent must return a JSON object")
                     if executor.edits and not final.get("no_change"):
                         raise LocalFixError("Local fix tools made no net change")
                     return json.dumps(final)
-                if final.get("edits") or final.get("fixes") or final.get("no_change"):
-                    raise LocalFixError("Final fix conflicts with the changes made through tools")
+
+                # When files were modified: parse loosely, allow prose/markdown, preserve edits.
+                if syntax_errors:
+                    raise LocalFixError("Local fix has unresolved syntax errors")
+
+                final = _parse_local_fix_final(result.get("text") or "")
+
+                # Pick confidence: use final["confidence"] if valid, else 0.9 if tests passed.
                 confidence = final.get("confidence")
                 if type(confidence) not in (int, float) or not 0 <= confidence <= 1:
-                    raise LocalFixError("Local fix must provide confidence between 0 and 1")
+                    confidence = 0.9 if getattr(executor, "_last_tests_passed", False) else 0.75
+
                 edits = [op for op in executor._edit_ops
                          if op["file"] in changed and changed[op["file"]][0] is not None]
                 fixes = {path: current.decode("utf-8")
                          for path, (original, current) in changed.items() if original is None}
+
                 return json.dumps({"confidence": confidence, "edits": edits, "fixes": fixes})
 
             conversation.append({"role": "assistant", "content": result.get("text") or "",
