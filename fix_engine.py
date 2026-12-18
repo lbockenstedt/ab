@@ -4758,6 +4758,7 @@ _FAILURE_LABELS = {
     "no_json":         "AI replied without a JSON object",
     "truncated_json":  "AI response was cut off mid-object",
     "edit_anchor_miss": "Edit search text did not match the file",
+    "partial_edit_rejected": "Only part of the proposed fix applied",
     "fleet_owned_file": "Fix only touched files synced from lm",
     "no_edits":        "AI returned no edits",
     "unsafe_rewrite":  "Fix rejected as an unsafe/truncated rewrite",
