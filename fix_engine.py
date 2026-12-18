@@ -7537,7 +7537,7 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                                 "Only part of the proposed fix applied; the partial changes were discarded. "
                                 "Read the current files and return the complete fix. Rejected edits: "
                                 + "; ".join(_misses)[:800])
-                            _kind = "edit_anchor_miss"
+                            _kind = "partial_edit_rejected"
                         elif _reason == "edit_anchor_miss":
                             _detail = "; ".join(_misses)[:800]
                             failure_msg = (
