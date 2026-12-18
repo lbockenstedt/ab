@@ -6,6 +6,15 @@ import re
 FREE_STALL_LIMIT = 2   # consecutive non-improving free/local rounds before escalating or stopping
 FREE_MAX_ROUNDS = 20   # unconditional safety fuse on free/local rounds per head (applies even when cloud escalation is unlocked) so oscillation cannot spin forever
 
+#: Failure-kind severity ranks used by FixProgress.record(). Hoisted to module
+#: scope so the dict is not rebuilt on every record() call (issue #849).
+_FAILURE_KIND_RANKS = {
+    "no_json": 0, "invalid_json": 0, "truncated_json": 0, "empty_response": 0,
+    "no_edits": 1, "edit_anchor_miss": 1, "partial_edit_rejected": 1, "unsafe_rewrite": 1, "fleet_owned_file": 1,
+    "syntax": 1, "fleet_rules": 1, "review_rejected": 2,
+    "tests_failed": 3, "qa_failed": 3, "low_confidence": 4,
+}
+
 
 def is_free_provider(provider, model=None, cost_tier=None):
     """True for zero-cost providers: OpenRouter :free, LM workers, local Ollama/LM Studio."""
@@ -41,12 +50,7 @@ class FixProgress:
     def record(self, failure, provider="lm", model=None, cost_tier=None):
         """Count completed model failures only; capacity, dispatch and infrastructure are not progress."""
         kind = failure.get("kind")
-        ranks = {
-            "no_json": 0, "invalid_json": 0, "truncated_json": 0, "empty_response": 0,
-            "no_edits": 1, "edit_anchor_miss": 1, "partial_edit_rejected": 1, "unsafe_rewrite": 1, "fleet_owned_file": 1,
-            "syntax": 1, "fleet_rules": 1, "review_rejected": 2,
-            "tests_failed": 3, "qa_failed": 3, "low_confidence": 4,
-        }
+        ranks = _FAILURE_KIND_RANKS
         if kind not in ranks:
             return False
         receipts = sorted(failure.get("receipt_ids") or [])
