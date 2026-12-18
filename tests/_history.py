@@ -52,7 +52,11 @@ def bind_history(ns=None):
     ns.update(os=os, json=json, copy=copy, threading=threading, datetime=datetime,
               STATE_FILE=str(Path(tmp.name) / "processed_issues.json"),
               _processed_lock=threading.RLock(), _history_tmp=tmp,
-              _RESOLVED_STATUSES=("fixed", "verified", "awaiting_prod_verification", "resolved"))
+              # Mirrors app_state: the landed vocabulary feeds the Fixed/Resolved
+              # chips; the disjoint success bucket must not count pending.
+              _RESOLVED_STATUSES=("fixed", "verified", "awaiting_prod_verification",
+                                  "resolved", "pending_verification"),
+              _SUCCESS_STATUSES=("fixed", "verified", "awaiting_prod_verification", "resolved"))
     ns.setdefault("state", {})
     ns.setdefault("logger", logging.getLogger("history-test"))
     for filename, wanted in names.items():

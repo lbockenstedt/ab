@@ -563,9 +563,9 @@
         <section class="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3">
             <a href="#mc-attention" class="hpe-card p-3 block hover:border-brand" title="Items waiting on a person"><div class="text-xs text-slate-500">Needs you</div><div class="text-2xl font-bold {{ 'text-red-600' if _k.needs_you else 'text-navy' }}">{{ _k.needs_you or 0 }}</div></a>
             <a href="#mc-working" class="hpe-card p-3 block hover:border-brand" title="Running now ({{ _k.running or 0 }}) plus waiting in flight (CI, a review, a merge or the next scan)"><div class="text-xs text-slate-500">In progress</div><div class="text-2xl font-bold text-primary-text">{{ _k.in_progress or 0 }}</div></a>
-            <a href="/history?filter=resolved" class="hpe-card p-3 block hover:border-brand" title="Fixes verified or resolved in the last 7 days (the Resolved filter), against the 7 days before; a commit still awaiting verification is not counted yet"><div class="text-xs text-slate-500">Fixed · 7d</div><div class="text-2xl font-bold text-primary-text">{{ _k.fixed_7d or 0 }}</div>{% if _k.fixed_delta is not none %}<div class="text-[11px] {{ 'text-primary-text' if _k.fixed_delta >= 0 else 'text-red-600' }}">{{ '▲' if _k.fixed_delta >= 0 else '▼' }} {{ _k.fixed_delta|abs }} vs last week</div>{% endif %}</a>
+            <a href="/history?filter=resolved" class="hpe-card p-3 block hover:border-brand" title="Fixes that landed in the last 7 days (the Resolved filter), against the 7 days before; a fix counts when its publication is confirmed (fixed_at) or its status is landed, so commits awaiting verification count too"><div class="text-xs text-slate-500">Fixed · 7d</div><div class="text-2xl font-bold text-primary-text">{{ _k.fixed_7d or 0 }}</div>{% if _k.fixed_delta is not none %}<div class="text-[11px] {{ 'text-primary-text' if _k.fixed_delta >= 0 else 'text-red-600' }}">{{ '▲' if _k.fixed_delta >= 0 else '▼' }} {{ _k.fixed_delta|abs }} vs last week</div>{% endif %}</a>
             <a href="/history?filter=pr_auto_merged" class="hpe-card p-3 block hover:border-brand" title="PRs merged with no human click in the last 7 days"><div class="text-xs text-slate-500">Auto-merged · 7d</div><div class="text-2xl font-bold text-navy">{{ _k.auto_merged_7d or 0 }}</div></a>
-            <a href="/history?filter=failed" class="hpe-card p-3 block hover:border-brand" title="Issues whose fix failed in the last 7 days; success = verified or resolved fixes / (those + failed), so fixes still awaiting verification are left out"><div class="text-xs text-slate-500">Failed · 7d</div><div class="text-2xl font-bold text-navy">{{ _k.failed_7d or 0 }}</div><div class="text-[11px] text-slate-500">success {{ ('%d%%' % _k.success_pct) if _k.success_pct is not none else '—' }}</div></a>
+            <a href="/history?filter=failed" class="hpe-card p-3 block hover:border-brand" title="Issues whose fix failed in the last 7 days; success = landed fixes / (those + failed), so fixes awaiting verification count too"><div class="text-xs text-slate-500">Failed · 7d</div><div class="text-2xl font-bold text-navy">{{ _k.failed_7d or 0 }}</div><div class="text-[11px] text-slate-500">success {{ ('%d%%' % _k.success_pct) if _k.success_pct is not none else '—' }}</div></a>
             <div class="hpe-card p-3" title="Median time from an issue being opened to its fix being committed, over the last 7 days (— until a fix records when its issue was opened)"><div class="text-xs text-slate-500">Median fix time</div><div class="text-2xl font-bold text-navy">{{ fmt_minutes(_k.median_fix_min) }}</div></div>
         </section>
         {% endif %}
@@ -774,8 +774,8 @@
                     <div class="flex flex-wrap items-center gap-2">
                     {{ filter_chip('all', 'Active', _fc['all'], 'Active issues (closed and resolved hidden)') }}
                     {{ filter_chip('pending_verification', 'Pending verification', _fc['pending_verification'], 'Auto-committed, awaiting your verification') }}
-                    {{ filter_chip('fixed', 'Fixed', _fc['fixed'], 'AI fix pushed or PR opened') }}
-                    {{ filter_chip('resolved', 'Resolved', _fc['resolved'], 'Fixed, verified, awaiting the production check, or resolved') }}
+                    {{ filter_chip('fixed', 'Fixed', _fc['fixed'], 'AI fix pushed or PR opened — the landed fixes, including ones awaiting your verification') }}
+                    {{ filter_chip('resolved', 'Resolved', _fc['resolved'], 'Fixed, verified, awaiting the production check or your verification, or resolved') }}
                     {{ filter_chip('failed', 'Failed', _fc['failed'], 'The fix failed') }}
                     {{ filter_chip('non-actionable', 'Not actionable', _fc['non-actionable'], 'Triage judged it not actionable') }}
                     {{ filter_chip('closed', 'Closed', _fc['closed'], 'Closed on GitHub') }}
@@ -5037,7 +5037,7 @@
                 else if (isPrFilter)             show = false;                             // hide issue rows under any PR filter
                 else if (status === 'all')       show = s !== 'closed' && s !== 'resolved';  // active: closed + resolved hidden
                 else if (status === 'closed')    show = s === 'closed';
-                else if (status === 'resolved')  show = RESOLVED_STATUSES.includes(s);  // matches the Resolved chip's count (app_state.FEED_BUCKETS)
+                else if (status === 'fixed' || status === 'resolved') show = RESOLVED_STATUSES.includes(s);  // both chips count the landed vocabulary (app_state.FEED_BUCKETS)
                 else if (status === 'feature_flagged') show = s === 'feature_flagged' || s === 'feature_classify_retry';  // retries are parked too, just not for good
                 else                             show = s === status;
                 row.style.display = show ? '' : 'none';

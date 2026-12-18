@@ -45,10 +45,14 @@ _ISSUE_WORKING = {
     "reopened": "Reopened, fixing again",
     "feature_built": "Feature built, PR open",
 }
-# A fix that is done: verified or resolved, the set the Resolved filter shows
-# (pending_verification is NOT in it: a commit nobody has checked yet). Fixed · 7d,
-# success % and Median fix time all count this same set.
-_FIX_LANDED = {"fixed", "verified", "awaiting_prod_verification", "resolved"}
+# The landed-fix vocabulary the Resolved/Fixed filters show. pending_verification
+# IS in it: the fix flow records a confirmed publication under that status, with
+# fixed_at as the evidence. Fixed · 7d counts a record as landed when fixed_at is
+# set (whatever the status — "closed" records the flow recorded with fixed_at are
+# fixes too) OR the status is in this set (the already_fixed "resolved" path
+# writes no fixed_at). success % follows Fixed · 7d; Median fix time counts this set.
+_FIX_LANDED = {"fixed", "verified", "awaiting_prod_verification", "resolved",
+               "pending_verification"}
 _ISSUE_DONE = {
     "fixed": "fixed",
     "verified": "verified in prod",
@@ -691,10 +695,15 @@ def build(processed, pr_reviews, active_tasks=None, now=None, ci_seen=None, next
             in_flight.append({**base, "kind": "issue", "label": _ISSUE_WORKING[status]})
         if status == "failed" and recent(then):
             failed_recent += 1
-        landed = _when(info.get("fixed_at")) or then
-        if status in _FIX_LANDED and recent(landed, 2) and not recent(landed):
+        when_fixed = _when(info.get("fixed_at"))
+        landed = when_fixed or then
+        # A landed fix: the flow's confirmed-publication evidence (fixed_at, which
+        # also lands on "closed" records) or a landed status (the already_fixed
+        # "resolved" path writes no fixed_at).
+        fix_landed = when_fixed is not None or status in _FIX_LANDED
+        if fix_landed and recent(landed, 2) and not recent(landed):
             fixed_prev += 1
-        if status in _FIX_LANDED and recent(landed):
+        if fix_landed and recent(landed):
             fixed_recent += 1
         if status in _ISSUE_DONE and recent(then):
             detail = {"verified": "verified in prod"}.get(status) or (

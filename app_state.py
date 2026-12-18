@@ -952,9 +952,17 @@ config_on_start = load_config()
 paused_on_start = read_autonomous_paused_at_startup()
 processed_init = load_processed()
 
-# Statuses that count as "resolved". "resolved" = a human clicked Resolved
-# (human-confirmed sign-off); the others are fix-verified/awaiting states.
-_RESOLVED_STATUSES = ("fixed", "verified", "awaiting_prod_verification", "resolved")
+# Statuses that count as "resolved" — the landed-fix vocabulary, kept in step with
+# mission_control._FIX_LANDED. "resolved" = a human clicked Resolved (human-
+# confirmed sign-off); the others are fix-verified/awaiting states, including
+# pending_verification: the fix flow records a confirmed publication under it.
+_RESOLVED_STATUSES = ("fixed", "verified", "awaiting_prod_verification", "resolved",
+                      "pending_verification")
+# The success bucket on its own, NOT _RESOLVED_STATUSES: the outcome counters are
+# disjoint — a record lands in exactly one (resolve_issue) — and a record awaiting
+# verification is the pending_verification bucket's. Letting pending_verification
+# join this set would count every awaiting record as both a success and pending.
+_SUCCESS_STATUSES = ("fixed", "verified", "awaiting_prod_verification", "resolved")
 
 
 # Statuses that need no further action; only these age out of the Activity Feed.
@@ -986,7 +994,11 @@ def activity_feed_items(processed, now=None, days=FEED_WINDOW_DAYS):
 # Keep the two in step: each chip's count is exactly the rows its click shows.
 FEED_BUCKETS = {
     "resolved": _RESOLVED_STATUSES,
-    "fixed": ("fixed",),
+    # The same landed vocabulary as "resolved": the fix flow never writes the
+    # legacy "fixed" status this used to count (it records pending_verification,
+    # or closed with fixed_at), so the chip counted 0 forever. filterActivity's
+    # 'fixed' branch shows the same rows (index.html).
+    "fixed": _RESOLVED_STATUSES,
     "failed": ("failed",),
     "closed": ("closed",),
     "pending_verification": ("pending_verification",),
@@ -1014,7 +1026,7 @@ def feed_counts(rows):
 # drifted: an issue closed, reopened, then re-closed was tallied twice). Reopened
 # issues fold back into the base buckets — recurrence is now tracked through the
 # pending-verification workflow, not separate ReOpened counters.
-success_count = sum(1 for i in processed_init.values() if i.get("status") in _RESOLVED_STATUSES)
+success_count = sum(1 for i in processed_init.values() if i.get("status") in _SUCCESS_STATUSES)
 failure_count = sum(1 for i in processed_init.values() if i.get("status") == "failed")
 # Issues closed on GitHub and recorded locally as `closed` (terminal resolved state).
 closed_count = sum(1 for i in processed_init.values() if i.get("status") == "closed")
@@ -1147,7 +1159,7 @@ def _publish_issue_counters(processed):
     state["processed"] = processed
     # Recount every status bucket from the snapshot.
     vals = list(processed.values())
-    state["success_count"] = sum(1 for i in vals if i.get("status") in _RESOLVED_STATUSES)
+    state["success_count"] = sum(1 for i in vals if i.get("status") in _SUCCESS_STATUSES)
     state["closed_count"] = sum(1 for i in vals if i.get("status") == "closed")
     state["pending_verification_count"] = sum(1 for i in vals if i.get("status") == "pending_verification")
     state["non_actionable_count"] = sum(1 for i in vals if i.get("status") == "non-actionable")

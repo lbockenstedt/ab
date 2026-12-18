@@ -121,7 +121,11 @@ def test_active_count_is_the_rows_the_active_filter_shows(page):
     shown = [r for r in rows if re.match(r'[^"]*" data-status="(?!closed"|resolved")', r)]
     assert 'data-id="o/lm:4"' not in html
     assert re.search(rf'data-filter="all"[^>]*>Active <span class="act-count">{len(shown)}</span>', html)
-    assert re.search(r'data-filter="fixed"[^>]*>Fixed <span class="act-count">0</span>', html)
+    # The Fixed chip counts the landed vocabulary now, not the legacy "fixed"
+    # status the flow never writes: o/lm:3 (pending_verification — a rendered
+    # row) counts 1. The aged-out o/lm:4 still has no row and no count — a chip
+    # counting the store record instead of the rendered rows would show 2.
+    assert re.search(r'data-filter="fixed"[^>]*>Fixed <span class="act-count">1</span>', html)
 
 
 def test_why_line_only_on_open_prs(page):
