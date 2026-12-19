@@ -41,6 +41,13 @@ def test_check_is_patchable_when_the_helper_is_installed(ab, monkeypatch):
     assert res["features"] == ["packages", "reboot"]
 
 
+def test_watchdog_does_not_clear_package_state_blocker(ab, monkeypatch):
+    """Installing the helper does not finish an interrupted transaction."""
+    monkeypatch.setattr(os_update, "check_updates", lambda refresh: {
+        "eligible": True, "features": ["packages", "reboot"], "apply_blocker": "dpkg unfinished"})
+    assert os_updates_ab.handle_command("OS_UPDATE_CHECK", {})["apply_blocker"] == "dpkg unfinished"
+
+
 def test_without_the_helper_apply_is_blocked(ab, monkeypatch):
     ab.unlink()
     res, _ = _check(monkeypatch)
