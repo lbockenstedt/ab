@@ -64,8 +64,12 @@ def handle_command(cmd_type: str, data: Dict[str, Any]) -> Dict[str, Any]:
         res = os_update.check_updates(refresh=False)  # ab.service can't run apt-get update
         # When updates are available, advertise the extra features and whether apply can run.
         if res.get("eligible"):
+            # The watchdog resolves service access, not unfinished dpkg work.
+            if not os.path.exists(os_update.HELPER):
+                res["apply_blocker"] = NO_HELPER
+            elif "fix_access" in (res.get("features") or []):
+                res["apply_blocker"] = ""
             res["features"] = FEATURES
-            res["apply_blocker"] = "" if os.path.exists(os_update.HELPER) else NO_HELPER
         # Default to SUCCESS if the check did not set a status itself.
         res.setdefault("status", "SUCCESS")
         return res
