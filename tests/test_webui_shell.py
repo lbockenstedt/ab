@@ -96,6 +96,13 @@ def test_shell_controls_move_to_footer_without_duplication(client, monkeypatch, 
     assert 'id="hdr-version"' not in html
 
 
+def test_header_brand_is_not_constrained_to_content_width(client):
+    """Keep the AppBuilder brand at the header's left edge on wide screens."""
+    header = client.get("/").text.split("<header", 1)[1].split("</header>", 1)[0]
+    container = re.search(r'<div class="([^"]+)"', header).group(1).split()
+    assert "w-full" in container and "ab-wrap" not in container
+
+
 def test_update_splash_covers_update_and_restart(monkeypatch, tmp_path):
     """An applied update or a manual restart shows the full-screen splash, then reloads on /api/health."""
     html = (Path(__file__).resolve().parents[1] / "templates" / "index.html").read_text()
