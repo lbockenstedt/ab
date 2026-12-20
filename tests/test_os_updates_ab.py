@@ -29,7 +29,7 @@ def _check(monkeypatch):
         seen["refresh"] = refresh
         return {"status": "SUCCESS", "eligible": True, "count": 2,
                 "packages": [{"package": "a"}, {"package": "b"}],
-                "features": ["packages", "reboot", "fix_access"], "apply_blocker": "x"}
+                "features": ["packages", "reboot", "fix_access"], "apply_blocker": ""}
     monkeypatch.setattr(os_update, "check_updates", fake_check)
     return os_updates_ab.handle_command("OS_UPDATE_CHECK", {"refresh": True}), seen
 
@@ -46,6 +46,25 @@ def test_watchdog_does_not_clear_package_state_blocker(ab, monkeypatch):
     monkeypatch.setattr(os_update, "check_updates", lambda refresh: {
         "eligible": True, "features": ["packages", "reboot"], "apply_blocker": "dpkg unfinished"})
     assert os_updates_ab.handle_command("OS_UPDATE_CHECK", {})["apply_blocker"] == "dpkg unfinished"
+
+
+def test_watchdog_does_not_clear_helper_probe_failure(ab, monkeypatch):
+    """A failed helper probe is not a sudo-access blocker the watchdog can clear."""
+    monkeypatch.setattr(os_update, "check_updates", lambda refresh: {
+        "eligible": True, "features": ["packages", "reboot", "fix_access"],
+        "apply_blocker": "cannot check OS update helper"})
+    assert os_updates_ab.handle_command("OS_UPDATE_CHECK", {})["apply_blocker"] == (
+        "cannot check OS update helper")
+
+
+def test_watchdog_keeps_legacy_helper_recovery_blocker(ab, monkeypatch):
+    """AB cannot use LM's Fix access action to replace its older helper."""
+    monkeypatch.setattr(os_update, "check_updates", lambda refresh: {
+        "eligible": True, "features": ["packages", "reboot", "fix_access"],
+        "helper_needs_upgrade": True, "apply_blocker": "use Fix access"})
+    result = os_updates_ab.handle_command("OS_UPDATE_CHECK", {})
+    assert "install.sh" in result["apply_blocker"]
+    assert "fix_access" not in result["features"]
 
 
 def test_without_the_helper_apply_is_blocked(ab, monkeypatch):
