@@ -1,6 +1,4 @@
-"""WebUI shell and log viewer in the Mission Control style: the run controls
-(Scan Now, updates, restart, blackout, stop) sit in the topbar instead of a
-footer action bar, and the Logs pages show one compact line per log entry."""
+"""WebUI shell and compact log viewer tests."""
 import json
 import re
 import subprocess
@@ -78,11 +76,13 @@ def test_hub_logs_page_uses_the_same_viewer(client, monkeypatch):
 
 
 @pytest.mark.parametrize("path", ["/logs", "/hub-logs", "/chat"])
-def test_run_controls_are_in_the_topbar_not_a_footer(client, monkeypatch, path):
+def test_run_controls_remain_in_the_topbar_with_a_footer(client, monkeypatch, path):
     monkeypatch.setattr(routes, "get_hub_logs", lambda *a: [])
     monkeypatch.setattr(routes, "hub_log_line_count", lambda: 0)
     html = client.get(path).text
-    assert "<footer" not in html
+    assert html.count("<footer") == 1
+    footer = html[html.index("<footer"):html.index("</footer>")]
+    assert "AppBuilder" in footer and 'action="/update_now"' not in footer
     header = html[html.index("<header"):html.index("</header>")]
     for needle in ('action="/scan_now"', 'action="/update_now"', 'action="/restart"',
                    'action="/trigger_hub_update"', 'id="blackout-btn"', 'id="pause-btn"',
@@ -300,12 +300,12 @@ def test_a_traceback_across_the_100_line_cut_keeps_its_entry(client, monkeypatch
     assert "crashed" in html and html.count('class="log-row') == 1
 
 
-# ---- Spec layout: four top tabs, Diagnostics sub-tabs, Mission Control and History ----
+# ---- Shell navigation and Diagnostics sub-tabs ----
 
 def _tab(html):
-    """The highlighted top tab's label."""
-    nav = html[html.index("<header"):html.index("</header>")]
-    return nav.split('top-tab active')[1].split(">", 1)[1].split("<", 1)[0].strip()
+    """The highlighted sidebar item's label."""
+    nav = html[html.index("<aside"):html.index("</aside>")]
+    return nav.split('nav-item active')[1].split(">", 1)[1].split("<", 1)[0].strip()
 
 
 @pytest.mark.parametrize("path, tab", [("/", "Mission Control"), ("/history", "Mission Control"),
@@ -325,8 +325,10 @@ def test_every_page_keeps_its_url_under_one_of_four_tabs(client, monkeypatch, pa
         monkeypatch.delitem(sys.modules, "fix_engine")
     resp = client.get(path)
     assert resp.status_code == 200 and _tab(resp.text) == tab
-    assert "<aside id=\"sidebar\"" not in resp.text and 'id="sidebar"' not in resp.text
-    assert resp.text.count('class="top-tab') == 4
+    nav = resp.text[resp.text.index("<aside"):resp.text.index("</aside>")]
+    assert nav.count('class="nav-item') == 4
+    assert nav.count('aria-current="page"') == 1
+    assert all(f'href="{href}"' in nav for href in ("/", "/release", "/diagnostics", "/settings"))
     # Logs, Hub Health, Hub Logs and Chat are Diagnostics sub-tabs.
     assert ('href="/hub-logs" class="sub-nav-item' in resp.text) == (tab == "Diagnostics")
 
