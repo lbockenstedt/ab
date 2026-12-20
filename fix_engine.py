@@ -2521,20 +2521,37 @@ def _is_reasoning_model_with_low_threshold(model_name):
     return False
 
 
-def _get_review_caps_for_model(model_name):
-    """Return (context_max_chars, total_max_chars) appropriate for this model.
+def _get_review_caps_for_model(model_name, candidate=None):
+    """Return (context_max_chars, total_max_chars) appropriate for this reviewer.
 
     Reasoning models like deepseek-r1:70b stub at ~5K tokens and need much
-    tighter caps than qwen4's ~24-28K threshold. This function returns the
-    appropriate caps based on the model.
+    tighter caps than qwen4's ~24-28K threshold. ``model_name`` classifies cloud
+    and claude_cli reviewers directly. An LM seat's ``model`` is an alias
+    (``lm:<task>``) that never names the serving model, so when a ``candidate``
+    is given its seat task/label are consulted too: the ``review_deep`` seat is
+    DeepSeek-backed (see _LM_REVIEW_PASSES) and needs the tight caps even though
+    its alias does not contain "deepseek". Keying off the alias alone handed that
+    seat the loose qwen4 caps, the prompt overshot its ~5K-token working envelope,
+    the reviewer stubbed, and the panel wedged in an endless local_reviewer_failed
+    retry (lm:2203).
 
     Args:
-        model_name: The model name (e.g., "deepseek-r1:70b", "qwen4:35b-a3b")
+        model_name: The model name (e.g., "deepseek-r1:70b", "qwen4:35b-a3b",
+            or an LM seat alias such as "lm:review_deep").
+        candidate: Optional review-candidate dict whose ``lm_task``/``label``
+            carry the serving vendor for LM seats. Absent for bare model-name
+            callers (and the unit tests that pin the model-name behaviour).
 
     Returns:
-        Tuple of (context_max_chars, total_max_chars) for this model.
+        Tuple of (context_max_chars, total_max_chars) for this reviewer.
     """
-    if _is_reasoning_model_with_low_threshold(model_name):
+    candidate = candidate or {}
+    lm_task = candidate.get("lm_task") or ""
+    label = str(candidate.get("label") or "")
+    # review_deep is the DeepSeek-backed seat; its alias never names deepseek, so
+    # the seat task/label carry the vendor. Belt-and-braces: check both.
+    seat_is_low_threshold = lm_task == "review_deep" or "deepseek" in label.lower()
+    if _is_reasoning_model_with_low_threshold(model_name) or seat_is_low_threshold:
         return (_REASONING_MODEL_CONTEXT_MAX_CHARS, _REASONING_MODEL_TOTAL_MAX_CHARS)
     return (_REVIEW_CONTEXT_MAX_CHARS, _REVIEW_TOTAL_MAX_CHARS)
 # The reviewer's required output shape (confidence/verdict/critique) — passed
@@ -2911,12 +2928,27 @@ def _run_reviewer_turn(prompt, system_prompt, reviewer_candidate, task_id, repo,
 
     # With tools disabled/unavailable, retain bounded inline context and local routing.
     if provider == "lm" and local_adapter is None:
-        _, total_cap = _get_review_caps_for_model(model)
+        # Candidate-aware caps: an LM seat's "model" is an alias (lm:<task>) that
+        # never names the serving model, so the seat task/label decide the working
+        # envelope here (see _get_review_caps_for_model) — not the alias.
+        _, total_cap = _get_review_caps_for_model(model, reviewer_candidate)
         file_ctx = _full_file_context(repo, head_sha, prompt, can_fetch_itself=False,
                                       checkout_path=repo_checkout_path,
                                       context_budget=max(0, total_cap - len(prompt)),
                                       model_name=model)
-        text = llm_client.lm_complete(reviewer_candidate["lm_task"], prompt + file_ctx, system_prompt,
+        full_prompt = prompt + file_ctx
+        # The inline-context cap cannot shrink a base prompt that is ALREADY over the
+        # envelope (issue + diff alone can exceed it), and an over-large prompt is what
+        # drives the stub. Cut start-kept on a line boundary with a marker so the WHOLE
+        # prompt stays inside the model's working envelope; the reviewer must not read
+        # the cut as a syntax error.
+        if len(full_prompt) > total_cap:
+            _marker = ("\n\n[Note: this review was truncated to fit the reviewer's "
+                       "working envelope; the cut is a size limit, not a syntax error.]")
+            _keep = max(0, total_cap - len(_marker))
+            _cut = full_prompt.rfind("\n", 0, _keep)
+            full_prompt = full_prompt[:_cut if _cut > 0 else _keep] + _marker
+        text = llm_client.lm_complete(reviewer_candidate["lm_task"], full_prompt, system_prompt,
                                       {**config, "lm_llm_tasks": {reviewer_candidate["lm_task"]: reviewer_candidate["lm_task"]}},
                                       defer_local=True, request_scope=task_id)
         if text is None:
@@ -2960,8 +2992,9 @@ def _run_reviewer_turn(prompt, system_prompt, reviewer_candidate, task_id, repo,
     # questions.
     # Bound the whole prompt for LM reviewers — the local pool stubs past
     # ~24k tokens (qwen4) or ~5k tokens (deepseek-r1). Cloud seats have headroom,
-    # so they keep the flat cap.
-    _, total_cap = _get_review_caps_for_model(model)
+    # so they keep the flat cap. Candidate-aware: an LM seat's "model" is an alias
+    # (lm:<task>), so the seat task/label decide the envelope, not the alias.
+    _, total_cap = _get_review_caps_for_model(model, reviewer_candidate)
     _ctx_budget = (max(0, total_cap - len(prompt))
                    if provider == "lm" else None)
     file_ctx = _full_file_context(repo, head_sha, prompt, can_fetch_itself=True,
