@@ -76,21 +76,24 @@ def test_hub_logs_page_uses_the_same_viewer(client, monkeypatch):
 
 
 @pytest.mark.parametrize("path", ["/logs", "/hub-logs", "/chat"])
-def test_run_controls_remain_in_the_topbar_with_a_footer(client, monkeypatch, path):
+def test_shell_controls_move_to_footer_without_duplication(client, monkeypatch, path):
+    """Keep global actions and connection status available on every page."""
     monkeypatch.setattr(routes, "get_hub_logs", lambda *a: [])
     monkeypatch.setattr(routes, "hub_log_line_count", lambda: 0)
     html = client.get(path).text
     assert html.count("<footer") == 1
     footer = html[html.index("<footer"):html.index("</footer>")]
-    assert "AppBuilder" in footer and 'action="/update_now"' not in footer
     header = html[html.index("<header"):html.index("</header>")]
     for needle in ('action="/scan_now"', 'action="/update_now"', 'action="/restart"',
                    'action="/trigger_hub_update"', 'id="blackout-btn"', 'id="pause-btn"',
-                   'id="refresh-pause-btn"', 'id="hdr-blackout-chip"', 'id="hdr-paused-chip"'):
+                   'id="refresh-pause-btn"', 'id="hub-status-group"', 'id="hdr-actions"'):
+        assert footer.count(needle) == 1 and html.count(needle) == 1, needle
+        assert needle not in header
+    for needle in ('id="hdr-blackout-chip"', 'id="hdr-paused-chip"'):
         assert header.count(needle) == 1 and html.count(needle) == 1, needle
-    # The version label was removed from the header; Update stays visible outside the menu.
-    outside_menu = header[:header.index('id="hdr-actions"')]
-    assert 'id="hdr-version"' not in header and 'action="/update_now"' in outside_menu
+    assert "AppBuilder" in footer
+    assert 'action="/update_now"' in footer[:footer.index('id="hdr-actions"')]
+    assert 'id="hdr-version"' not in html
 
 
 def test_update_splash_covers_update_and_restart(monkeypatch, tmp_path):
@@ -331,6 +334,13 @@ def test_every_page_keeps_its_url_under_one_of_four_tabs(client, monkeypatch, pa
     assert all(f'href="{href}"' in nav for href in ("/", "/release", "/diagnostics", "/settings"))
     # Logs, Hub Health, Hub Logs and Chat are Diagnostics sub-tabs.
     assert ('href="/hub-logs" class="sub-nav-item' in resp.text) == (tab == "Diagnostics")
+    if tab == "Settings":
+        sections = set(re.findall(r'<section id="([^"]+)" data-settings-section', resp.text))
+        buttons = re.findall(r'data-tab="([^"]+)"', nav)
+        assert len(buttons) == 12 and len(set(buttons)) == 12
+        assert set(buttons) == sections
+    else:
+        assert 'data-tab="sec-github"' not in nav
 
 
 @pytest.fixture
