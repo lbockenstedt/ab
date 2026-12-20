@@ -2485,6 +2485,58 @@ _REVIEW_CONTEXT_MAX_CHARS = 24000
 # the review panel — lm:2463/2477). LM review seats size their inline context
 # to what is left of this budget after the prompt.
 _REVIEW_TOTAL_MAX_CHARS = 72000
+
+# Model-aware caps for reasoning models with low stub thresholds.
+# deepseek-r1:70b and similar reasoning models degenerate at ~5K tokens (measured
+# 2026-12-19: 4957-token prompt -> 84-char stub), far below qwen4's ~24-28K threshold.
+# These tighter caps keep reasoning-model reviews within their working envelope.
+_REASONING_MODEL_CONTEXT_MAX_CHARS = 16000
+_REASONING_MODEL_TOTAL_MAX_CHARS = 20000
+
+
+def _is_reasoning_model_with_low_threshold(model_name):
+    """Detect reasoning models that stub at ~5K tokens vs qwen4's ~24-28K.
+
+    deepseek-r1 and similar reasoning models degenerate into stub replies when
+    the tool-blob review format prompt exceeds ~5K tokens, far below the
+    ~24-28K threshold measured for qwen4. This function identifies those models
+    so we can apply tighter caps.
+
+    Args:
+        model_name: The model name (e.g., "deepseek-r1:70b", "qwen4:35b-a3b")
+
+    Returns:
+        True if this is a reasoning model with a low stub threshold (~5K tokens),
+        False otherwise (including qwen4, gemma, and non-reasoning models).
+    """
+    if not model_name:
+        return False
+    model_lower = model_name.lower()
+    # deepseek-r1 is the primary reasoning model with low threshold
+    if "deepseek-r1" in model_lower:
+        return True
+    # Other reasoning models may have similar issues (extend as needed)
+    if "reasoning" in model_lower and "deepseek" in model_lower:
+        return True
+    return False
+
+
+def _get_review_caps_for_model(model_name):
+    """Return (context_max_chars, total_max_chars) appropriate for this model.
+
+    Reasoning models like deepseek-r1:70b stub at ~5K tokens and need much
+    tighter caps than qwen4's ~24-28K threshold. This function returns the
+    appropriate caps based on the model.
+
+    Args:
+        model_name: The model name (e.g., "deepseek-r1:70b", "qwen4:35b-a3b")
+
+    Returns:
+        Tuple of (context_max_chars, total_max_chars) for this model.
+    """
+    if _is_reasoning_model_with_low_threshold(model_name):
+        return (_REASONING_MODEL_CONTEXT_MAX_CHARS, _REASONING_MODEL_TOTAL_MAX_CHARS)
+    return (_REVIEW_CONTEXT_MAX_CHARS, _REVIEW_TOTAL_MAX_CHARS)
 # The reviewer's required output shape (confidence/verdict/critique) — passed
 # as claude_cli's --json-schema so the CLI itself validates + pre-parses the
 # response (structured_output) instead of the caller regex-extracting a
@@ -2693,7 +2745,7 @@ def _diff_context_paths(prompt, limit):
 
 
 def _full_file_context(repo, head_sha, prompt, can_fetch_itself, checkout_path=None,
-                       context_budget=None):
+                       context_budget=None, model_name=None):
     """Full text of the files this diff touches, as a prompt addendum ("" if none).
 
     Reviewers overwhelmingly reject on one question: "does this symbol exist /
@@ -2711,10 +2763,12 @@ def _full_file_context(repo, head_sha, prompt, can_fetch_itself, checkout_path=N
     blocks = []
     used = 0
     omitted = []
-    # Effective inline-context cap: the flat budget, or the caller's remaining
-    # total budget when it is tighter (LM review seats, which stub past ~24k
-    # tokens regardless of how the diff and context stack).
-    cap = _REVIEW_CONTEXT_MAX_CHARS if context_budget is None else min(_REVIEW_CONTEXT_MAX_CHARS, context_budget)
+    # Effective inline-context cap: model-aware (reasoning models like deepseek-r1
+    # stub at ~5K tokens vs qwen4's ~24-28K), or the caller's remaining total
+    # budget when it is tighter (LM review seats, which stub past ~24k tokens
+    # regardless of how the diff and context stack).
+    context_cap, _ = _get_review_caps_for_model(model_name)
+    cap = context_cap if context_budget is None else min(context_cap, context_budget)
     for p in paths:
         try:
             out = _fetch_repo_file_for_review(repo, head_sha, p, checkout_path=checkout_path)
@@ -2857,9 +2911,11 @@ def _run_reviewer_turn(prompt, system_prompt, reviewer_candidate, task_id, repo,
 
     # With tools disabled/unavailable, retain bounded inline context and local routing.
     if provider == "lm" and local_adapter is None:
+        _, total_cap = _get_review_caps_for_model(model)
         file_ctx = _full_file_context(repo, head_sha, prompt, can_fetch_itself=False,
                                       checkout_path=repo_checkout_path,
-                                      context_budget=max(0, _REVIEW_TOTAL_MAX_CHARS - len(prompt)))
+                                      context_budget=max(0, total_cap - len(prompt)),
+                                      model_name=model)
         text = llm_client.lm_complete(reviewer_candidate["lm_task"], prompt + file_ctx, system_prompt,
                                       {**config, "lm_llm_tasks": {reviewer_candidate["lm_task"]: reviewer_candidate["lm_task"]}},
                                       defer_local=True, request_scope=task_id)
@@ -2887,7 +2943,8 @@ def _run_reviewer_turn(prompt, system_prompt, reviewer_candidate, task_id, repo,
     supports_tools = local_adapter is not None or not (repo is None or head_sha is None or is_claude_cli)
     if not supports_tools:
         extra = _full_file_context(repo, head_sha, prompt, can_fetch_itself=False,
-                                    checkout_path=repo_checkout_path)
+                                    checkout_path=repo_checkout_path,
+                                    model_name=model)
         messages = [{"role": "system", "content": system_prompt},
                    {"role": "user", "content": prompt + extra}]
         return _dispatch(messages)
@@ -2902,12 +2959,15 @@ def _run_reviewer_turn(prompt, system_prompt, reviewer_candidate, task_id, repo,
     # the same files up front; the tool then covers only genuinely out-of-diff
     # questions.
     # Bound the whole prompt for LM reviewers — the local pool stubs past
-    # ~24k tokens. Cloud seats have headroom, so they keep the flat cap.
-    _ctx_budget = (max(0, _REVIEW_TOTAL_MAX_CHARS - len(prompt))
+    # ~24k tokens (qwen4) or ~5k tokens (deepseek-r1). Cloud seats have headroom,
+    # so they keep the flat cap.
+    _, total_cap = _get_review_caps_for_model(model)
+    _ctx_budget = (max(0, total_cap - len(prompt))
                    if provider == "lm" else None)
     file_ctx = _full_file_context(repo, head_sha, prompt, can_fetch_itself=True,
                                   checkout_path=repo_checkout_path,
-                                  context_budget=_ctx_budget)
+                                  context_budget=_ctx_budget,
+                                  model_name=model)
     prompt = prompt + (
         "\n\nThe diff above may be TRUNCATED (large files/diffs are capped). "
         "You have a fetch_repo_file tool that reads the ACTUAL file at this "
@@ -7429,6 +7489,23 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                     raise
                 except Exception as _pe:  # noqa: BLE001 - never block a real fix
                     logger.debug("landed-fix pre-check skipped for %s: %s", issue_id, _pe)
+
+            # Pre-fix already-resolved check: even when no landed commit is found,
+            # verify the issue is not already resolved before wasting fix attempts.
+            # This closes already-fixed issues immediately (0 LLM cost) instead of
+            # running 3 fix attempts first and checking only on failure.
+            if not was_reopened:
+                try:
+                    _precheck_verdict = _already_resolved_verdict(
+                        repo_git, issue.body or "", config, issue_id)
+                    if _resolved_gate(_precheck_verdict, config):
+                        return _resolve_as_already_fixed(
+                            issue, issue_id, repo_name, issue_num, _precheck_verdict, 0,
+                            state, how="pre-fix check confirmed already resolved")
+                except (llm_client.LmPoolDeferred, llm_client.LmPoolDispatchUnknown):
+                    raise
+                except Exception as _pp:  # noqa: BLE001 - never block a real fix
+                    logger.debug("pre-fix already-resolved check skipped for %s: %s", issue_id, _pp)
 
             # Fix attempts: free/local rounds continue while making progress (up to
             # free_max_rounds fuse); paid cloud turns are strictly capped at max_attempts (3).
