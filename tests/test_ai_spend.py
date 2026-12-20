@@ -4,6 +4,8 @@ restarts, failing open, and the call path refusing a paid call."""
 import asyncio
 import json
 import re
+import subprocess
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -166,31 +168,58 @@ def test_continue_route_reopens_the_gate(monkeypatch):
 
 
 @pytest.fixture
-def topbar(monkeypatch):
-    """Render the dashboard's topbar, as a logged-in user sees it, for a given config."""
+def footer(monkeypatch):
+    """Render the dashboard's footer for a logged-in user and a given config."""
     monkeypatch.setattr(auth, "any_users", lambda: True)
     monkeypatch.setattr(auth, "verify_session", lambda token: "admin")
     monkeypatch.setattr(routes, "load_config", lambda: {"dashboard_mission_control": False})
     client = TestClient(main.app)
 
     def render(config):
-        """The topbar markup with the gate reading ``config``."""
+        """The footer markup with the gate reading ``config``."""
         monkeypatch.setattr(ai_spend, "load_config", lambda: config)
-        return client.get("/").text.split('<header class="hpe-topbar', 1)[1].split("</header>", 1)[0]
+        return client.get("/").text.split("<footer", 1)[1].split("</footer>", 1)[0]
     return render
 
 
-def test_topbar_shows_spend_and_offers_continue_only_once_the_gate_closes(topbar):
+def test_footer_shows_spend_and_offers_continue_only_once_the_gate_closes(footer):
     """The pill shows spend against the gate with Continue hidden; once the gate
     closes it turns amber and Continue shows; with the gate off there is neither."""
     ai_spend.record(*PAID, SIX_USD, ON)
-    bar = topbar(ON)
+    bar = footer(ON)
     assert "AI $6/$10" in bar and 'id="hdr-ai-continue"' in bar
     assert re.search(r'id="hdr-ai-continue"[^>]*class="hdr-btn hidden"', bar)
     ai_spend.record(*PAID, SIX_USD, ON)
-    bar = topbar(ON)
+    bar = footer(ON)
     assert re.search(r'id="hdr-ai-spend" class="hdr-pill hdr-pill-warn[^"]*"[^>]*>AI \$12/\$10<', bar)
     assert re.search(r'onclick="continueAiSpend\(\)" id="hdr-ai-continue" title="Reopen the AI spend gate '
                      r'for \$5 more today" class="hdr-btn">Continue<', bar)
-    bar = topbar(OFF)
+    bar = footer(OFF)
     assert "hdr-ai-spend" not in bar and "hdr-ai-continue" not in bar
+
+
+def test_footer_spend_refresh_tracks_open_closed_and_disabled_states():
+    """A live gate change updates the pill and Continue without a reload."""
+    html = (Path(__file__).resolve().parents[1] / "templates" / "index.html").read_text()
+    script = html.split("        function renderAiSpend(d) {", 1)[1].split("\n        }", 1)[0]
+    runner = """
+const vm = require('node:vm');
+const nodes = Object.fromEntries(['hdr-ai-spend', 'hdr-ai-continue'].map(id => {
+    const classes = new Set();
+    return [id, {textContent: '', classes, classList: {toggle: (name, on) =>
+        on ? classes.add(name) : classes.delete(name)}}];
+}));
+const context = {document: {getElementById: id => nodes[id]}};
+vm.runInNewContext('function renderAiSpend(d) {' + process.argv[1] + '\\n}', context);
+const results = [];
+for (const state of [{enabled:true, open:true}, {enabled:true, open:false}, {enabled:false, open:true}]) {
+    context.renderAiSpend({...state, spent_usd: 12, gate_usd: 10});
+    results.push([nodes['hdr-ai-spend'].classes.has('hidden'),
+        nodes['hdr-ai-continue'].classes.has('hidden'),
+        nodes['hdr-ai-spend'].classes.has('hdr-pill-warn')]);
+}
+console.log(JSON.stringify(results));
+"""
+    result = subprocess.run(["node", "-e", runner, script], check=True, text=True,
+                            capture_output=True, timeout=15)
+    assert json.loads(result.stdout) == [[False, True, False], [False, False, True], [True, True, False]]

@@ -504,12 +504,13 @@ def test_normal_hops_promote_without_a_confirmation():
 
 
 
-def test_topbar_actions_menu_does_not_carry_the_promotion_controls():
+def test_footer_actions_menu_does_not_carry_the_promotion_controls():
+    """Promotion controls remain on Release, not in global actions."""
     text = _index_html()
-    header = text[text.index("<header"):text.index("</header>")]
+    footer = text[text.index("<footer"):text.index("</footer>")]
     for needle in ("promoteBranch(", 'id="promote-repo"'):
-        assert needle not in header, (
-            f"{needle} is in the topbar Actions menu; it belongs in the Release view")
+        assert needle not in footer, (
+            f"{needle} is in the footer Actions menu; it belongs in the Release view")
 
 
 def test_release_route_is_registered_and_renders_the_release_view():

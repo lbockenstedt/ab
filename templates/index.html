@@ -61,7 +61,7 @@
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     <script>
       // Auto-refresh is JS-driven (not <meta http-equiv="refresh">) so the
-      // topbar Actions → "Pause refresh" item can stop/resume it. Intervals come from
+      // footer Actions → "Pause refresh" item can stop/resume it. Intervals come from
       // config.json via the hub state dict.
       window.BF_REFRESH = {
         view: "{{ view }}",
@@ -162,9 +162,7 @@
             color: var(--hpe-navy);
             font-weight: 700;
         }
-        /* LM-HUB horizontal sub-nav strip (mirrors #top-nav / .sub-nav-item in
-           lm/WebUI/index.html). Used on the Settings view to jump between the
-           8 configuration sections without leaving the single save form. */
+        /* LM-HUB horizontal Diagnostics sub-nav strip. */
         .hpe-subnav {
             background-color: var(--hpe-white);
             border-bottom: 1px solid var(--hpe-border);
@@ -199,22 +197,35 @@
         .btn-purple:hover { background-color: #5B22B8; }
         /* Page width: the spec's centred column. */
         .ab-wrap { max-width: 1280px; margin-left: auto; margin-right: auto; width: 100%; }
-        .ab-shell { display: flex; flex: 1 1 0; min-height: 0; overflow: hidden; }
+        .ab-shell { position: relative; display: flex; flex: 1 1 0; min-height: 0; overflow: hidden; }
         .ab-sidebar { width: 14rem; flex: none; overflow-y: auto; padding: 1.5rem .75rem; }
         .ab-nav { display: flex; flex-direction: column; gap: .25rem; }
         .ab-nav .nav-item { display: block; padding: .75rem; border-radius: 0 .5rem .5rem 0;
             font-size: .75rem; font-weight: 500; white-space: nowrap; }
         .ab-nav .nav-item.active { font-weight: 600; }
+        /* Settings sections nested under the Settings link: a vertical list on desktop. */
+        .ab-subnav { display: flex; flex-direction: column; gap: .125rem; margin: .25rem 0 0 .75rem; padding-left: .5rem; border-left: 1px solid var(--hpe-border); }
+        .ab-subnav-group { flex: none; font-size: 10px; text-transform: uppercase; letter-spacing: .05em; color: #94a3b8; padding: .5rem .5rem .125rem; user-select: none; }
+        .ab-subnav .sub-nav-item { display: block; flex: none; padding: .375rem .5rem; font-size: .75rem; text-align: left; border-bottom: 0; border-left: 3px solid transparent; }
+        .ab-subnav .sub-nav-item.active { border-bottom-color: transparent; border-left-color: var(--hpe-green); }
         .ab-content { display: flex; flex: 1 1 0; flex-direction: column; min-width: 0; min-height: 0; }
         .ab-header-controls { flex-wrap: wrap; justify-content: flex-end; }
-        .ab-footer { min-height: 2.5rem; flex: none; display: flex; align-items: center; padding: 0 1.5rem;
+        .ab-footer { min-height: 2.5rem; flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; padding: .5rem 1.5rem;
             background: var(--hpe-navy); border-top: 3px solid var(--hpe-green); color: #fff; font-size: .75rem; }
+        .ab-footer .act-menu { margin-left: auto; }
         @media (max-width: 767px) {
             .ab-header-controls { width: 100%; margin-left: 0; justify-content: flex-start; }
             .ab-shell { flex-direction: column; }
             .ab-sidebar { width: 100%; padding: .5rem; overflow-x: auto; overflow-y: hidden;
                 border-right: 0; border-bottom: 1px solid var(--hpe-border); }
-            .ab-nav { flex-direction: row; }
+            .ab-nav { flex-direction: row; flex-wrap: wrap; }
+            .ab-footer { padding: .5rem .75rem; }
+            #hub-status-tooltip { left: 0; right: auto; }
+            #hdr-providers-group > div { left: auto; right: 0; top: auto; bottom: 100%; margin: 0 0 .5rem; max-height: 40vh; overflow-y: auto; }
+            /* The Settings submenu wraps to its own row and scrolls sideways. */
+            .ab-subnav { flex-direction: row; flex-wrap: nowrap; overflow-x: auto; width: 100%; margin: 0; padding: 0; border-left: 0; }
+            .ab-subnav .sub-nav-item { border-left: 0; border-bottom: 3px solid transparent; }
+            .ab-subnav .sub-nav-item.active { border-bottom-color: var(--hpe-green); }
         }
         .hdr-pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 9999px;
             border: 1px solid; white-space: nowrap; font-weight: 500; }
@@ -260,7 +271,7 @@
         .wk-steps-compact .wk-bar { height: 3px; margin: 0 2px; }
         .wk-steps-compact .wk-label { font-size: 9px; }
         /* Chat: a floating button at the bottom right. */
-        .chat-fab { position: fixed; right: 20px; bottom: 56px; z-index: 40; width: 48px; height: 48px; border-radius: 9999px;
+        .chat-fab { position: absolute; right: 20px; bottom: 16px; z-index: 40; width: 48px; height: 48px; border-radius: 9999px;
             background: #068667; color: #fff; display: grid; place-items: center; box-shadow: 0 6px 16px rgba(0,0,0,.2); }
         .chat-fab:hover { background: #006750; }
         /* Buttons never wrap to a second line, and their label + optional icon
@@ -383,7 +394,7 @@
     </div>
     {% set _tab = 'mission' if view in ('status', 'history') else 'release' if view == 'release' else 'settings' if view == 'settings' else 'diagnostics' %}
     <header class="hpe-topbar flex-none">
-      <div class="ab-wrap min-h-[3.5rem] flex flex-wrap items-center gap-x-4 gap-y-1 px-4 md:px-6 py-2">
+      <div class="w-full min-h-[3.5rem] flex flex-wrap items-center gap-x-4 gap-y-1 px-4 md:px-6 py-2">
         <a href="/" class="flex items-center gap-3 shrink-0 text-white font-bold" title="AppBuilder">
             <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 180 504 144" width="74" height="21" role="img" aria-label="HPE" style="height:21px;width:auto;color:#fff;display:block;"><path fill="#01A982" d="M391.2 261.27v35.46H504V324H362.4v-90H504v27.27H391.2Z"/><path fill="currentColor" d="M276.67 180h-89.25v144h28.8v-36.6h60c37.92 0 59.7-21.6 59.7-53.4 0-32.01-21.78-54-59.25-54Zm-1.88 79.8h-58.57v-52.54h58.57c22.68 0 31.28 10.48 31.28 26.73 0 16.08-8.6 25.8-31.28 25.8Zm116.41-39.18h-28.8V180H504v27.27H391.2v13.36ZM151.2 180v144h-28.8v-59.02H28.8V324H0V180h28.8v57.38h93.6V180h28.8Z"/></svg>
             <span class="text-white/40 font-light text-xl leading-none">|</span><span>AppBuilder</span>
@@ -402,16 +413,6 @@
                 else 'bg-amber-500' if _hs == 'approved'
                 else {'pending':'bg-yellow-500','error':'bg-red-500'}.get(_hs, 'bg-slate-500') %}
         <div class="ab-header-controls ml-auto flex items-center gap-2 text-xs">
-            {% set _hub_ok = _hs == 'approved' and state.hub_agent_connected %}
-            <a href="/diagnostics" id="hub-status-group" class="hdr-pill {{ 'hdr-pill-ok' if _hub_ok else 'hdr-pill-bad' }} group relative" title="Hub agent connection status">
-                <span id="hub-status-dot" class="w-2 h-2 rounded-full {{ _hs_color }}"></span><span id="hub-status-text" class="hidden xl:inline">{{ 'Hub connected' if _hub_ok else 'Hub disconnected' }}</span><span class="xl:hidden">Hub</span>
-                <span id="hub-status-tooltip" class="absolute top-full right-0 mt-2 hidden group-hover:block bg-slate-800 text-white text-xs p-2 rounded shadow-xl z-50 border border-slate-700 min-w-[200px] text-left normal-case tracking-normal">
-                    <span class="block opacity-60 mb-1">Hub Agent</span>
-                    <span id="hub-status-tip-status" class="block font-bold">{{ state.hub_agent_status }}</span>
-                    <span id="hub-status-tip-msg" class="block opacity-80 mt-0.5">{{ state.hub_agent_message }}</span>
-                    <span class="block opacity-50 mt-1">last seen: <span id="hub-status-tip-seen">{{ state.hub_agent_last_seen }}</span></span>
-                </span>
-            </a>
             {% set _busy = (state.active_tasks or {})|length %}
             <a href="/#mc-working" id="hdr-busy" class="hdr-pill {{ 'hdr-pill-busy' if _busy else 'hdr-pill-idle' }} hidden lg:flex" title="Run status: {{ state.status }}">
                 <span class="w-2 h-2 rounded-full {{ 'bg-brand animate-pulse' if _busy else 'bg-slate-400' }}"></span><span id="hdr-status">{{ ('Busy · %d task%s' % (_busy, '' if _busy == 1 else 's')) if _busy else 'Idle' }}</span>
@@ -420,99 +421,6 @@
             {% if _np %}<span class="hdr-pill hdr-pill-idle hidden xl:flex" title="When the scheduler next checks for issues">{{ _np }}</span>{% endif %}
             <span id="hdr-blackout-chip" class="{{ '' if state.blackout else 'hidden ' }}hdr-pill hdr-pill-warn" title="Triage only — no fix commits pushed">Blackout ON</span>
             <span id="hdr-paused-chip" class="{{ '' if state.paused else 'hidden ' }}hdr-pill hdr-pill-warn" title="AppBuilder is stopped — Actions → Resume">Stopped</span>
-            <!-- Fleet rule 1.10: today's paid AI spend against the daily gate; Continue reopens a closed gate. -->
-            {% set _ai = ai_spend_status() %}
-            {% if _ai.enabled %}
-            <span id="hdr-ai-spend" class="hdr-pill {{ 'hdr-pill-warn' if not _ai.open else 'hdr-pill-idle hidden lg:flex' }} tabular-nums" title="Estimated paid AI spend today against the daily gate (fleet rule 1.10). At the gate, paid models wait until midnight or until a person clicks Continue; free and self-hosted models keep working.">AI ${{ '%.0f' % _ai.spent_usd }}/${{ '%.0f' % _ai.gate_usd }}</span>
-            <button type="button" onclick="continueAiSpend()" id="hdr-ai-continue" title="Reopen the AI spend gate for ${{ '%.0f' % _ai.step_usd }} more today" class="hdr-btn{{ ' hidden' if _ai.open else '' }}">Continue</button>
-            {% endif %}
-            <!-- The Update button stays visible outside the menu (Fleet rule 7.6);
-                 the version label was removed — versions are not tracked that way anymore. -->
-            <form action="/update_now" method="post" onsubmit="handleFormSubmit(event, '/update_now')" class="inline">
-                <button type="submit" title="Check for AppBuilder updates" class="hdr-btn"><i class="fas fa-cloud-download-alt mr-1"></i>Update</button>
-            </form>
-            <details id="hdr-actions" class="act-menu relative">
-                <summary class="hdr-btn cursor-pointer select-none" title="Scan now, AI and providers, restart, blackout, stop, sign out">Actions ▾</summary>
-                <div class="absolute right-0 z-50 mt-2 min-w-[16rem] bg-white border border-slate-200 rounded-md shadow-lg py-1 text-slate-700">
-                    <form action="/scan_now" method="post" onsubmit="handleFormSubmit(event, '/scan_now')"><button type="submit" class="block w-full text-left px-3 py-1.5 text-xs font-semibold text-primary-text hover:bg-slate-100 whitespace-nowrap" title="Check for issues now"><i class="fas fa-search w-4 mr-1"></i>Scan Now</button></form>
-                    <div class="border-t border-slate-200 my-1"></div>
-                    <!-- Which AI is answering right now: slot + provider + model (refreshActiveLlm() fills it). -->
-                    <div class="flex items-center gap-1.5 px-3 py-1.5 text-xs" id="hdr-ai-wrap" title="The provider slot and model serving LLM calls right now (dimmed = last used, currently idle)">
-                        <span class="w-12 text-slate-500">AI</span>
-                        <span id="hdr-active-llm" class="font-semibold text-slate-500 truncate">—</span>
-                        <span id="hdr-tps" class="hidden font-semibold text-slate-500 tabular-nums" title="Average generation speed over recent runs (busy time only)"></span>
-                    </div>
-                    <a href="/diagnostics" id="hdr-providers-group" class="flex items-center gap-1.5 group relative px-3 py-1.5 text-xs text-slate-700 hover:bg-slate-100"
-                       title="LLM endpoints actively serving calls — click for the full providers table">
-                <span class="w-12 text-slate-500">Providers</span>
-                {% if state.llm_endpoints_online %}
-                {# Show EVERY configured endpoint, not only those that have already
-                   served a call. Filtering on `used` meant a newly added LLM (0 runs,
-                   not currently serving) stayed invisible here until it happened to be
-                   picked — indistinguishable from "my new provider never registered".
-                   Endpoints that are serving/have served sort first; the rest list as
-                   idle, so adding a provider gives immediate visible feedback. #}
-                {% set all_eps = state.llm_endpoints_online %}
-                {% set online_eps = all_eps | selectattr('online') | list %}
-                {# A 429 endpoint is alive but throttled: amber, never red (red = nothing usable). #}
-                {% set throttled_eps = all_eps | selectattr('throttled') | list %}
-                {% set sorted_eps = (all_eps | selectattr('used') | list) + (all_eps | rejectattr('used') | list) %}
-                {% if all_eps %}
-                <span class="inline-flex items-center gap-1.5">
-                    <span class="w-2 h-2 rounded-full {{ 'bg-emerald-400' if online_eps|length == all_eps|length else ('bg-amber-400' if (online_eps|length or throttled_eps|length) else 'bg-red-400') }}"></span>
-                    <span class="text-xs font-semibold text-slate-700 tabular-nums">{{ online_eps|length }}/{{ all_eps|length }}</span>
-                </span>
-                <!-- Hover detail: one line per configured endpoint. -->
-                <div class="absolute right-full top-0 mr-2 hidden group-hover:block bg-slate-800 text-white text-xs p-2 rounded shadow-xl z-50 border border-slate-700 min-w-[220px] text-left normal-case tracking-normal">
-                    <div class="opacity-50 mb-1">Configured LLM endpoints</div>
-                    {% for ep in sorted_eps %}
-                    <div class="flex items-center gap-2 py-0.5"{% if ep.throttled %} title="Rate-limited (HTTP 429): reachable, but throttled right now"{% endif %}>
-                        <span class="w-1.5 h-1.5 rounded-full shrink-0 {{ 'bg-emerald-400' if ep.online else ('bg-amber-400' if ep.throttled else 'bg-red-400') }}"></span>
-                        <span class="font-mono truncate">{{ ep.provider }} · {{ ep.model }}</span>
-                        <span class="opacity-50 ml-auto shrink-0">{{ (ep.runs ~ ' runs') if ep.runs else ('serving' if ep.used else 'idle') }}</span>
-                    </div>
-                    {% endfor %}
-                </div>
-                {% else %}
-                <span class="text-xs text-slate-500" title="No LLM endpoints configured yet">—</span>
-                {% endif %}
-                {% else %}
-                {# Startup-only fallback: fires just until connectivity_worker first
-                   populates llm_endpoints_online. Counts the legacy env-var slots,
-                   which now run 1-8 (code 1-4, log 5-6, review 7-8) — the old
-                   [1,2,3,4] literal under-reported an 8-slot config. Slots whose
-                   state keys are absent read as Undefined (falsy) and are skipped. #}
-                {% set slot_ns = namespace(total=0, online=0) %}
-                {% for n in [1, 2, 3, 4, 5, 6, 7, 8] %}
-                {% if state['provider_' ~ n ~ '_configured'] %}
-                {% set slot_ns.total = slot_ns.total + 1 %}
-                {% if state['provider_' ~ n ~ '_online'] %}{% set slot_ns.online = slot_ns.online + 1 %}{% endif %}
-                {% endif %}
-                {% endfor %}
-                {% if slot_ns.total %}
-                <span class="inline-flex items-center gap-1.5">
-                    <span class="w-2 h-2 rounded-full {{ 'bg-emerald-400' if slot_ns.online == slot_ns.total else ('bg-amber-400' if slot_ns.online else 'bg-red-400') }}"></span>
-                    <span class="text-xs font-semibold text-slate-700 tabular-nums">{{ slot_ns.online }}/{{ slot_ns.total }}</span>
-                </span>
-                {% else %}
-                <span class="text-xs text-slate-500">—</span>
-                {% endif %}
-                {% endif %}
-            </a>
-                    {% if state.skills %}
-                    <div class="px-3 py-1.5 text-xs" title="Claude skills loaded from lm/.claude/skills — injected into AppBuilder's fixes."><span class="text-slate-500">Skills</span> <span class="font-semibold text-slate-700 break-words">{{ state.skills|join(', ') }}</span></div>
-                    {% endif %}
-                    <div class="border-t border-slate-200 my-1"></div>
-                    <form action="/restart" method="post" onsubmit="handleFormSubmit(event, '/restart')"><button type="submit" class="block w-full text-left px-3 py-1.5 text-xs text-slate-700 hover:bg-slate-100 whitespace-nowrap" title="Restart AppBuilder"><i class="fas fa-sync-alt w-4 mr-1"></i>Restart AppBuilder</button></form>
-                    <form action="/trigger_hub_update" method="post" onsubmit="handleFormSubmit(event, '/trigger_hub_update')"><button type="submit" class="block w-full text-left px-3 py-1.5 text-xs text-slate-700 hover:bg-slate-100 whitespace-nowrap" title="Trigger a hub update"><i class="fas fa-network-wired w-4 mr-1"></i>Hub update</button></form>
-                    <div class="border-t border-slate-200 my-1"></div>
-                    <button type="button" onclick="toggleBlackout()" id="blackout-btn" class="block w-full text-left px-3 py-1.5 text-xs text-slate-700 hover:bg-slate-100 whitespace-nowrap" title="Triage only — no fix commits pushed"><i class="fas fa-ban w-4 mr-1"></i>{% if state.blackout %}Turn Blackout off{% else %}Blackout{% endif %}</button>
-                    <button type="button" onclick="togglePause()" id="pause-btn" class="block w-full text-left px-3 py-1.5 text-xs text-slate-700 hover:bg-slate-100 whitespace-nowrap" title="Stop or resume scanning and fixing">{% if state.paused %}<i class="fas fa-play w-4 mr-1"></i>Resume{% else %}<i class="fas fa-pause w-4 mr-1"></i>Stop{% endif %}</button>
-                    <button type="button" onclick="toggleRefreshPause()" id="refresh-pause-btn" class="block w-full text-left px-3 py-1.5 text-xs text-slate-700 hover:bg-slate-100 whitespace-nowrap" title="Pause / resume page auto-refresh"><i class="fas fa-pause w-4 mr-1"></i>Pause refresh</button>
-                    <div class="border-t border-slate-200 my-1"></div>
-                    <a href="/logout" class="block px-3 py-1.5 text-xs text-slate-700 hover:bg-slate-100" title="Sign out"><i class="fas fa-right-from-bracket w-4 mr-1"></i>Sign out</a>
-                </div>
-            </details>
         </div>
       </div>
     </header>
@@ -523,42 +431,38 @@
                 {% for key, href, label in [('mission', '/', 'Mission Control'), ('release', '/release', 'Release'), ('diagnostics', '/diagnostics', 'Diagnostics'), ('settings', '/settings', 'Settings')] %}
                 <a href="{{ href }}" class="nav-item{{ ' active' if _tab == key }}"{% if _tab == key %} aria-current="page"{% endif %}>{{ label }}</a>
                 {% endfor %}
+                {% if _tab == 'settings' %}
+                <!-- Settings sections: a nested submenu under the Settings link. Each tab shows its section and hides the rest (settingsTab). -->
+                <div class="ab-subnav" role="group" aria-label="Settings sections">
+                    <span class="ab-subnav-group">Connect</span>
+                    <button type="button" class="sub-nav-item active whitespace-nowrap select-none" data-tab="sec-github" onclick="settingsTab('sec-github')">GitHub &amp; Hub</button>
+                    <button type="button" class="sub-nav-item whitespace-nowrap select-none" data-tab="sec-sso" onclick="settingsTab('sec-sso')">Sign-in &amp; Users</button>
+                    <span class="ab-subnav-group">Models</span>
+                    <button type="button" title="Providers, API keys and the model list" class="sub-nav-item whitespace-nowrap select-none" data-tab="sec-llm" onclick="settingsTab('sec-llm')">LLM Providers</button>
+                    <button type="button" title="Model Registry — the capability and cost rules that rank every enabled endpoint. Edit each rule with labelled dropdowns instead of raw JSON." class="sub-nav-item whitespace-nowrap select-none" data-tab="sec-model-registry" onclick="settingsTab('sec-model-registry')">Model Registry</button>
+                    <button type="button" title="Which models are tried first, and the reserved premium models" class="sub-nav-item whitespace-nowrap select-none" data-tab="sec-model-policy" onclick="settingsTab('sec-model-policy')">Model Policy</button>
+                    <span class="ab-subnav-group">Pipeline</span>
+                    <button type="button" class="sub-nav-item whitespace-nowrap select-none" data-tab="sec-scheduler" onclick="settingsTab('sec-scheduler')">Schedule &amp; Limits</button>
+                    <button type="button" title="PR pre-review and verification" class="sub-nav-item whitespace-nowrap select-none" data-tab="sec-qa" onclick="settingsTab('sec-qa')">PR Review</button>
+                    <button type="button" title="Fixing, labels, hub agent and deployment" class="sub-nav-item whitespace-nowrap select-none" data-tab="sec-automation" onclick="settingsTab('sec-automation')">Fix &amp; Deploy</button>
+                    <button type="button" class="sub-nav-item whitespace-nowrap select-none" data-tab="sec-feature-drive" onclick="settingsTab('sec-feature-drive')">Feature Auto-Drive</button>
+                    <button type="button" class="sub-nav-item whitespace-nowrap select-none" data-tab="sec-promotion" onclick="settingsTab('sec-promotion')">Promotion</button>
+                    <span class="ab-subnav-group">Operate</span>
+                    <button type="button" class="sub-nav-item whitespace-nowrap select-none" data-tab="sec-monitoring" onclick="settingsTab('sec-monitoring')">Monitoring</button>
+                    <button type="button" class="sub-nav-item whitespace-nowrap select-none" data-tab="sec-chat" onclick="settingsTab('sec-chat')">Chat</button>
+                </div>
+                {% endif %}
             </nav>
         </aside>
         <div class="ab-content">
     {% if _tab == 'diagnostics' %}
-    <!-- Diagnostics sub-tabs (the Settings sub-nav style): Overview, Logs, Hub
+    <!-- Diagnostics sub-tabs: Overview, Logs, Hub
          Health and Hub Logs. Chat keeps its URL and highlights Diagnostics. -->
     <div class="hpe-subnav flex-none">
         <div class="ab-wrap px-6 flex gap-6 text-sm overflow-x-auto">
             {% for key, href, label in [('diagnostics', '/diagnostics', 'Overview'), ('logs', '/logs', 'Logs'), ('health', '/health', 'Hub Health'), ('hub-logs', '/hub-logs', 'Hub Logs'), ('chat', '/chat', 'Chat')] %}
             <a href="{{ href }}" class="sub-nav-item py-2.5 whitespace-nowrap{{ ' active' if view == key }}">{{ label }}</a>
             {% endfor %}
-        </div>
-    </div>
-    {% elif _tab == 'settings' %}
-    <!-- Settings sub-tabs, the same strip as Diagnostics: a tab shows its section and hides the rest. -->
-    <div class="hpe-subnav flex-none">
-        <div class="ab-wrap px-6 flex gap-4 text-sm overflow-x-auto items-center">
-            <span class="text-[10px] uppercase tracking-wide text-slate-400 select-none">Connect</span>
-            <button type="button" class="sub-nav-item active py-2.5 whitespace-nowrap select-none" data-tab="sec-github" onclick="settingsTab('sec-github')">GitHub &amp; Hub</button>
-            <button type="button" class="sub-nav-item py-2.5 whitespace-nowrap select-none" data-tab="sec-sso" onclick="settingsTab('sec-sso')">Sign-in &amp; Users</button>
-            <span class="text-slate-300 select-none">|</span>
-            <span class="text-[10px] uppercase tracking-wide text-slate-400 select-none">Models</span>
-            <button type="button" title="Providers, API keys and the model list" class="sub-nav-item py-2.5 whitespace-nowrap select-none" data-tab="sec-llm" onclick="settingsTab('sec-llm')">LLM Providers</button>
-            <button type="button" title="Model Registry — the capability and cost rules that rank every enabled endpoint. Edit each rule with labelled dropdowns instead of raw JSON." class="sub-nav-item py-2.5 whitespace-nowrap select-none" data-tab="sec-model-registry" onclick="settingsTab('sec-model-registry')">Model Registry</button>
-            <button type="button" title="Which models are tried first, and the reserved premium models" class="sub-nav-item py-2.5 whitespace-nowrap select-none" data-tab="sec-model-policy" onclick="settingsTab('sec-model-policy')">Model Policy</button>
-            <span class="text-slate-300 select-none">|</span>
-            <span class="text-[10px] uppercase tracking-wide text-slate-400 select-none">Pipeline</span>
-            <button type="button" class="sub-nav-item py-2.5 whitespace-nowrap select-none" data-tab="sec-scheduler" onclick="settingsTab('sec-scheduler')">Schedule &amp; Limits</button>
-            <button type="button" title="PR pre-review and verification" class="sub-nav-item py-2.5 whitespace-nowrap select-none" data-tab="sec-qa" onclick="settingsTab('sec-qa')">PR Review</button>
-            <button type="button" title="Fixing, labels, hub agent and deployment" class="sub-nav-item py-2.5 whitespace-nowrap select-none" data-tab="sec-automation" onclick="settingsTab('sec-automation')">Fix &amp; Deploy</button>
-            <button type="button" class="sub-nav-item py-2.5 whitespace-nowrap select-none" data-tab="sec-feature-drive" onclick="settingsTab('sec-feature-drive')">Feature Auto-Drive</button>
-            <button type="button" class="sub-nav-item py-2.5 whitespace-nowrap select-none" data-tab="sec-promotion" onclick="settingsTab('sec-promotion')">Promotion</button>
-            <span class="text-slate-300 select-none">|</span>
-            <span class="text-[10px] uppercase tracking-wide text-slate-400 select-none">Operate</span>
-            <button type="button" class="sub-nav-item py-2.5 whitespace-nowrap select-none" data-tab="sec-monitoring" onclick="settingsTab('sec-monitoring')">Monitoring</button>
-            <button type="button" class="sub-nav-item py-2.5 whitespace-nowrap select-none" data-tab="sec-chat" onclick="settingsTab('sec-chat')">Chat</button>
         </div>
     </div>
     {% endif %}
@@ -3591,9 +3495,116 @@
         {% endif %}
     </div></main>
         </div>
+        {% if view != 'chat' %}<a href="/chat" class="chat-fab" title="Chat with AppBuilder" aria-label="Chat"><i class="fas fa-comments"></i></a>{% endif %}
     </div>
-    {% if view != 'chat' %}<a href="/chat" class="chat-fab" title="Chat with AppBuilder" aria-label="Chat"><i class="fas fa-comments"></i></a>{% endif %}
-    <footer class="ab-footer"><span>AppBuilder</span></footer>
+    <footer class="ab-footer">
+        <span>AppBuilder</span>
+        <div class="ab-header-controls ml-auto flex items-center gap-2 text-xs">
+            {% set _hub_ok = _hs == 'approved' and state.hub_agent_connected %}
+            <a href="/diagnostics" id="hub-status-group" class="hdr-pill {{ 'hdr-pill-ok' if _hub_ok else 'hdr-pill-bad' }} group relative" title="Hub agent connection status">
+                <span id="hub-status-dot" class="w-2 h-2 rounded-full {{ _hs_color }}"></span><span id="hub-status-text" class="hidden xl:inline">{{ 'Hub connected' if _hub_ok else 'Hub disconnected' }}</span><span class="xl:hidden">Hub</span>
+                <span id="hub-status-tooltip" class="absolute bottom-full right-0 mb-2 hidden group-hover:block bg-slate-800 text-white text-xs p-2 rounded shadow-xl z-50 border border-slate-700 min-w-[200px] text-left normal-case tracking-normal">
+                    <span class="block opacity-60 mb-1">Hub Agent</span>
+                    <span id="hub-status-tip-status" class="block font-bold">{{ state.hub_agent_status }}</span>
+                    <span id="hub-status-tip-msg" class="block opacity-80 mt-0.5">{{ state.hub_agent_message }}</span>
+                    <span class="block opacity-50 mt-1">last seen: <span id="hub-status-tip-seen">{{ state.hub_agent_last_seen }}</span></span>
+                </span>
+            </a>
+            <!-- Fleet rule 1.10: today's paid AI spend against the daily gate; Continue reopens a closed gate. -->
+            {% set _ai = ai_spend_status() %}
+            {% if _ai.enabled %}
+            <span id="hdr-ai-spend" class="hdr-pill {{ 'hdr-pill-warn' if not _ai.open else 'hdr-pill-idle' }} tabular-nums" title="Estimated paid AI spend today against the daily gate (fleet rule 1.10). At the gate, paid models wait until midnight or until a person clicks Continue; free and self-hosted models keep working.">AI ${{ '%.0f' % _ai.spent_usd }}/${{ '%.0f' % _ai.gate_usd }}</span>
+            <button type="button" onclick="continueAiSpend()" id="hdr-ai-continue" title="Reopen the AI spend gate for ${{ '%.0f' % _ai.step_usd }} more today" class="hdr-btn{{ ' hidden' if _ai.open else '' }}">Continue</button>
+            {% endif %}
+            <!-- The Update button stays visible outside the menu (Fleet rule 7.6);
+                 the version label was removed — versions are not tracked that way anymore. -->
+            <form action="/update_now" method="post" onsubmit="handleFormSubmit(event, '/update_now')" class="inline">
+                <button type="submit" title="Check for AppBuilder updates" class="hdr-btn"><i class="fas fa-cloud-download-alt mr-1"></i>Update</button>
+            </form>
+            <details id="hdr-actions" class="act-menu relative">
+                <summary class="hdr-btn cursor-pointer select-none" title="Scan now, AI and providers, restart, blackout, stop, sign out">Actions ▾</summary>
+                <div class="absolute right-0 z-50 bottom-full mb-2 min-w-[16rem] bg-white border border-slate-200 rounded-md shadow-lg py-1 text-slate-700">
+                    <form action="/scan_now" method="post" onsubmit="handleFormSubmit(event, '/scan_now')"><button type="submit" class="block w-full text-left px-3 py-1.5 text-xs font-semibold text-primary-text hover:bg-slate-100 whitespace-nowrap" title="Check for issues now"><i class="fas fa-search w-4 mr-1"></i>Scan Now</button></form>
+                    <div class="border-t border-slate-200 my-1"></div>
+                    <!-- Which AI is answering right now: slot + provider + model (refreshActiveLlm() fills it). -->
+                    <div class="flex items-center gap-1.5 px-3 py-1.5 text-xs" id="hdr-ai-wrap" title="The provider slot and model serving LLM calls right now (dimmed = last used, currently idle)">
+                        <span class="w-12 text-slate-500">AI</span>
+                        <span id="hdr-active-llm" class="font-semibold text-slate-500 truncate">—</span>
+                        <span id="hdr-tps" class="hidden font-semibold text-slate-500 tabular-nums" title="Average generation speed over recent runs (busy time only)"></span>
+                    </div>
+                    <a href="/diagnostics" id="hdr-providers-group" class="flex items-center gap-1.5 group relative px-3 py-1.5 text-xs text-slate-700 hover:bg-slate-100"
+                       title="LLM endpoints actively serving calls — click for the full providers table">
+                <span class="w-12 text-slate-500">Providers</span>
+                {% if state.llm_endpoints_online %}
+                {# Show EVERY configured endpoint, not only those that have already
+                   served a call. Filtering on `used` meant a newly added LLM (0 runs,
+                   not currently serving) stayed invisible here until it happened to be
+                   picked — indistinguishable from "my new provider never registered".
+                   Endpoints that are serving/have served sort first; the rest list as
+                   idle, so adding a provider gives immediate visible feedback. #}
+                {% set all_eps = state.llm_endpoints_online %}
+                {% set online_eps = all_eps | selectattr('online') | list %}
+                {# A 429 endpoint is alive but throttled: amber, never red (red = nothing usable). #}
+                {% set throttled_eps = all_eps | selectattr('throttled') | list %}
+                {% set sorted_eps = (all_eps | selectattr('used') | list) + (all_eps | rejectattr('used') | list) %}
+                {% if all_eps %}
+                <span class="inline-flex items-center gap-1.5">
+                    <span class="w-2 h-2 rounded-full {{ 'bg-emerald-400' if online_eps|length == all_eps|length else ('bg-amber-400' if (online_eps|length or throttled_eps|length) else 'bg-red-400') }}"></span>
+                    <span class="text-xs font-semibold text-slate-700 tabular-nums">{{ online_eps|length }}/{{ all_eps|length }}</span>
+                </span>
+                <!-- Hover detail: one line per configured endpoint. -->
+                <div class="absolute right-full top-0 mr-2 hidden group-hover:block bg-slate-800 text-white text-xs p-2 rounded shadow-xl z-50 border border-slate-700 min-w-[220px] text-left normal-case tracking-normal">
+                    <div class="opacity-50 mb-1">Configured LLM endpoints</div>
+                    {% for ep in sorted_eps %}
+                    <div class="flex items-center gap-2 py-0.5"{% if ep.throttled %} title="Rate-limited (HTTP 429): reachable, but throttled right now"{% endif %}>
+                        <span class="w-1.5 h-1.5 rounded-full shrink-0 {{ 'bg-emerald-400' if ep.online else ('bg-amber-400' if ep.throttled else 'bg-red-400') }}"></span>
+                        <span class="font-mono truncate">{{ ep.provider }} · {{ ep.model }}</span>
+                        <span class="opacity-50 ml-auto shrink-0">{{ (ep.runs ~ ' runs') if ep.runs else ('serving' if ep.used else 'idle') }}</span>
+                    </div>
+                    {% endfor %}
+                </div>
+                {% else %}
+                <span class="text-xs text-slate-500" title="No LLM endpoints configured yet">—</span>
+                {% endif %}
+                {% else %}
+                {# Startup-only fallback: fires just until connectivity_worker first
+                   populates llm_endpoints_online. Counts the legacy env-var slots,
+                   which now run 1-8 (code 1-4, log 5-6, review 7-8) — the old
+                   [1,2,3,4] literal under-reported an 8-slot config. Slots whose
+                   state keys are absent read as Undefined (falsy) and are skipped. #}
+                {% set slot_ns = namespace(total=0, online=0) %}
+                {% for n in [1, 2, 3, 4, 5, 6, 7, 8] %}
+                {% if state['provider_' ~ n ~ '_configured'] %}
+                {% set slot_ns.total = slot_ns.total + 1 %}
+                {% if state['provider_' ~ n ~ '_online'] %}{% set slot_ns.online = slot_ns.online + 1 %}{% endif %}
+                {% endif %}
+                {% endfor %}
+                {% if slot_ns.total %}
+                <span class="inline-flex items-center gap-1.5">
+                    <span class="w-2 h-2 rounded-full {{ 'bg-emerald-400' if slot_ns.online == slot_ns.total else ('bg-amber-400' if slot_ns.online else 'bg-red-400') }}"></span>
+                    <span class="text-xs font-semibold text-slate-700 tabular-nums">{{ slot_ns.online }}/{{ slot_ns.total }}</span>
+                </span>
+                {% else %}
+                <span class="text-xs text-slate-500">—</span>
+                {% endif %}
+                {% endif %}
+            </a>
+                    {% if state.skills %}
+                    <div class="px-3 py-1.5 text-xs" title="Claude skills loaded from lm/.claude/skills — injected into AppBuilder's fixes."><span class="text-slate-500">Skills</span> <span class="font-semibold text-slate-700 break-words">{{ state.skills|join(', ') }}</span></div>
+                    {% endif %}
+                    <div class="border-t border-slate-200 my-1"></div>
+                    <form action="/restart" method="post" onsubmit="handleFormSubmit(event, '/restart')"><button type="submit" class="block w-full text-left px-3 py-1.5 text-xs text-slate-700 hover:bg-slate-100 whitespace-nowrap" title="Restart AppBuilder"><i class="fas fa-sync-alt w-4 mr-1"></i>Restart AppBuilder</button></form>
+                    <form action="/trigger_hub_update" method="post" onsubmit="handleFormSubmit(event, '/trigger_hub_update')"><button type="submit" class="block w-full text-left px-3 py-1.5 text-xs text-slate-700 hover:bg-slate-100 whitespace-nowrap" title="Trigger a hub update"><i class="fas fa-network-wired w-4 mr-1"></i>Hub update</button></form>
+                    <div class="border-t border-slate-200 my-1"></div>
+                    <button type="button" onclick="toggleBlackout()" id="blackout-btn" class="block w-full text-left px-3 py-1.5 text-xs text-slate-700 hover:bg-slate-100 whitespace-nowrap" title="Triage only — no fix commits pushed"><i class="fas fa-ban w-4 mr-1"></i>{% if state.blackout %}Turn Blackout off{% else %}Blackout{% endif %}</button>
+                    <button type="button" onclick="togglePause()" id="pause-btn" class="block w-full text-left px-3 py-1.5 text-xs text-slate-700 hover:bg-slate-100 whitespace-nowrap" title="Stop or resume scanning and fixing">{% if state.paused %}<i class="fas fa-play w-4 mr-1"></i>Resume{% else %}<i class="fas fa-pause w-4 mr-1"></i>Stop{% endif %}</button>
+                    <button type="button" onclick="toggleRefreshPause()" id="refresh-pause-btn" class="block w-full text-left px-3 py-1.5 text-xs text-slate-700 hover:bg-slate-100 whitespace-nowrap" title="Pause / resume page auto-refresh"><i class="fas fa-pause w-4 mr-1"></i>Pause refresh</button>
+                    <div class="border-t border-slate-200 my-1"></div>
+                    <a href="/logout" class="block px-3 py-1.5 text-xs text-slate-700 hover:bg-slate-100" title="Sign out"><i class="fas fa-right-from-bracket w-4 mr-1"></i>Sign out</a>
+                </div>
+            </details>
+        </div>
+    </footer>
 
     <script>
         // Lightweight toast notifier — replaces alert() for completion/error
@@ -4100,7 +4111,7 @@
             });
         };
 
-        // ---- Configurable page auto-refresh + Pause refresh (topbar Actions menu) ----
+        // ---- Configurable page auto-refresh + Pause refresh (footer Actions menu) ----
         // Replaces the old <meta http-equiv="refresh"> so the auto-reload can be
         // paused/resumed. Pause state persists in localStorage across reloads.
         (function () {
@@ -4650,7 +4661,7 @@
             }
         }
 
-        // Topbar AI spend pill (fleet rule 1.10): today's spend against the gate,
+        // Footer AI spend pill (fleet rule 1.10): today's spend against the gate,
         // amber with a Continue button once the gate closes. Takes GET /ai_spend's reply.
         function renderAiSpend(d) {
             const pill = document.getElementById('hdr-ai-spend');
@@ -4661,10 +4672,8 @@
             pill.textContent = 'AI $' + Math.round(d.spent_usd) + '/$' + Math.round(d.gate_usd);
             pill.classList.toggle('hdr-pill-warn', closed);
             pill.classList.toggle('hdr-pill-idle', !closed);
-            // Open: wide screens only. Off: not shown.
-            pill.classList.toggle('hidden', !closed);
-            pill.classList.toggle('lg:flex', d.enabled && d.open);
-            btn.classList.toggle('hidden', !closed);
+            pill.classList.toggle('hidden', !d.enabled);
+            btn.classList.toggle('hidden', !d.enabled || !closed);
         }
 
         // Re-read the gate, so the pill turns amber when a background call closes it.
@@ -5463,7 +5472,7 @@
         // Load diagnostics on page load if on the diagnostics view, and refresh every 10s.
         if (document.getElementById('diag-root')) { refreshDiagnostics(); setInterval(refreshDiagnostics, 10000); }
 
-        // ---- Header Hub status dot (mirrors LM hub-status-dot) ----
+        // ---- Footer Hub status dot (mirrors LM hub-status-dot) ----
         // Polls /api/hub-agent/status and recolors the header dot + tooltip so the
         // connection state is visible from every view. The dot reflects the LIVE
         // socket, not just registration: green only when approved AND currently
