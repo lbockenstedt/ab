@@ -3147,6 +3147,10 @@ def _ensure_review_checkout(repo_path, repo, head_sha, config):
     if repo is None or head_sha is None:
         return None, False
     # Clone the reviewed commit into a new temp folder (caller deletes it).
+    # ``dest`` is tracked outside the try so a failure AFTER mkdtemp (a bad ref,
+    # auth, or network error inside _clone_and_checkout) can still purge the
+    # half-made clone instead of orphaning a full fleet-repo copy in /tmp.
+    dest = None
     try:
         from check_test_regressions import _clone_and_checkout
         token = config.get("GITHUB_TOKEN") or os.getenv("GITHUB_TOKEN") or ""
@@ -3155,6 +3159,8 @@ def _ensure_review_checkout(repo_path, repo, head_sha, config):
         return dest, True
     except Exception as e:  # noqa: BLE001 — best-effort; reviewer falls back to tools-blind
         logger.info("review checkout skipped (%s) — claude_cli reviewer(s) fall back to tools-blind", e)
+        if dest:
+            shutil.rmtree(dest, ignore_errors=True)
         return None, False
 
 
