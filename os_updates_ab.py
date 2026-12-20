@@ -67,8 +67,9 @@ def handle_command(cmd_type: str, data: Dict[str, Any]) -> Dict[str, Any]:
             # The watchdog resolves service access, not unfinished dpkg work.
             if not os.path.exists(os_update.HELPER):
                 res["apply_blocker"] = NO_HELPER
-            elif "fix_access" in (res.get("features") or []):
-                res["apply_blocker"] = ""
+            elif res.get("helper_needs_upgrade"):
+                res["apply_blocker"] = ("the LM-AB OS update helper needs an upgrade to repair "
+                                        "interrupted packages — re-run ab's install.sh")
             res["features"] = FEATURES
         # Default to SUCCESS if the check did not set a status itself.
         res.setdefault("status", "SUCCESS")
