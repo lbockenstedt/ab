@@ -272,3 +272,22 @@ def test_verdict_with_surrounding_prose_is_accepted_without_a_wrapup():
     out, calls = _run([{"text": wrapped, "tool_calls": []}])
     assert len(calls) == 1, "a parseable verdict must return immediately"
     assert out == wrapped
+
+
+def test_tool_protocol_error_degrades_to_wrapup_verdict():
+    """The live deepseek-r1:70b review_deep failure: the tool dispatch raises an
+    invalid tool-call envelope (the model cannot emit the protocol at all). The
+    seat must NOT die here — it breaks to the tools-free wrap-up and returns the
+    verdict the model gives there. Before this fix the exception propagated, the
+    seat was counted failed, and every fix queued for retry hourly forever."""
+    from local_repo_agent import LocalAgentResponseError
+    results = [
+        LocalAgentResponseError(
+            "Local repository agent returned an invalid tool-call envelope"),
+        {"text": VERDICT, "tool_calls": []},
+    ]
+    out, calls = _run(results)
+    assert json.loads(out)["verdict"] == "Reject"
+    # One failed tool turn + one tools-free wrap-up turn.
+    assert len(calls) == 2
+    assert calls[-1]["tools"] is None

@@ -3036,9 +3036,24 @@ def _run_reviewer_turn(prompt, system_prompt, reviewer_candidate, task_id, repo,
         return (reply[:_assistant_cap]
                 + "\n[... earlier reasoning truncated for conversation budget ...]")
 
+    # A pool model that cannot emit the tool-call envelope at all (observed live
+    # with deepseek-r1:70b on the review_deep seat: a ~21-token reply that is
+    # valid JSON but matches no offered-tool shape, logged as "invalid tool-call
+    # envelope") would otherwise kill the seat right here — before the model is
+    # ever asked for a verdict — and the whole fix would queue for retry hourly
+    # forever (fixed=0 while reviews churn). Degrade instead: break out to the
+    # tools-free wrap-up below, which asks for a plain JSON verdict object — a
+    # shape the adapter accepts as text. The diff and full file context are
+    # already in the prompt, so the verdict is still evidence-based.
+    from local_repo_agent import LocalAgentResponseError
     # Each turn: call the model with the fetch tool available.
     for _ in range(_REVIEW_TOOL_MAX_ITER):
-        result = _dispatch(messages, tools=_REVIEW_TOOLS)
+        try:
+            result = _dispatch(messages, tools=_REVIEW_TOOLS)
+        except LocalAgentResponseError as e:
+            logger.warning("reviewer %s cannot use the repository tool protocol "
+                           "(%s) — asking for a verdict without tools", model, e)
+            break
         # A plain (non-dict) result is the final answer.
         if not isinstance(result, dict):
             return str(result or "")
