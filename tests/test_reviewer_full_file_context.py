@@ -81,6 +81,8 @@ def _build(dispatch_results, fetch=None, fetch_log=None, config=None,
         "_REVIEW_FILE_MAX_CHARS": 20000,
         "_REVIEW_CONTEXT_MAX_CHARS": context_max_chars,
         "_REVIEW_TOTAL_MAX_CHARS": total_max_chars,
+        "_REASONING_MODEL_CONTEXT_MAX_CHARS": 16000,
+        "_REASONING_MODEL_TOTAL_MAX_CHARS": 20000,
         "_REVIEWER_JSON_SCHEMA": {},
         "_DIFF_FILE_HEADER_RE": re.compile(r"\+\+\+ b/(\S+)"),
         # _full_file_context now resolves paths via _diff_context_paths, which
@@ -116,7 +118,8 @@ def _build(dispatch_results, fetch=None, fetch_log=None, config=None,
     exec(_extract({"_run_reviewer_turn", "_full_file_context", "_diff_context_paths",
                    "_extract_reviewer_verdict", "_truncate_diff", "_cap_diff_per_file",
                    "_parse_reviewer_json", "_has_verdict_key", "_canon_verdict_keys",
-                   "_balanced_brace_span"}), ns)  # noqa: S102 — repo-standard test pattern
+                   "_balanced_brace_span", "_is_reasoning_model_with_low_threshold",
+                   "_get_review_caps_for_model"}), ns)  # noqa: S102 — repo-standard test pattern
     return ns, calls
 
 

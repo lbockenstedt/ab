@@ -66,9 +66,12 @@ def _load_ns(want_funcs, extra_ns=None):
         "_DIFF_FILE_HEADER_RE",
         "_PLAIN_FILE_HEADER_RE",
         "_REVIEW_PANEL_MAX", "_REVIEW_PANEL_MIN", "DEFAULT_PANEL_ALLOWLIST",
+        "_REVIEW_TOTAL_MAX_CHARS", "_REASONING_MODEL_CONTEXT_MAX_CHARS",
+        "_REASONING_MODEL_TOTAL_MAX_CHARS",
     }
     want_funcs = set(want_funcs) | {"_panel_allowlist", "_model_allowed", "_is_local_provider", "_resolve_builder",
-                                   "_build_critique_reviews", "_is_openrouter_candidate"}
+                                   "_build_critique_reviews", "_is_openrouter_candidate",
+                                   "_is_reasoning_model_with_low_threshold", "_get_review_caps_for_model"}
     for node in tree.body:
         if isinstance(node, ast.FunctionDef) and node.name in want_funcs:
             segs.append(ast.get_source_segment(src, node))

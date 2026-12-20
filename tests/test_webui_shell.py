@@ -85,9 +85,9 @@ def test_run_controls_are_in_the_topbar_not_a_footer(client, monkeypatch, path):
                    'action="/trigger_hub_update"', 'id="blackout-btn"', 'id="pause-btn"',
                    'id="refresh-pause-btn"', 'id="hdr-blackout-chip"', 'id="hdr-paused-chip"'):
         assert header.count(needle) == 1 and html.count(needle) == 1, needle
-    # Fleet rule 7.6: the version and Update stay visible, outside the menu.
+    # The version label was removed from the header; Update stays visible outside the menu.
     outside_menu = header[:header.index('id="hdr-actions"')]
-    assert 'id="hdr-version"' in outside_menu and 'action="/update_now"' in outside_menu
+    assert 'id="hdr-version"' not in header and 'action="/update_now"' in outside_menu
 
 
 def test_update_splash_covers_update_and_restart(monkeypatch, tmp_path):
