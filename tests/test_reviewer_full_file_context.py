@@ -516,3 +516,60 @@ def test_lm_reviewer_sizes_inline_context_to_the_total_budget():
     assert json.loads(out)["verdict"] == "Approve"
     body = json.dumps(lm_calls[0], default=str)
     assert "FULL FILE" not in body, "tight total budget should drop inline context"
+
+
+def test_review_caps_are_seat_aware_for_lm_aliases():
+    """An LM seat's "model" is an alias (lm:<task>) that never names the serving
+    model, so the seat task/label — not the alias — decide the working envelope.
+
+    The review_deep seat is DeepSeek-backed (see _LM_REVIEW_PASSES) and stubs at
+    ~5K tokens, but its alias "lm:review_deep" contains no "deepseek" substring, so
+    keying off the alias alone handed it the loose qwen4 caps. That is the wedge
+    behind lm:2203: the prompt overshot the envelope, the reviewer stubbed, and the
+    panel looped on local_reviewer_failed. A bare model-name call still classifies
+    cloud/claude reviewers directly (backward compatible).
+    """
+    ns, _ = _build([])
+    caps = ns["_get_review_caps_for_model"]
+    # review_deep seat -> DeepSeek-backed -> tight envelope.
+    assert caps("lm:review_deep", {"lm_task": "review_deep",
+                                   "label": "DeepSeek"}) == (16000, 20000)
+    # review seat -> qwen4-backed -> loose envelope.
+    assert caps("lm:review", {"lm_task": "review",
+                              "label": "Qwen"}) == (24000, 72000)
+    # The label alone also carries the vendor (belt-and-braces signal).
+    assert caps("lm:whatever", {"lm_task": "",
+                                "label": "DeepSeek"}) == (16000, 20000)
+    # Bare model-name calls are unchanged (no candidate given).
+    assert caps("deepseek-r1:70b") == (16000, 20000)
+    assert caps("qwen4:35b-a3b") == (24000, 72000)
+    assert caps("claude-opus-5.5") == (24000, 72000)
+
+
+def test_review_deep_seat_truncates_oversized_prompt_to_the_tight_envelope():
+    """The inline-context cap cannot shrink a base prompt that is ALREADY over the
+    envelope, so the whole prompt is cut on a line boundary with a marker.
+
+    Issue + diff alone can exceed the tight total cap; an over-large prompt is what
+    drives the ~5K-token stub. The cut must keep the WHOLE prompt inside the
+    reviewer's working envelope and tell the reviewer the cut is a size limit, not a
+    syntax error, so it does not misread the truncation as a defect.
+    """
+    # A prompt with newlines so the line-boundary cut lands near (not far below) the cap.
+    big_prompt = "Review this diff.\n" + ("line of diff context that is fairly long\n" * 700)
+    assert len(big_prompt) > 20000
+    ns, _ = _build([], config={"LM_REPO_TOOLS": False})
+    lm_calls = []
+
+    def _lm_complete(*args, **kwargs):
+        lm_calls.append((args, kwargs))
+        return VERDICT
+
+    ns["llm_client"].lm_complete = _lm_complete
+    seat = {"provider": "lm", "model": "lm:review_deep", "lm_task": "review_deep",
+            "label": "DeepSeek", "available": True}
+    out = ns["_run_reviewer_turn"](big_prompt, "sys", seat, "t", object(), "abc123")
+    assert json.loads(out)["verdict"] == "Approve"
+    sent_prompt = lm_calls[0][0][1]  # lm_complete(lm_task, full_prompt, ...)
+    assert len(sent_prompt) <= 20000, "review_deep seat must stay in the tight envelope"
+    assert "truncated" in sent_prompt, "oversized prompt must carry the size-limit marker"
