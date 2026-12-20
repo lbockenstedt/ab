@@ -3564,6 +3564,10 @@
                         <button onclick="diagAction('/restart', 'Restarting…')" class="btn-primary px-3 py-1.5 rounded-full font-bold text-xs">Restart now</button>
                     </div>
                 </div>
+                <!-- Stale-code / scheduled-update warning, kept after the version tile was removed -->
+                <div id="diag-stale-banner" class="hidden mb-4 p-3 rounded-lg bg-red-50 border border-red-200 text-red-800 text-sm font-medium flex items-center gap-3">
+                    <i class="fas fa-exclamation-triangle"></i><span id="diag-stale-msg">Running code is stale — restart needed</span>
+                </div>
                 <div class="text-xs text-slate-500 grid grid-cols-1 md:grid-cols-2 gap-2 mb-3">
                     <div>Last known good: <span id="diag-lkg" class="text-slate-700 font-mono">—</span></div>
                     <div>Restart pending: <span id="diag-restart-pending" class="text-slate-700 font-mono">no</span></div>
@@ -5191,9 +5195,24 @@
             if (!root) return;
             try {
                 const d = await fetch('/api/diagnostics').then(r => r.json());
+                const v = d.versions || {};
                 const up = d.update || {};
                 document.getElementById('diag-restart-pending').textContent = up.restart_pending ? 'yes' : 'no';
                 document.getElementById('diag-lkg').textContent = up.last_known_good_version || '—';
+
+                // Stale running code outranks a scheduled update: the stale
+                // process must restart to load code already on disk.
+                const banner = document.getElementById('diag-stale-banner');
+                const msg = document.getElementById('diag-stale-msg');
+                if (v.stale) {
+                    msg.textContent = '⚠ Running code is stale — on-disk code is newer than the running process. Restart needed.';
+                    banner.classList.remove('hidden');
+                } else if (d.watchdog_signal) {
+                    msg.textContent = '⚠ Update pending — a restart is scheduled to load the new code.';
+                    banner.classList.remove('hidden');
+                } else {
+                    banner.classList.add('hidden');
+                }
 
                 // Endpoints table — keyed by ModelKey (provider · model), no
                 // slot number. Exhausted endpoints (credit/rate cooldown, dead

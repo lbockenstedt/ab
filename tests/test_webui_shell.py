@@ -105,16 +105,84 @@ def test_update_splash_covers_update_and_restart(monkeypatch, tmp_path):
 
 
 def test_diagnostics_omits_code_version_card_and_keeps_other_cards(client):
-    """Removing the card must not leave references that stop diagnostics refresh."""
+    """The Code Version tile is gone, but its stale warning lives on inside the Update & Restart card."""
     html = client.get("/diagnostics").text
     assert "Code Version" not in html
     for element in ("diag-v-running", "diag-v-disk", "diag-v-origin", "diag-v-compare",
-                    "diag-started", "diag-pid", "diag-pending", "diag-stale-banner",
-                    "diag-stale-msg"):
+                    "diag-started", "diag-pid", "diag-pending"):
         assert element not in html
     assert 'id="diag-providers-body"' in html
     assert 'id="diag-restart-pending"' in html
     assert 'action="/update_now"' in html
+    # The warning banner is inside the Update & Restart card and adds no duplicate buttons.
+    card = html[html.index("Update &amp; Restart"):html.index('id="diag-restart-log"')]
+    assert 'id="diag-stale-banner"' in card and 'id="diag-stale-msg"' in card
+    assert card.count("Restart now") == 1 and card.count("Check for updates") == 1
+
+
+def _refresh_diagnostics_script(html):
+    """The real refreshDiagnostics function source, cut from the served page."""
+    script = html.split("        async function refreshDiagnostics() {", 1)[1]
+    return "async function refreshDiagnostics() {" + script.split("\n        }\n", 1)[0] + "\n}"
+
+
+def test_diagnostics_warning_priority_and_hide_on_normal_refresh(client):
+    """Stale beats a scheduled update, the banner hides on a later normal refresh, and the other cards still refresh."""
+    html = client.get("/diagnostics").text
+    script = _refresh_diagnostics_script(html)
+    ids = re.findall(r'id="([^"]+)"', html)
+    scenarios = [
+        {"versions": {"stale": True}, "watchdog_signal": True,
+         "update": {"restart_pending": True, "last_known_good_version": "v1"},
+         "providers": [{"provider": "stale-provider", "model": "m"}]},
+        {"versions": {"stale": False}, "watchdog_signal": True,
+         "update": {"restart_pending": False, "last_known_good_version": "v2"},
+         "providers": [{"provider": "watchdog-provider", "model": "m"}]},
+        {"versions": {"stale": False}, "watchdog_signal": False,
+         "update": {"restart_pending": False, "last_known_good_version": "v3"},
+         "providers": [{"provider": "normal-provider", "model": "m"}]},
+    ]
+    runner = """
+const vm = require('node:vm');
+const [script, idsJson, scenariosJson] = process.argv.slice(1);
+const ids = JSON.parse(idsJson);
+const scenarios = JSON.parse(scenariosJson);
+// Each element keeps a real class set so the banner's hidden state can be read back.
+const makeEl = () => { const cls = new Set(); return {textContent: '', innerHTML: '',
+  classList: {add: c => cls.add(c), remove: c => cls.delete(c), contains: c => cls.has(c)}}; };
+const elements = Object.fromEntries(ids.map(id => [id, makeEl()]));
+elements['diag-stale-banner'].classList.add('hidden');  // the page starts with the banner hidden
+const context = {
+  document: {getElementById: id => elements[id] || null},
+  fetch: async () => ({json: async () => context.current}),
+  _diagPill: () => 'available', _bfEsc: String, _tpsFor: () => '',
+  refreshSystemStats: () => {}
+};
+vm.runInNewContext(script, context);
+(async () => {
+  const out = [];
+  for (const data of scenarios) {
+    context.current = data;
+    await context.refreshDiagnostics();
+    const banner = elements['diag-stale-banner'];
+    out.push({hidden: banner.classList.contains('hidden'),
+      msg: elements['diag-stale-msg'].textContent,
+      lkg: elements['diag-lkg'].textContent,
+      pending: elements['diag-restart-pending'].textContent,
+      providers: elements['diag-providers-body'].innerHTML});
+  }
+  console.log(JSON.stringify(out));
+})().catch(e => { console.error(e); process.exitCode = 1; });
+"""
+    result = subprocess.run(["node", "-e", runner, script, json.dumps(ids), json.dumps(scenarios)],
+                            capture_output=True, text=True, check=True, timeout=15)
+    stale, watchdog, normal = json.loads(result.stdout)
+    assert stale["hidden"] is False and stale["msg"].startswith("⚠ Running code is stale")
+    assert stale["lkg"] == "v1" and stale["pending"] == "yes" and "stale-provider" in stale["providers"]
+    assert watchdog["hidden"] is False and watchdog["msg"].startswith("⚠ Update pending")
+    assert watchdog["lkg"] == "v2" and watchdog["pending"] == "no" and "watchdog-provider" in watchdog["providers"]
+    assert normal["hidden"] is True
+    assert normal["lkg"] == "v3" and normal["pending"] == "no" and "normal-provider" in normal["providers"]
 
 
 def test_diagnostics_refresh_after_code_version_card_removal(client):
