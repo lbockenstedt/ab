@@ -83,6 +83,9 @@ def _build(dispatch_results):
         "_REVIEW_TOOL_MAX_FILES": _constant("_REVIEW_TOOL_MAX_FILES"),
         "_REVIEW_FILE_MAX_CHARS": 20000,
         "_REVIEW_CONTEXT_MAX_CHARS": _constant("_REVIEW_CONTEXT_MAX_CHARS"),
+        "_REVIEW_TOTAL_MAX_CHARS": _constant("_REVIEW_TOTAL_MAX_CHARS"),
+        "_REASONING_MODEL_CONTEXT_MAX_CHARS": _constant("_REASONING_MODEL_CONTEXT_MAX_CHARS"),
+        "_REASONING_MODEL_TOTAL_MAX_CHARS": _constant("_REASONING_MODEL_TOTAL_MAX_CHARS"),
         "_REVIEWER_JSON_SCHEMA": {},
         "_DIFF_FILE_HEADER_RE": re.compile(r"\+\+\+ b/(\S+)"),
         # See test_reviewer_full_file_context: _full_file_context resolves paths
@@ -107,7 +110,8 @@ def _build(dispatch_results):
     exec(_extract({"_run_reviewer_turn", "_full_file_context", "_diff_context_paths",
                    "_extract_reviewer_verdict",
                    "_parse_reviewer_json", "_has_verdict_key", "_canon_verdict_keys",
-                   "_balanced_brace_span"}),
+                   "_balanced_brace_span", "_is_reasoning_model_with_low_threshold",
+                   "_get_review_caps_for_model"}),
          ns)  # noqa: S102 — repo-standard test pattern
     return ns["_run_reviewer_turn"], calls
 

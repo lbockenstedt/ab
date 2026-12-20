@@ -371,8 +371,8 @@
         </div>
     </div>
     <!-- Topbar (spec "Mission Control"): AB badge + AppBuilder, four tabs, then
-         the status pills (hub, busy, next poll), the version and Update (fleet
-         rule 7.6: always visible) and the Actions menu holding every other control. -->
+         the status pills (hub, busy, next poll), Update (fleet rule 7.6: always
+         visible) and the Actions menu holding every other control. -->
     {% set _tab = 'mission' if view in ('status', 'history') else 'release' if view == 'release' else 'settings' if view == 'settings' else 'diagnostics' %}
     <header class="hpe-topbar flex-none">
       <div class="ab-wrap min-h-[3.5rem] flex flex-wrap items-center gap-x-4 gap-y-1 px-4 md:px-6 py-2">
@@ -422,8 +422,8 @@
             <span id="hdr-ai-spend" class="hdr-pill {{ 'hdr-pill-warn' if not _ai.open else 'hdr-pill-idle hidden lg:flex' }} tabular-nums" title="Estimated paid AI spend today against the daily gate (fleet rule 1.10). At the gate, paid models wait until midnight or until a person clicks Continue; free and self-hosted models keep working.">AI ${{ '%.0f' % _ai.spent_usd }}/${{ '%.0f' % _ai.gate_usd }}</span>
             <button type="button" onclick="continueAiSpend()" id="hdr-ai-continue" title="Reopen the AI spend gate for ${{ '%.0f' % _ai.step_usd }} more today" class="hdr-btn{{ ' hidden' if _ai.open else '' }}">Continue</button>
             {% endif %}
-            <!-- Fleet rule 7.6: the version and the Update button are always visible. -->
-            <span id="hdr-version" class="text-white/90 font-semibold whitespace-nowrap ml-1" title="AppBuilder version">v{{ state.version }}</span>
+            <!-- The Update button stays visible outside the menu (Fleet rule 7.6);
+                 the version label was removed — versions are not tracked that way anymore. -->
             <form action="/update_now" method="post" onsubmit="handleFormSubmit(event, '/update_now')" class="inline">
                 <button type="submit" title="Check for AppBuilder updates" class="hdr-btn"><i class="fas fa-cloud-download-alt mr-1"></i>Update</button>
             </form>
