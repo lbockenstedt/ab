@@ -1,6 +1,9 @@
 """WebUI shell and log viewer in the Mission Control style: the run controls
 (Scan Now, updates, restart, blackout, stop) sit in the topbar instead of a
 footer action bar, and the Logs pages show one compact line per log entry."""
+import json
+import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -99,6 +102,150 @@ def test_update_splash_covers_update_and_restart(monkeypatch, tmp_path):
     assert "AbortSignal.timeout" in body and "fastReload" in body and "Date.now() - started" in body  # stalled poll and sub-interval restart
     routes_src = (Path(__file__).resolve().parents[1] / "routes.py").read_text()
     assert '"restarting": True' in routes_src and '"restarting": bool(updated)' in routes_src
+
+
+def test_diagnostics_omits_code_version_card_and_keeps_other_cards(client):
+    """The Code Version tile is gone, but its stale warning lives on inside the Update & Restart card."""
+    html = client.get("/diagnostics").text
+    assert "Code Version" not in html
+    for element in ("diag-v-running", "diag-v-disk", "diag-v-origin", "diag-v-compare",
+                    "diag-started", "diag-pid"):
+        assert element not in html
+    assert 'id="diag-providers-body"' in html
+    assert 'id="diag-restart-pending"' in html
+    assert 'action="/update_now"' in html
+    # The warning banner and the Update pending row are inside the Update & Restart card and add no duplicate buttons.
+    card = html[html.index("Update &amp; Restart"):html.index('id="diag-restart-log"')]
+    assert 'id="diag-stale-banner"' in card and 'id="diag-stale-msg"' in card
+    assert 'id="diag-pending"' in card
+    assert card.count("Restart now") == 1 and card.count("Check for updates") == 1
+
+
+def _refresh_diagnostics_script(html):
+    """The real refreshDiagnostics function source, cut from the served page."""
+    script = html.split("        async function refreshDiagnostics() {", 1)[1]
+    return "async function refreshDiagnostics() {" + script.split("\n        }\n", 1)[0] + "\n}"
+
+
+def _run_refresh_scenarios(html, scenarios):
+    """Run the real refreshDiagnostics once per scenario in Node and return each snapshot of the Diagnostics elements."""
+    script = _refresh_diagnostics_script(html)
+    ids = re.findall(r'id="([^"]+)"', html)
+    runner = """
+const vm = require('node:vm');
+const [script, idsJson, scenariosJson] = process.argv.slice(1);
+const ids = JSON.parse(idsJson);
+const scenarios = JSON.parse(scenariosJson);
+// Each element keeps a real class set so the banner's hidden state can be read back.
+const makeEl = () => { const cls = new Set(); return {textContent: '', innerHTML: '',
+  classList: {add: c => cls.add(c), remove: c => cls.delete(c), contains: c => cls.has(c)}}; };
+const elements = Object.fromEntries(ids.map(id => [id, makeEl()]));
+elements['diag-stale-banner'].classList.add('hidden');  // the page starts with the banner hidden
+const context = {
+  document: {getElementById: id => elements[id] || null},
+  fetch: async () => ({json: async () => context.current}),
+  _diagPill: () => 'available', _bfEsc: String, _tpsFor: () => '',
+  refreshSystemStats: () => {}
+};
+vm.runInNewContext(script, context);
+(async () => {
+  const out = [];
+  for (const data of scenarios) {
+    context.current = data;
+    await context.refreshDiagnostics();
+    const banner = elements['diag-stale-banner'];
+    out.push({hidden: banner.classList.contains('hidden'),
+      msg: elements['diag-stale-msg'].textContent,
+      lkg: elements['diag-lkg'].textContent,
+      pending: elements['diag-pending'].textContent,
+      restartPending: elements['diag-restart-pending'].textContent,
+      providers: elements['diag-providers-body'].innerHTML});
+  }
+  console.log(JSON.stringify(out));
+})().catch(e => { console.error(e); process.exitCode = 1; });
+"""
+    result = subprocess.run(["node", "-e", runner, script, json.dumps(ids), json.dumps(scenarios)],
+                            capture_output=True, text=True, check=True, timeout=15)
+    return json.loads(result.stdout)
+
+
+def test_diagnostics_warning_priority_and_hide_on_normal_refresh(client):
+    """Stale beats a scheduled update, the banner hides on a later normal refresh, and the other cards still refresh."""
+    html = client.get("/diagnostics").text
+    scenarios = [
+        {"versions": {"stale": True}, "watchdog_signal": True,
+         "update": {"restart_pending": True, "last_known_good_version": "v1"},
+         "providers": [{"provider": "stale-provider", "model": "m"}]},
+        {"versions": {"stale": False}, "watchdog_signal": True,
+         "update": {"restart_pending": False, "last_known_good_version": "v2"},
+         "providers": [{"provider": "watchdog-provider", "model": "m"}]},
+        {"versions": {"stale": False}, "watchdog_signal": False,
+         "update": {"restart_pending": False, "last_known_good_version": "v3"},
+         "providers": [{"provider": "normal-provider", "model": "m"}]},
+    ]
+    stale, watchdog, normal = _run_refresh_scenarios(html, scenarios)
+    assert stale["hidden"] is False and stale["msg"].startswith("⚠ Running code is stale")
+    assert stale["lkg"] == "v1" and stale["restartPending"] == "yes" and "stale-provider" in stale["providers"]
+    assert watchdog["hidden"] is False and watchdog["msg"].startswith("⚠ Update pending")
+    assert watchdog["lkg"] == "v2" and watchdog["restartPending"] == "no" and "watchdog-provider" in watchdog["providers"]
+    assert normal["hidden"] is True
+    assert normal["lkg"] == "v3" and normal["restartPending"] == "no" and "normal-provider" in normal["providers"]
+
+
+def test_update_pending_row_follows_watchdog_or_update_pending_independently_of_restart(client):
+    """Update pending = watchdog_signal OR update.pending, and it does not follow restart_pending."""
+    html = client.get("/diagnostics").text
+    base = {"versions": {"stale": False}, "providers": []}
+    scenarios = [
+        dict(base, watchdog_signal=True, update={"pending": False, "restart_pending": False}),
+        dict(base, watchdog_signal=False, update={"pending": True, "restart_pending": False}),
+        dict(base, watchdog_signal=False, update={"pending": False, "restart_pending": False}),
+        dict(base, watchdog_signal=False, update={"pending": False, "restart_pending": True}),
+    ]
+    watchdog, pending_only, both_clear, restart_only = _run_refresh_scenarios(html, scenarios)
+    assert watchdog["pending"] == "yes" and watchdog["restartPending"] == "no"
+    assert pending_only["pending"] == "yes" and pending_only["restartPending"] == "no"
+    assert both_clear["pending"] == "no" and both_clear["restartPending"] == "no"
+    assert restart_only["pending"] == "no" and restart_only["restartPending"] == "yes"
+
+
+def test_diagnostics_refresh_after_code_version_card_removal(client):
+    """The remaining cards still refresh when the removed elements are absent."""
+    html = client.get("/diagnostics").text
+    script = html.split("        async function refreshDiagnostics() {", 1)[1]
+    script = "async function refreshDiagnostics() {" + script.split("\n        }\n", 1)[0] + "\n}"
+    ids = re.findall(r'id="([^"]+)"', html)
+    runner = """
+const vm = require('node:vm');
+const ids = JSON.parse(process.argv[2]);
+const elements = Object.fromEntries(ids.map(id => [id, {
+  textContent: '', innerHTML: '', classList: {add() {}, remove() {}}
+}]));
+const data = {update: {restart_pending: true, last_known_good_version: 'v1'},
+  providers: [{provider: 'example', model: 'model'}],
+  heartbeat: {approved: true}, hub_connection: {available: false},
+  feature_ingest: {features_total: 9}};
+const context = {
+  document: {getElementById: id => elements[id] || null},
+  fetch: async () => ({json: async () => data}),
+  _diagPill: () => 'available', _bfEsc: String, _tpsFor: () => '',
+  refreshSystemStats: () => {}
+};
+vm.runInNewContext(process.argv[1], context);
+context.refreshDiagnostics().then(() => console.log(JSON.stringify({
+  pending: elements['diag-restart-pending'].textContent,
+  lkg: elements['diag-lkg'].textContent,
+  providers: elements['diag-providers-body'].innerHTML,
+  features: elements['diag-fi-total'].textContent,
+  log: elements['diag-restart-log'].innerHTML
+}))).catch(e => { console.error(e); process.exitCode = 1; });
+"""
+    result = subprocess.run(["node", "-e", runner, script, json.dumps(ids)],
+                            capture_output=True, text=True, check=True, timeout=15)
+    output = json.loads(result.stdout)
+    assert output["pending"] == "yes" and output["lkg"] == "v1"
+    assert "example" in output["providers"] and output["features"] == 9
+    assert "No recent events" in output["log"]
 
 
 def test_pause_toggle_leaves_the_chip_alone_when_the_save_fails():
