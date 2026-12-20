@@ -903,7 +903,7 @@ def check_for_updates(*, manual=False):
             # reloads the new code; the watchdog enforces it as a durable backstop.
             state["restart_pending"] = True
             logger.info("Restart scheduled — restart_worker will apply it shortly.")
-            return True, f"Update found: {cur_version} ({old_commit[:7]} -> {new_commit[:7]}). Restarting..."
+            return True, f"Update found ({old_commit[:7]} -> {new_commit[:7]}). Restarting..."
 
         # Already up to date.
         _UPDATE_RECOVERY_COMMIT = None
