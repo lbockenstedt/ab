@@ -109,14 +109,15 @@ def test_diagnostics_omits_code_version_card_and_keeps_other_cards(client):
     html = client.get("/diagnostics").text
     assert "Code Version" not in html
     for element in ("diag-v-running", "diag-v-disk", "diag-v-origin", "diag-v-compare",
-                    "diag-started", "diag-pid", "diag-pending"):
+                    "diag-started", "diag-pid"):
         assert element not in html
     assert 'id="diag-providers-body"' in html
     assert 'id="diag-restart-pending"' in html
     assert 'action="/update_now"' in html
-    # The warning banner is inside the Update & Restart card and adds no duplicate buttons.
+    # The warning banner and the Update pending row are inside the Update & Restart card and add no duplicate buttons.
     card = html[html.index("Update &amp; Restart"):html.index('id="diag-restart-log"')]
     assert 'id="diag-stale-banner"' in card and 'id="diag-stale-msg"' in card
+    assert 'id="diag-pending"' in card
     assert card.count("Restart now") == 1 and card.count("Check for updates") == 1
 
 
@@ -126,22 +127,10 @@ def _refresh_diagnostics_script(html):
     return "async function refreshDiagnostics() {" + script.split("\n        }\n", 1)[0] + "\n}"
 
 
-def test_diagnostics_warning_priority_and_hide_on_normal_refresh(client):
-    """Stale beats a scheduled update, the banner hides on a later normal refresh, and the other cards still refresh."""
-    html = client.get("/diagnostics").text
+def _run_refresh_scenarios(html, scenarios):
+    """Run the real refreshDiagnostics once per scenario in Node and return each snapshot of the Diagnostics elements."""
     script = _refresh_diagnostics_script(html)
     ids = re.findall(r'id="([^"]+)"', html)
-    scenarios = [
-        {"versions": {"stale": True}, "watchdog_signal": True,
-         "update": {"restart_pending": True, "last_known_good_version": "v1"},
-         "providers": [{"provider": "stale-provider", "model": "m"}]},
-        {"versions": {"stale": False}, "watchdog_signal": True,
-         "update": {"restart_pending": False, "last_known_good_version": "v2"},
-         "providers": [{"provider": "watchdog-provider", "model": "m"}]},
-        {"versions": {"stale": False}, "watchdog_signal": False,
-         "update": {"restart_pending": False, "last_known_good_version": "v3"},
-         "providers": [{"provider": "normal-provider", "model": "m"}]},
-    ]
     runner = """
 const vm = require('node:vm');
 const [script, idsJson, scenariosJson] = process.argv.slice(1);
@@ -168,7 +157,8 @@ vm.runInNewContext(script, context);
     out.push({hidden: banner.classList.contains('hidden'),
       msg: elements['diag-stale-msg'].textContent,
       lkg: elements['diag-lkg'].textContent,
-      pending: elements['diag-restart-pending'].textContent,
+      pending: elements['diag-pending'].textContent,
+      restartPending: elements['diag-restart-pending'].textContent,
       providers: elements['diag-providers-body'].innerHTML});
   }
   console.log(JSON.stringify(out));
@@ -176,13 +166,47 @@ vm.runInNewContext(script, context);
 """
     result = subprocess.run(["node", "-e", runner, script, json.dumps(ids), json.dumps(scenarios)],
                             capture_output=True, text=True, check=True, timeout=15)
-    stale, watchdog, normal = json.loads(result.stdout)
+    return json.loads(result.stdout)
+
+
+def test_diagnostics_warning_priority_and_hide_on_normal_refresh(client):
+    """Stale beats a scheduled update, the banner hides on a later normal refresh, and the other cards still refresh."""
+    html = client.get("/diagnostics").text
+    scenarios = [
+        {"versions": {"stale": True}, "watchdog_signal": True,
+         "update": {"restart_pending": True, "last_known_good_version": "v1"},
+         "providers": [{"provider": "stale-provider", "model": "m"}]},
+        {"versions": {"stale": False}, "watchdog_signal": True,
+         "update": {"restart_pending": False, "last_known_good_version": "v2"},
+         "providers": [{"provider": "watchdog-provider", "model": "m"}]},
+        {"versions": {"stale": False}, "watchdog_signal": False,
+         "update": {"restart_pending": False, "last_known_good_version": "v3"},
+         "providers": [{"provider": "normal-provider", "model": "m"}]},
+    ]
+    stale, watchdog, normal = _run_refresh_scenarios(html, scenarios)
     assert stale["hidden"] is False and stale["msg"].startswith("⚠ Running code is stale")
-    assert stale["lkg"] == "v1" and stale["pending"] == "yes" and "stale-provider" in stale["providers"]
+    assert stale["lkg"] == "v1" and stale["restartPending"] == "yes" and "stale-provider" in stale["providers"]
     assert watchdog["hidden"] is False and watchdog["msg"].startswith("⚠ Update pending")
-    assert watchdog["lkg"] == "v2" and watchdog["pending"] == "no" and "watchdog-provider" in watchdog["providers"]
+    assert watchdog["lkg"] == "v2" and watchdog["restartPending"] == "no" and "watchdog-provider" in watchdog["providers"]
     assert normal["hidden"] is True
-    assert normal["lkg"] == "v3" and normal["pending"] == "no" and "normal-provider" in normal["providers"]
+    assert normal["lkg"] == "v3" and normal["restartPending"] == "no" and "normal-provider" in normal["providers"]
+
+
+def test_update_pending_row_follows_watchdog_or_update_pending_independently_of_restart(client):
+    """Update pending = watchdog_signal OR update.pending, and it does not follow restart_pending."""
+    html = client.get("/diagnostics").text
+    base = {"versions": {"stale": False}, "providers": []}
+    scenarios = [
+        dict(base, watchdog_signal=True, update={"pending": False, "restart_pending": False}),
+        dict(base, watchdog_signal=False, update={"pending": True, "restart_pending": False}),
+        dict(base, watchdog_signal=False, update={"pending": False, "restart_pending": False}),
+        dict(base, watchdog_signal=False, update={"pending": False, "restart_pending": True}),
+    ]
+    watchdog, pending_only, both_clear, restart_only = _run_refresh_scenarios(html, scenarios)
+    assert watchdog["pending"] == "yes" and watchdog["restartPending"] == "no"
+    assert pending_only["pending"] == "yes" and pending_only["restartPending"] == "no"
+    assert both_clear["pending"] == "no" and both_clear["restartPending"] == "no"
+    assert restart_only["pending"] == "no" and restart_only["restartPending"] == "yes"
 
 
 def test_diagnostics_refresh_after_code_version_card_removal(client):

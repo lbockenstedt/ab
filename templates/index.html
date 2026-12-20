@@ -3571,6 +3571,7 @@
                 <div class="text-xs text-slate-500 grid grid-cols-1 md:grid-cols-2 gap-2 mb-3">
                     <div>Last known good: <span id="diag-lkg" class="text-slate-700 font-mono">—</span></div>
                     <div>Restart pending: <span id="diag-restart-pending" class="text-slate-700 font-mono">no</span></div>
+                    <div>Update pending: <span id="diag-pending" class="text-slate-700 font-mono">no</span></div>
                 </div>
                 <div class="text-xs text-slate-500 mb-1">Recent events</div>
                 <div id="diag-restart-log" class="text-xs font-mono text-slate-700 space-y-1 max-h-48 overflow-y-auto"></div>
@@ -5198,6 +5199,7 @@
                 const v = d.versions || {};
                 const up = d.update || {};
                 document.getElementById('diag-restart-pending').textContent = up.restart_pending ? 'yes' : 'no';
+                document.getElementById('diag-pending').textContent = (d.watchdog_signal || up.pending) ? 'yes' : 'no';
                 document.getElementById('diag-lkg').textContent = up.last_known_good_version || '—';
 
                 // Stale running code outranks a scheduled update: the stale
