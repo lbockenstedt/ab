@@ -199,12 +199,23 @@
         .btn-purple:hover { background-color: #5B22B8; }
         /* Page width: the spec's centred column. */
         .ab-wrap { max-width: 1280px; margin-left: auto; margin-right: auto; width: 100%; }
-        /* Topbar: square green AB badge, tabs (active = light-green pill), status pills. */
-        .ab-badge { width: 28px; height: 28px; border-radius: 6px; background: #01A982; color: #fff;
-            display: grid; place-items: center; font-size: 0.8rem; font-weight: 700; }
-        .top-tab { padding: 6px 12px; border-radius: 6px; color: #cbd5e1; white-space: nowrap; }
-        .top-tab:hover { background: rgba(1,169,130,.18); color: #fff; }
-        .top-tab.active { background: #E3FDF4; color: #006750; font-weight: 600; }
+        .ab-shell { display: flex; flex: 1 1 0; min-height: 0; overflow: hidden; }
+        .ab-sidebar { width: 14rem; flex: none; overflow-y: auto; padding: 1.5rem .75rem; }
+        .ab-nav { display: flex; flex-direction: column; gap: .25rem; }
+        .ab-nav .nav-item { display: block; padding: .75rem; border-radius: 0 .5rem .5rem 0;
+            font-size: .75rem; font-weight: 500; white-space: nowrap; }
+        .ab-nav .nav-item.active { font-weight: 600; }
+        .ab-content { display: flex; flex: 1 1 0; flex-direction: column; min-width: 0; min-height: 0; }
+        .ab-header-controls { flex-wrap: wrap; justify-content: flex-end; }
+        .ab-footer { min-height: 2.5rem; flex: none; display: flex; align-items: center; padding: 0 1.5rem;
+            background: var(--hpe-navy); border-top: 3px solid var(--hpe-green); color: #fff; font-size: .75rem; }
+        @media (max-width: 767px) {
+            .ab-header-controls { width: 100%; margin-left: 0; justify-content: flex-start; }
+            .ab-shell { flex-direction: column; }
+            .ab-sidebar { width: 100%; padding: .5rem; overflow-x: auto; overflow-y: hidden;
+                border-right: 0; border-bottom: 1px solid var(--hpe-border); }
+            .ab-nav { flex-direction: row; }
+        }
         .hdr-pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 9999px;
             border: 1px solid; white-space: nowrap; font-weight: 500; }
         .hdr-pill-ok { background: #E3FDF4; color: #006750; border-color: #99DBCD; }
@@ -249,7 +260,7 @@
         .wk-steps-compact .wk-bar { height: 3px; margin: 0 2px; }
         .wk-steps-compact .wk-label { font-size: 9px; }
         /* Chat: a floating button at the bottom right. */
-        .chat-fab { position: fixed; right: 20px; bottom: 20px; z-index: 40; width: 48px; height: 48px; border-radius: 9999px;
+        .chat-fab { position: fixed; right: 20px; bottom: 56px; z-index: 40; width: 48px; height: 48px; border-radius: 9999px;
             background: #068667; color: #fff; display: grid; place-items: center; box-shadow: 0 6px 16px rgba(0,0,0,.2); }
         .chat-fab:hover { background: #006750; }
         /* Buttons never wrap to a second line, and their label + optional icon
@@ -370,20 +381,13 @@
             </div>
         </div>
     </div>
-    <!-- Topbar (spec "Mission Control"): AB badge + AppBuilder, four tabs, then
-         the status pills (hub, busy, next poll), Update (fleet rule 7.6: always
-         visible) and the Actions menu holding every other control. -->
     {% set _tab = 'mission' if view in ('status', 'history') else 'release' if view == 'release' else 'settings' if view == 'settings' else 'diagnostics' %}
     <header class="hpe-topbar flex-none">
       <div class="ab-wrap min-h-[3.5rem] flex flex-wrap items-center gap-x-4 gap-y-1 px-4 md:px-6 py-2">
-        <a href="/" class="flex items-center gap-2 shrink-0 text-white font-bold" title="AppBuilder">
-            <span class="ab-badge">AB</span><span class="hidden xl:inline">AppBuilder</span>
+        <a href="/" class="flex items-center gap-3 shrink-0 text-white font-bold" title="AppBuilder">
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 180 504 144" width="74" height="21" role="img" aria-label="HPE" style="height:21px;width:auto;color:#fff;display:block;"><path fill="#01A982" d="M391.2 261.27v35.46H504V324H362.4v-90H504v27.27H391.2Z"/><path fill="currentColor" d="M276.67 180h-89.25v144h28.8v-36.6h60c37.92 0 59.7-21.6 59.7-53.4 0-32.01-21.78-54-59.25-54Zm-1.88 79.8h-58.57v-52.54h58.57c22.68 0 31.28 10.48 31.28 26.73 0 16.08-8.6 25.8-31.28 25.8Zm116.41-39.18h-28.8V180H504v27.27H391.2v13.36ZM151.2 180v144h-28.8v-59.02H28.8V324H0V180h28.8v57.38h93.6V180h28.8Z"/></svg>
+            <span class="text-white/40 font-light text-xl leading-none">|</span><span>AppBuilder</span>
         </a>
-        <nav class="order-last w-full md:order-none md:w-auto flex gap-1 text-sm md:ml-2 overflow-x-auto" aria-label="Main">
-            {% for key, href, label in [('mission', '/', 'Mission Control'), ('release', '/release', 'Release'), ('diagnostics', '/diagnostics', 'Diagnostics'), ('settings', '/settings', 'Settings')] %}
-            <a href="{{ href }}" class="top-tab{{ ' active' if _tab == key }}"{% if _tab == key %} aria-current="page"{% endif %}>{{ label }}</a>
-            {% endfor %}
-        </nav>
             {% set _hs = (state.hub_agent_status or 'not_registered') %}
             {# Mirror refreshHubStatusDot()'s JS logic exactly (index.html ~3338):
                approved is split on the LIVE socket, not just registration —
@@ -397,7 +401,7 @@
             {% set _hs_color = 'bg-green-500' if (_hs == 'approved' and state.hub_agent_connected)
                 else 'bg-amber-500' if _hs == 'approved'
                 else {'pending':'bg-yellow-500','error':'bg-red-500'}.get(_hs, 'bg-slate-500') %}
-        <div class="ml-auto flex items-center gap-2 text-xs">
+        <div class="ab-header-controls ml-auto flex items-center gap-2 text-xs">
             {% set _hub_ok = _hs == 'approved' and state.hub_agent_connected %}
             <a href="/diagnostics" id="hub-status-group" class="hdr-pill {{ 'hdr-pill-ok' if _hub_ok else 'hdr-pill-bad' }} group relative" title="Hub agent connection status">
                 <span id="hub-status-dot" class="w-2 h-2 rounded-full {{ _hs_color }}"></span><span id="hub-status-text" class="hidden xl:inline">{{ 'Hub connected' if _hub_ok else 'Hub disconnected' }}</span><span class="xl:hidden">Hub</span>
@@ -513,6 +517,15 @@
       </div>
     </header>
 
+    <div class="ab-shell">
+        <aside class="ab-sidebar hpe-sidebar">
+            <nav class="ab-nav" aria-label="Main">
+                {% for key, href, label in [('mission', '/', 'Mission Control'), ('release', '/release', 'Release'), ('diagnostics', '/diagnostics', 'Diagnostics'), ('settings', '/settings', 'Settings')] %}
+                <a href="{{ href }}" class="nav-item{{ ' active' if _tab == key }}"{% if _tab == key %} aria-current="page"{% endif %}>{{ label }}</a>
+                {% endfor %}
+            </nav>
+        </aside>
+        <div class="ab-content">
     {% if _tab == 'diagnostics' %}
     <!-- Diagnostics sub-tabs (the Settings sub-nav style): Overview, Logs, Hub
          Health and Hub Logs. Chat keeps its URL and highlights Diagnostics. -->
@@ -550,8 +563,6 @@
     </div>
     {% endif %}
 
-    <!-- Page content: full width, centred (the spec's max-width), no sidebar. -->
-    <div class="flex flex-1 min-h-0 overflow-hidden">
     <main class="flex-1 min-h-0 overflow-y-auto p-6"><div class="ab-wrap">
         {% if view == 'status' %}
         {% set mc = mission or {'kpis': {}, 'groups': {}, 'attention': [], 'in_flight': [], 'outcomes': [], 'lanes': []} %}
@@ -3579,8 +3590,10 @@
         </div>
         {% endif %}
     </div></main>
+        </div>
+    </div>
     {% if view != 'chat' %}<a href="/chat" class="chat-fab" title="Chat with AppBuilder" aria-label="Chat"><i class="fas fa-comments"></i></a>{% endif %}
-    </div><!-- /middle row -->
+    <footer class="ab-footer"><span>AppBuilder</span></footer>
 
     <script>
         // Lightweight toast notifier — replaces alert() for completion/error
