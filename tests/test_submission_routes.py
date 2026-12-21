@@ -181,9 +181,9 @@ setImmediate(async () => {
 
 def test_real_app_session_boundary(tmp_path, monkeypatch):
     """The actual middleware protects admin routes while keys access only intake."""
-    import auth
     import main
 
+    auth = main._auth
     store = SubmissionStore(str(tmp_path / "submissions.json"))
     monkeypatch.setattr(submission_routes, "_store", lambda: store)
     monkeypatch.setattr(submission_routes, "_managed_repo", lambda repo: "example/lm")

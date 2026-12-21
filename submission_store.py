@@ -25,6 +25,7 @@ class SubmissionStore:
     """Atomically persist credentials and unexecuted patches in private files."""
 
     def __init__(self, path):
+        """Locate the separate quarantine and credential snapshots."""
         self.path = path
         self.key_path = path + ".keys"
 
@@ -94,6 +95,7 @@ class SubmissionStore:
 
     def create_key(self, name, repositories, digest, actor):
         """Store the verifier for a caller-generated, repository-scoped key."""
+        # Reject malformed scopes before entering the shared store lock.
         if not isinstance(name, str) or not name.strip() or len(name) > 100:
             raise ValueError("invalid key name")
         if (not isinstance(repositories, list) or not repositories or len(repositories) > 100
@@ -106,6 +108,7 @@ class SubmissionStore:
         record = {"name": name.strip(), "repositories": sorted({r.lower() for r in repositories}),
                   "digest": digest,
                   "created_at": int(time.time()), "created_by": actor, "revoked": False}
+        # Allocate the verifier and its audit identity atomically.
         with self._locked():
             data = self._read_keys()
             if key_id in data["keys"]:
@@ -215,6 +218,7 @@ class SubmissionStore:
 
     def submit(self, token, repository, title, description, patch, request_id, base_sha):
         """Quarantine a patch; never run it or publish it."""
+        # Recheck credentials and idempotency under the same lock as insertion.
         self.validate_submission(repository, title, description, patch, request_id, base_sha)
         with self._locked():
             key_id = self._authorized(token, repository)
@@ -222,6 +226,7 @@ class SubmissionStore:
             existing = self._existing(data, key_id, repository, title, description, patch, request_id, base_sha)
             if existing:
                 return existing
+            # Bound outstanding work independently by count, key, and bytes.
             if sum(s.get("status") == "quarantined" for s in data["submissions"].values()) >= _MAX_PENDING:
                 raise OverflowError("submission queue is full")
             if sum(s.get("status") == "quarantined" and s.get("key_id") == key_id
@@ -306,6 +311,7 @@ class SubmissionStore:
 
     def finish_review(self, submission_id, attempt, status, reviews=None, message=None, now=None):
         """Record a preliminary review only if its claim is still current."""
+        # Fence stale workers before changing the persisted review state.
         if status not in ("complete", "pending", "unknown", "failed"):
             raise ValueError("invalid review status")
         now = int(time.time()) if now is None else now
@@ -319,6 +325,7 @@ class SubmissionStore:
             record["review_status"] = status
             record["review_updated_at"] = now
             record.pop("review_attempt", None)
+            # Only deferred attempts may be retried automatically.
             if status == "pending":
                 record["review_retry_at"] = now + 120
             else:
@@ -361,6 +368,7 @@ class SubmissionStore:
 
     def reject(self, submission_id, actor):
         """Reject a quarantined patch while retaining its audit metadata."""
+        # Fence any active review and remove the untrusted patch atomically.
         with self._locked():
             data = self._read_submissions()
             record = data["submissions"].get(submission_id)

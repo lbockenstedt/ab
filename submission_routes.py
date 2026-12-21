@@ -127,6 +127,7 @@ async def set_review_settings(request: Request):
 @router.post("/api/code-submission/keys", status_code=201)
 async def create_key(request: Request):
     """Register a caller-generated key without returning it."""
+    # Validate the administrator session and resolve every permitted repository.
     _require_admin(request)
     body = await _json_body(request, 32_000)
     repos = body.get("repositories")
@@ -195,6 +196,7 @@ async def reject_submission(submission_id: str, request: Request):
 @router.post("/v1/code-submissions", status_code=202)
 async def submit(request: Request):
     """Accept an authenticated patch into quarantine, never execute it."""
+    # Authenticate before buffering a bounded submission body.
     token = _credential(request)
     store = _store()
     if not await run_in_threadpool(store.authenticate, token):
@@ -212,6 +214,7 @@ async def submit(request: Request):
     args = (token, resolved, body.get("title"), body.get("description"),
             body.get("patch"), body.get("request_id"), base_sha)
     try:
+        # Idempotent retries remain valid even if dev moved after acceptance.
         existing = await run_in_threadpool(store.existing, *args)
         if existing:
             submission_id, created, status = existing

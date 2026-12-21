@@ -25,6 +25,7 @@ class ReviewDeferred(Exception):
 
 def _validate_patch(patch):
     """Parse patch metadata with Git without checking out or executing code."""
+    # Only small text diffs may reach the Git metadata parser.
     if len(patch.encode()) > _MAX_DIFF_BYTES:
         raise ReviewUnavailable("Patch exceeds the preliminary review size limit")
     if any(line.startswith(("GIT binary patch", "Binary files ")) for line in patch.splitlines()):
@@ -52,6 +53,7 @@ def _preliminary_review(store, claim):
     from main import load_config
     from submission_routes import _dev_head, _managed_repo
 
+    # Revalidate the key, managed scope, and pinned dev head before review.
     if not store.review_authorized(claim) or not _managed_repo(claim["repository"]):
         raise ReviewUnavailable("Submission is no longer authorized")
     try:
@@ -67,6 +69,7 @@ def _preliminary_review(store, claim):
     if hashlib.sha256(patch.encode()).hexdigest() != claim["patch_sha256"]:
         raise ReviewUnavailable("Submission integrity check failed")
 
+    # Build one bounded prompt for distinct private review roles.
     config = load_config()
     seats = fix_engine._lm_review_filters(config)
     tasks = [seat.get("lm_task") for seat in seats]
@@ -81,6 +84,7 @@ def _preliminary_review(store, claim):
         raise ReviewUnavailable("Review prompt exceeds the private model size limit")
     prompt_hash = hashlib.sha256((system + "\n\n" + prompt).encode()).hexdigest()
 
+    # Persist each vote before dispatching the next role so deferral is safe.
     reviews = []
     for seat in seats:
         if not store.review_enabled():
