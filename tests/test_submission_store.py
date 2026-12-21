@@ -1,0 +1,159 @@
+"""Security and persistence tests for quarantined code submissions."""
+
+import hashlib
+import json
+import os
+import secrets
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+
+from submission_store import SubmissionStore
+
+BASE = "a" * 40
+
+
+@pytest.fixture
+def store(tmp_path):
+    """Use a private throwaway store."""
+    return SubmissionStore(str(tmp_path / "submissions.json"))
+
+
+def issue(store, name, repositories):
+    """Generate a high-entropy test key before registering its verifier."""
+    token = "absub_" + secrets.token_urlsafe(32)
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    return store.create_key(name, repositories, digest, "admin"), token
+
+
+def test_key_is_one_time_and_scope_is_enforced(store):
+    """The verifier is never returned, and a key cannot submit elsewhere."""
+    key_id, token = issue(store, "Alice", ["Example/LM"])
+    on_disk = Path(store.key_path).read_text(encoding="utf-8")
+    assert token not in on_disk
+    assert os.stat(store.key_path).st_mode & 0o777 == 0o600
+    assert store.list_keys()[0]["id"] == key_id
+    assert "digest" not in store.list_keys()[0]
+    with pytest.raises(PermissionError):
+        store.submit(token, "example/ab", "Change", "Intent", "patch", "request", BASE)
+    submission_id, created, status = store.submit(token, "example/lm", "Change", "Intent", "patch", "request", BASE)
+    assert created and status == "quarantined"
+    assert store.status(token, submission_id)["base"] == "dev"
+    assert "patch" not in store.status(token, submission_id)
+
+
+def test_revocation_and_submission_ownership(store):
+    """Only the current valid key may read its own submissions."""
+    key_id, token = issue(store, "Alice", ["example/lm"])
+    _, other = issue(store, "Bob", ["example/lm"])
+    submission_id, _, _ = store.submit(token, "example/lm", "Change", "Intent", "patch", "request", BASE)
+    assert store.status(other, submission_id) is None
+    assert store.revoke_key(key_id, "admin")
+    with pytest.raises(PermissionError):
+        store.status(token, submission_id)
+    with pytest.raises(PermissionError):
+        store.submit(token, "example/lm", "Change", "Intent", "patch", "another", BASE)
+    assert store.status(other, submission_id) is None
+
+
+def test_retry_is_idempotent_and_conflicting_reuse_rejected(store):
+    """A retry cannot replace the content previously associated with an ID."""
+    _, token = issue(store, "Alice", ["example/lm"])
+    first = store.submit(token, "example/lm", "Change", "Intent", "patch", "request", BASE)
+    assert store.submit(token, "EXAMPLE/LM", "Change", "Intent", "patch", "request", BASE) == (first[0], False, "quarantined")
+    with pytest.raises(ValueError):
+        store.submit(token, "example/lm", "Change", "Intent", "different", "request", BASE)
+    with pytest.raises(ValueError):
+        store.submit(token, "example/lm", "Different", "Intent", "patch", "request", BASE)
+    with pytest.raises(ValueError):
+        store.submit(token, "example/lm", "Change", "Different intent", "patch", "request", BASE)
+    with pytest.raises(ValueError):
+        store.submit(token, "example/lm", "Change", "Intent", "patch", "request", "b" * 40)
+
+
+def test_corrupt_store_never_creates_a_new_key(store):
+    """Unreadable state cannot be replaced with an empty store."""
+    with open(store.key_path, "w", encoding="utf-8") as target:
+        target.write("{")
+    with pytest.raises(json.JSONDecodeError):
+        issue(store, "Alice", ["example/lm"])
+    assert Path(store.key_path).read_text(encoding="utf-8") == "{"
+
+
+def test_corrupt_scope_cannot_authorize_substring_matches(store):
+    """A malformed scope cannot become a substring-based allowlist."""
+    key_id, token = issue(store, "Alice", ["example/lm"])
+    data = json.loads(Path(store.key_path).read_text(encoding="utf-8"))
+    data["keys"][key_id]["repositories"] = "example/lm-other"
+    Path(store.key_path).write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError):
+        store.submit(token, "example/lm", "Change", "Intent", "patch", "request", BASE)
+
+
+def test_unauthenticated_lookup_does_not_read_patch_store(store):
+    """Untrusted requests cannot force the patch store to be parsed."""
+    issue(store, "Alice", ["example/lm"])
+    Path(store.path).write_text("{", encoding="utf-8")
+    assert not store.authenticate("absub_" + secrets.token_urlsafe(32))
+
+
+def test_pending_quota_is_per_key_and_rejection_frees_capacity(store, monkeypatch):
+    """A key cannot fill the whole quarantine and rejection releases a slot."""
+    monkeypatch.setattr("submission_store._MAX_PENDING_PER_KEY", 1)
+    _, first = issue(store, "Alice", ["example/lm"])
+    _, second = issue(store, "Bob", ["example/lm"])
+    submission_id, _, _ = store.submit(first, "example/lm", "Change", "Intent", "patch", "one", BASE)
+    with pytest.raises(OverflowError):
+        store.submit(first, "example/lm", "Change", "Intent", "patch", "two", BASE)
+    assert store.submit(second, "example/lm", "Change", "Intent", "patch", "one", BASE)[1]
+    assert store.reject(submission_id, "admin") == "rejected"
+    assert store.submit(first, "example/lm", "Change", "Intent", "patch", "two", BASE)[1]
+
+
+def test_total_patch_size_is_bounded(store, monkeypatch):
+    """A bounded queue cannot accumulate arbitrary amounts of patch data."""
+    monkeypatch.setattr("submission_store._MAX_PENDING_BYTES", 5)
+    _, token = issue(store, "Alice", ["example/lm"])
+    store.submit(token, "example/lm", "Change", "Intent", "123", "one", BASE)
+    with pytest.raises(OverflowError):
+        store.submit(token, "example/lm", "Change", "Intent", "456", "two", BASE)
+
+
+def test_invalid_input_and_unknown_keys_fail_closed(store):
+    """Reject malformed scopes, requests, and credentials."""
+    for repositories in ([], ["../lm"], ["example/lm", ""], "example/lm"):
+        with pytest.raises(ValueError):
+            issue(store, "Alice", repositories)
+    _, token = issue(store, "Alice", ["example/lm"])
+    with pytest.raises(PermissionError):
+        store.submit(token[:-1] + ("A" if token[-1] != "A" else "B"),
+                     "example/lm", "Change", "Intent", "patch", "request", BASE)
+    with pytest.raises(ValueError):
+        store.submit(token, "example/lm", "Change", "Intent", "x" * 1_000_001, "request", BASE)
+    with pytest.raises(ValueError):
+        store.submit(token, "example/lm", "Change", "Intent", "patch", "../request", BASE)
+
+
+def test_concurrent_retries_make_only_one_record(store):
+    """Concurrent requests with the same idempotency key cannot duplicate work."""
+    _, token = issue(store, "Alice", ["example/lm"])
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        results = list(executor.map(
+            lambda _: store.submit(token, "example/lm", "Change", "Intent", "patch", "same", BASE),
+            range(16)))
+    assert len({result[0] for result in results}) == 1
+    assert sum(result[1] for result in results) == 1
+
+
+def test_rejection_retains_audit_and_retry_status(store):
+    """Rejection removes the patch but cannot reopen it via an idempotent retry."""
+    _, token = issue(store, "Alice", ["example/lm"])
+    submission_id, _, _ = store.submit(token, "example/lm", "Change", "Intent", "patch", "request", BASE)
+    assert store.reject(submission_id, "admin") == "rejected"
+    assert store.reject(submission_id, "admin") == "conflict"
+    assert store.reject("unknown", "admin") == "missing"
+    assert store.admin_get(submission_id)["rejected_by"] == "admin"
+    assert "patch" not in store.admin_get(submission_id)
+    assert "rejected_by" not in store.status(token, submission_id)
+    assert store.submit(token, "example/lm", "Change", "Intent", "patch", "request", BASE) == (submission_id, False, "rejected")
