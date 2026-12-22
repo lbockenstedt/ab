@@ -51,6 +51,13 @@ def test_admin_only_key_lifecycle_and_submitter_scope(client):
     assert client.post("/api/code-submission/review-settings", json={"enabled": True},
                        headers={"test-admin": "yes"}).json() == {"enabled": True}
     assert client.post("/api/code-submission/review-settings", json={"enabled": True}).status_code == 401
+    assert client.get("/api/code-submission/publication-settings",
+                      headers={"test-admin": "yes"}).json() == {"enabled": False}
+    assert client.post("/api/code-submission/publication-settings", json={"enabled": True}).status_code == 401
+    assert client.post("/api/code-submission/publication-settings", json={"enabled": "true"},
+                       headers={"test-admin": "yes"}).status_code == 400
+    assert client.post("/api/code-submission/publication-settings", json={"enabled": True},
+                       headers={"test-admin": "yes"}).json() == {"enabled": True}
     key_id = result.json()["id"]
     assert token not in result.text
     assert client.get("/api/code-submission/keys", headers={"Authorization": f"Bearer {token}"}).status_code == 401
@@ -119,6 +126,56 @@ def test_retry_survives_dev_moving_and_scope_checked_before_lookup(client, monke
     monkeypatch.setattr(submission_routes, "_managed_repo", lambda repo: repo)
     assert client.post("/v1/code-submissions", json={**payload, "repository": "example/other"},
                        headers=headers).status_code == 403
+
+
+def test_dev_head_is_limited_to_the_keys_repository(client, monkeypatch):
+    """Submitters can discover dev only within their key's managed scope."""
+    token = "absub_" + secrets.token_urlsafe(32)
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    assert client.post("/api/code-submission/keys", json={
+        "name": "Alice", "repositories": ["example/lm"], "key_sha256": digest
+    }, headers={"test-admin": "yes"}).status_code == 201
+    headers = {"Authorization": f"Bearer {token}"}
+    path = "/v1/code-submissions/dev-head"
+    assert client.get(path, params={"repository": "example/lm"}, headers=headers).json() == {
+        "repository": "example/lm", "base": "dev", "base_sha": BASE
+    }
+    assert client.get(path, params={"repository": "example/lm"}).status_code == 401
+    monkeypatch.setattr(submission_routes, "_managed_repo", lambda repo: repo)
+    monkeypatch.setattr(submission_routes, "_dev_head", lambda repo: (_ for _ in ()).throw(AssertionError("lookup")))
+    assert client.get(path, params={"repository": "example/other"}, headers=headers).status_code == 403
+
+
+def test_submission_reports_own_last_observed_merge_state(client, monkeypatch):
+    """Only the key owner can read the cached outcome of its own PR."""
+    import app_state
+
+    token = "absub_" + secrets.token_urlsafe(32)
+    other = "absub_" + secrets.token_urlsafe(32)
+    for key in (token, other):
+        body = {"name": "Submitter", "repositories": ["example/lm"],
+                "key_sha256": hashlib.sha256(key.encode()).hexdigest()}
+        assert client.post("/api/code-submission/keys", json=body,
+                           headers={"test-admin": "yes"}).status_code == 201
+    headers = {"Authorization": f"Bearer {token}"}
+    payload = {"repository": "example/lm", "title": "Fix", "description": "Intent",
+               "patch": "diff", "request_id": "one", "base_sha": BASE}
+    sid = client.post("/v1/code-submissions", json=payload, headers=headers).json()["id"]
+    store = submission_routes._store()
+    store.set_publication_enabled(True, "admin")
+    claim = store.claim_publication()
+    assert store.finish_publication(sid, claim["publication_attempt"], "published",
+                                    pr_url="https://github.com/example/lm/pull/42")
+    monkeypatch.setitem(app_state.state, "pr_reviews", {})
+    path = f"/v1/code-submissions/{sid}"
+    assert client.get(path, headers=headers).json()["merge_status"] == "unknown"
+    assert client.get(path, headers={"Authorization": f"Bearer {other}"}).status_code == 404
+    app_state.state["pr_reviews"]["Example/LM#42"] = {"auto_merge_blocked_reason": "CI is failing"}
+    response = client.get(path, headers=headers).json()
+    assert response["merge_status"] == "held"
+    assert response["merge_message"] == "CI is failing"
+    app_state.state["pr_reviews"]["Example/LM#42"] = {"merged": True}
+    assert client.get(path, headers=headers).json()["merge_status"] == "merged"
 
 
 @pytest.mark.skipif(not shutil.which("node"), reason="Node.js is unavailable")

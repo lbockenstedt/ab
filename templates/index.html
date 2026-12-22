@@ -2346,8 +2346,9 @@
 
                         <div class="space-y-3 mt-6 pt-4 border-t border-slate-200">
                             <h5 class="text-sm font-semibold text-slate-700">Code submission keys</h5>
-                            <p class="text-xs text-slate-500">Keys can submit only to selected managed repositories and only to dev. Private diff-only reviews are preliminary; isolated testing and publishing are not yet available.</p>
+                            <p class="text-xs text-slate-500">Treat these keys like GitHub write access. Automatic publication opens dev PRs without testing on AB; GitHub workflows may execute submitted code with repository permissions and access to configured secrets.</p>
                             <label class="text-xs text-slate-600"><input type="checkbox" id="submission-review-enabled"> Enable private preliminary reviews</label>
+                            <label class="text-xs text-slate-600" title="Merging additionally requires the existing auto-merge settings for this repository and dev; the additive-diff allowlist can hold code changes."><input type="checkbox" id="submission-publication-enabled"> Automatically open dev pull requests</label>
                             <input type="text" id="submission-key-name" placeholder="Key name" class="w-full p-2 text-sm rounded border border-slate-300">
                             <label for="submission-key-repos" class="text-xs text-slate-600">Allowed repositories (select one or more)</label>
                             <select id="submission-key-repos" multiple class="w-full p-2 text-sm rounded border border-slate-300"></select>
@@ -5795,10 +5796,12 @@
             });
             const refresh = async () => {
                 try {
-                    const [repos, keys, submissions, settings] = await Promise.all([
-                        call('repositories'), call('keys'), call('submissions'), call('review-settings')
+                    const [repos, keys, submissions, settings, publication] = await Promise.all([
+                        call('repositories'), call('keys'), call('submissions'), call('review-settings'),
+                        call('publication-settings')
                     ]);
                     el('review-enabled').checked = settings.enabled;
+                    el('publication-enabled').checked = publication.enabled;
                     const selected = new Set(Array.from(el('key-repos').selectedOptions, o => o.value));
                     el('key-repos').replaceChildren(...repos.map(repo => {
                         const option = new Option(repo, repo);
@@ -5833,16 +5836,21 @@
                             try {
                                 const detail = await call('submissions/' + encodeURIComponent(submission.id));
                                 el('patch').textContent = detail.patch || '(Patch removed.)';
-                                el('review').textContent = 'Intent: ' + detail.description + '\n\n' + (detail.review_message ||
+                                el('review').textContent = 'Intent: ' + detail.description +
+                                    '\nBranch: ' + (detail.publication_branch || '(not attempted)') +
+                                    '\nPR: ' + (detail.pr_url || '(not published)') +
+                                    '\nPublication: ' + (detail.publication_message || detail.status) + '\n\n' + (detail.review_message ||
                                     (detail.preliminary_reviews || []).map(review =>
                                         review.reviewer + ': ' + review.verdict + ' (' + review.confidence + ')\n' +
                                         review.critique).join('\n\n'));
                             } catch (error) { message(error.message); }
                         });
                         row.append(button);
-                        if (submission.status === 'quarantined') {
+                        if (['quarantined', 'publication_failed', 'publication_unknown'].includes(submission.status)) {
                             const reject = document.createElement('button');
-                            reject.type = 'button'; reject.textContent = 'Reject';
+                            const rejectLabel = submission.status === 'publication_unknown'
+                                ? 'Discard local patch (inspect GitHub first; branch or PR is not removed)' : 'Reject';
+                            reject.type = 'button'; reject.textContent = rejectLabel;
                             reject.className = 'text-red-600 font-bold';
                             reject.addEventListener('click', async () => {
                                 if (reject.disabled) return;
@@ -5858,7 +5866,7 @@
                                     showToast('Submission rejected and patch removed.', 'success');
                                 } catch (error) {
                                     reject.disabled = false;
-                                    reject.textContent = 'Reject';
+                                    reject.textContent = rejectLabel;
                                     message(error.message);
                                 }
                             });
@@ -5873,6 +5881,12 @@
                 try {
                     await post('review-settings', {enabled: el('review-enabled').checked});
                     message('Preliminary review setting saved.');
+                } catch (error) { message(error.message); await refresh(); }
+            });
+            el('publication-enabled').addEventListener('change', async () => {
+                try {
+                    await post('publication-settings', {enabled: el('publication-enabled').checked});
+                    message('Automatic publication setting saved.');
                 } catch (error) { message(error.message); await refresh(); }
             });
             el('key-create').addEventListener('click', async () => {
