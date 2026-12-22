@@ -1,0 +1,138 @@
+"""Request-lifecycle observations must not become admission or execution claims."""
+
+import pytest
+
+import main
+import mission_control
+import request_activity
+import worker_activity
+
+
+@pytest.fixture(autouse=True)
+def isolated_activity(monkeypatch):
+    """Keep process-local observations out of neighboring tests."""
+    monkeypatch.setattr(worker_activity, "_ROWS", {})
+    monkeypatch.setitem(main.state, "active_tasks", {})
+
+
+def test_provider_candidate_is_one_seat_not_two_and_free_cloud_is_cloud():
+    """Waiting and dispatch share one seat; free hosted inference is not local."""
+    observed = []
+
+    @request_activity.provider
+    def provider(*args, **kwargs):
+        """Capture the active provider request without exposing its inputs."""
+        observed.extend(worker_activity.snapshot())
+        return "ok"
+
+    @request_activity.candidate
+    def candidate(entry, messages, tools, stream, task_id, config):
+        """Exercise the same nesting as the production candidate/provider path."""
+        assert worker_activity.snapshot()[0]["state"] == "waiting"
+        return provider(entry["provider"], entry["model"], "secret", "https://private",
+                        messages, tools, stream, task_id, config), None
+
+    assert candidate({"provider": "openrouter", "model": "vendor/model:free"},
+                     [{"content": "private prompt"}], None, False, "o/r:1", {}) == ("ok", None)
+    assert len(observed) == 1
+    assert observed[0]["category"] == "cloud"
+    assert observed[0]["state"] == "requesting"
+    assert all(value not in repr(observed) for value in ("secret", "https://private", "private prompt"))
+    assert not worker_activity.snapshot()
+
+
+def test_timeout_does_not_assert_that_a_remote_worker_stopped():
+    """A returned timeout keeps unknown activity instead of reporting zero workers."""
+    @request_activity.provider
+    def provider(*args, **kwargs):
+        """Simulate a provider whose caller's wait expired."""
+        raise TimeoutError("private endpoint detail")
+
+    @request_activity.candidate
+    def candidate(entry, messages, tools, stream, task_id, config):
+        """The production candidate returns the failure after catching it."""
+        try:
+            provider("copilot", "model", "", "", [], None, False, task_id, config)
+        except TimeoutError as exc:
+            return None, exc
+
+    candidate({"provider": "copilot", "model": "model"}, [], None, False, "o/r:1", {})
+    result = worker_activity.summary(worker_activity.snapshot(), {"o/r:1"})
+    assert result["unknown"] == 1
+    assert result["executing"] == 0
+    assert "private endpoint" not in repr(result)
+
+
+def test_mixed_local_cloud_seats_and_worker_proof():
+    """A local executor and a cloud request are separate current observations."""
+    captured = []
+
+    @request_activity.pool
+    def pool(task, prompt=None, response_format=None, request_scope=None, *,
+             task_id=None, on_progress=None, chat=None):
+        """Supply worker-correlated proof without claiming token generation."""
+        on_progress({"state": "running", "worker_state": "executing",
+                     "worker_name": "GPU North", "model": "qwen"})
+        captured.append(worker_activity.snapshot())
+        return {"status": "SUCCESS", "text": "done"}
+
+    @request_activity.provider
+    def provider(*args, **kwargs):
+        """Keep a cloud request in flight while observing a local review seat."""
+        return pool("review_deep", "private", request_scope="pr-review:o/r#1:panel1")
+
+    provider("copilot", "frontier", "secret", "private", [], None, False,
+             "pr-review:o/r#1:panel2", {})
+    summary = worker_activity.summary(captured[0], mission_control._worker_owners("o/r#1"))
+    assert summary["requests"] == {"local": 1, "cloud": 1, "unknown": 0}
+    assert summary["executing"] == 1
+    assert any(row["worker_name"] == "GPU North" for row in summary["entries"])
+    assert not worker_activity.snapshot()
+
+
+def test_pool_unknown_and_legacy_running_remain_unproven():
+    """Unknown dispatch retains uncertainty and cannot become an executing worker."""
+    @request_activity.pool
+    def pool(task, prompt=None, response_format=None, request_scope=None, *,
+             task_id=None, on_progress=None, chat=None):
+        """A legacy reservation is not worker evidence."""
+        on_progress({"state": "running", "model": "unproven", "worker_name": "unproven"})
+        current = worker_activity.summary(worker_activity.snapshot(), {"o/r:1"})
+        assert current["executing"] == 0
+        assert all(not row.get("worker_name") for row in current["entries"])
+        return {"status": "ERROR", "code": "dispatch_outcome_unknown"}
+
+    pool("coding", task_id="o/r:1")
+    assert worker_activity.summary(worker_activity.snapshot(), {"o/r:1"})["unknown"] == 1
+
+
+def test_scan_owner_is_frozen_and_panels_match_only_the_exact_pr(monkeypatch):
+    """Moving a scan to its next subject cannot relabel a previous call."""
+    monkeypatch.setitem(main.state["active_tasks"], "PRReview", {"subject": "tenant/repo#11"})
+    captured = []
+
+    @request_activity.provider
+    def provider(*args, **kwargs):
+        """Change the scan subject while the original request remains observable."""
+        main.state["active_tasks"]["PRReview"]["subject"] = "tenant/repo#1"
+        captured.extend(worker_activity.snapshot())
+        return "done"
+
+    provider("copilot", "model", "", "", [], None, False, "PRReview", {})
+    assert captured[0]["owner"] == "tenant/repo#11"
+    assert not worker_activity.summary(captured, mission_control._worker_owners("tenant/repo#1"))["observed"]
+    assert not worker_activity.summary(captured, mission_control._worker_owners("other/repo#11"))["observed"]
+    assert worker_activity.summary(captured, mission_control._worker_owners("tenant/repo#11"))["observed"]
+
+
+def test_held_card_without_observations_is_unknown():
+    """Persisted holds are not stopped jobs or an inferred zero-worker count."""
+    now = mission_control.datetime.now()
+    card = mission_control.task_card(
+        "PRReview", {"subject": "o/r#1"}, {},
+        {"o/r#1": {"local_hold": {"id": "private-id"}}}, now, [])
+    assert card["activity"]["unknown"] >= 1
+    assert "private-id" not in repr(card["activity"])
+    rows = mission_control.flight_cards(
+        {}, {"o/r#1": {"local_hold": {"id": "private-id"}}}, now=now, activity_rows=[])
+    assert rows[0]["activity"]["unknown"] >= 1

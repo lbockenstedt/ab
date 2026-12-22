@@ -173,12 +173,17 @@ def test_lm_hub_request_opts_in_and_updates_mission_control_step(monkeypatch):
     assert sent[0][1]["notify_progress"] is True
     assert sent[0][3] == llm_client.LM_COMPLETE_TIMEOUT_S + 3600
     assert steps == [
-        ("PRReview", "Queued on LabManager LLM (coding, position 2/4)"),
-        ("PRReview", "Running on LabManager LLM (qwen3.6-coder)"),
+        ("PRReview", "Waiting on LabManager LLM (coding); see queue badge for fresh counts"),
+        ("PRReview", "Assigned on LabManager LLM (coding); execution unconfirmed"),
     ]
 
 
-def test_local_requests_keeps_receipt_key_stable_and_forwards_status_queue_progress(monkeypatch, tmp_path):
+@pytest.mark.parametrize("extra", [
+    {"queue_scope": "tenant", "queue_age_s": 32.5},
+    {"worker_state": "executing", "worker_name": "GPU North", "model": "qwen",
+     "worker_age_s": 48.0},
+])
+def test_local_requests_keeps_receipt_key_stable_and_forwards_status_queue_progress(monkeypatch, tmp_path, extra):
     """local_requests.complete adds notify_progress only on the wire and forwards status queue_state."""
     monkeypatch.setattr(local_requests, "PATH", str(tmp_path / "local_requests.json"))
     events = []
@@ -198,7 +203,9 @@ def test_local_requests_keeps_receipt_key_stable_and_forwards_status_queue_progr
                 return {"status": "ERROR", "code": "dispatch_outcome_unknown"}
             return {
                 "status": "ERROR", "code": "request_running", "request_state": "running",
-                "queue_state": "queued", "position": 1, "queued": 2, "waited_s": 10.0,
+                "queue_state": "running" if "worker_state" in extra else "queued",
+                "position": 1, "queued": 2, "waited_s": 10.0,
+                **extra,
             }
 
     hub = _Hub()
@@ -213,6 +220,8 @@ def test_local_requests_keeps_receipt_key_stable_and_forwards_status_queue_progr
     assert r2["code"] == "request_running"
     assert sent_wire[1][0]["operation"] == "status"
     assert events == [{
-        "state": "queued", "task": "coding", "request_id": sent_wire[0][0]["request_id"],
-        "position": 1, "queued": 2, "waited_s": 10.0,
+        "state": "running" if "worker_state" in extra else "queued",
+        "task": "coding", "request_id": sent_wire[0][0]["request_id"],
+        "queued": 2, "waited_s": 10.0,
+        **extra,
     }]

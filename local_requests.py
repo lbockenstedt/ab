@@ -204,7 +204,9 @@ def complete(client, payload, scope, timeout, *, on_progress=None, max_total_tim
                 "state": reply["queue_state"],
                 "task": row["task"],
                 "request_id": row["request_id"],
-                **{k: reply[k] for k in ("position", "queued", "waited_s") if k in reply},
+                **{k: reply[k] for k in ("queued", "waited_s", "queue_scope",
+                                        "worker_state", "worker_name", "model",
+                                        "worker_age_s", "queue_age_s") if k in reply},
             })
         return {"status": "ERROR", "code": "request_running"}
     if (state == "unknown" or inconclusive(reply)

@@ -14,6 +14,26 @@
     {% endfor %}
 </div>
 {%- endmacro %}
+{% macro worker_badges(activity) -%}
+{# Sanitized activity summary from mission_control (never raw telemetry). Request counts are current AB
+   provider/completion requests; worker-reported jobs are not proof of inference. Stale entries show no model, node or queue. #}
+{% set a = activity or {} %}
+{% set req = a.get('requests') or {} %}
+{% set entries = a.get('entries') or [] %}
+{% set executing = a.get('executing') or 0 %}
+{% set other = (a.get('unknown') or 0) > 0 or entries|rejectattr('state', 'equalto', 'executing')|list|length > 0 %}
+<div class="mt-2 flex flex-wrap items-center gap-1.5 text-xs">
+    {% for key, label in [('local', 'Local'), ('cloud', 'Cloud'), ('unknown', 'Unknown location')] %}{% set n = req.get(key) or 0 %}{% if n > 0 %}
+    <span class="px-2 py-0.5 rounded-full border bg-slate-50 text-slate-700 border-slate-200" title="Current AB provider/completion requests, which can be waiting or assigned; not executing workers, physical workers or inference">{{ label }} {{ n }} request{{ 's' if n != 1 }}</span>{% endif %}{% endfor %}
+    {% if executing > 0 %}<span class="px-2 py-0.5 rounded-full border bg-green-50 text-green-700 border-green-200" title="Worker-reported active jobs; not proof of inference; counts request executors, not physical nodes">{{ executing }} confirmed worker job{{ 's' if executing != 1 }}</span>{% endif %}
+    {% set unknown_title = "Absent, legacy or stale observations are not zero workers; request counts include selected and waiting seats" %}
+    {% if executing == 0 %}<span class="px-2 py-0.5 rounded-full border bg-slate-50 text-slate-500 border-slate-200" title="{{ unknown_title }}">Workers unknown</span>{% elif other %}<span class="px-2 py-0.5 rounded-full border bg-amber-50 text-amber-700 border-amber-200" title="{{ unknown_title }}">Other workers unknown</span>{% endif %}
+    {% for e in entries %}
+    <span class="px-2 py-0.5 rounded-full border bg-white text-slate-600 border-slate-300">{{ e.category }} {{ e.state }}{% if e.model and e.model != 'unknown' and e.state not in ('stale', 'unknown') %} · {{ e.model }}{% endif %}
+        · {{ 'Node ' ~ e.worker_name if e.state == 'executing' and e.worker_name else 'Node unknown' }}{% if e.state == 'queued' and e.queued is number and e.queue_scope == 'tenant' %} · {{ e.queued }} tenant pending{% elif e.state == 'queued' and e.queued is number and e.queue_scope == 'requester' %} · {{ e.queued }} requester pending{% endif %}</span>
+    {% endfor %}
+</div>
+{%- endmacro %}
 <div id="wk-body" data-count="{{ _run|length }}">
     {% if _run %}
     <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -28,8 +48,9 @@
             {% if c.desc %}<p class="text-sm text-slate-600 mt-1 truncate" title="{{ c.desc }}">{{ c.desc }}</p>{% endif %}
             {% if c.steps %}{{ stepper(c.steps) }}{% endif %}
             <p class="mt-3 text-sm"><span class="text-slate-500">Now:</span> <span class="text-slate-800">{{ c.now }}</span></p>
+            {{ worker_badges(c.get('activity')) }}
             <div class="mt-3 flex items-center gap-3 text-xs">
-                <span class="text-slate-500 truncate" title="Models used so far">{{ c.models }}</span>
+                <span class="text-slate-500 truncate" title="Models used so far; history, not current activity">{% if c.models %}Models used so far: {{ c.models }}{% endif %}</span>
                 {% if c.has_log %}<button type="button" data-wk-log="{{ c.id }}" class="ml-auto text-primary-text hover:underline"                 title="Show recorded model output beyond the Now line">Show log</button>{% endif %}
             </div>
             <pre class="wk-log hidden mt-2 text-xs bg-navy text-slate-100 rounded-md p-3 whitespace-pre-wrap max-h-64 overflow-y-auto"></pre>
@@ -53,7 +74,7 @@
                 {% if c.desc %}<div class="text-xs text-slate-600 truncate" title="{{ c.desc }}">{{ c.desc }}</div>{% endif %}
             </div>
             <div class="w-full sm:w-80 flex-none">{{ stepper(c.steps, True) }}</div>
-            <div class="min-w-0 flex-1 basis-64 text-sm"><span class="text-slate-500">Now:</span> {{ c.now }}{% if c['for'] %} <span class="text-xs text-slate-500 whitespace-nowrap">· for {{ c['for'] }}</span>{% endif %}</div>
+            <div class="min-w-0 flex-1 basis-64 text-sm"><span class="text-slate-500">Now:</span> {{ c.now }}{% if c['for'] %} <span class="text-xs text-slate-500 whitespace-nowrap">· for {{ c['for'] }}</span>{% endif %}{{ worker_badges(c.get('activity')) }}</div>
         </div>
         {% endfor %}
     </div>
