@@ -81,6 +81,7 @@ import feature_boundary
 import feature_allowlist
 import fix_failures
 import fix_update_guard
+import local_requests
 import pr_panel_receipts
 from branch_policy import DEFAULT_AUTO_PREFIXES, DEFAULT_PROTECTED, is_release_locked, parse_names
 from pr_actions import approve_pr, merge_pr
@@ -2406,7 +2407,8 @@ def _review_one(gh, repo, pr, config, force=False):
                 and any(s in ("dispatch_outcome_unknown", "local_unavailable")
                         for s in (_prior_review.get("panel_status"), _prior_review.get("panel2_status")))
                 # A tracked request that status reconciled to done is not "needs human attention".
-                and not (_receipt_rows and all("result" in row for row in _receipt_rows))):
+                # An unknown-outcome envelope is not a result (local_requests.settled).
+                and not (_receipt_rows and all(local_requests.settled(row) for row in _receipt_rows))):
             logger.warning("pr_review: %s PR #%s held: local review requires human attention",
                            repo.full_name, pr.number)
             return
@@ -2432,7 +2434,7 @@ def _review_one(gh, repo, pr, config, force=False):
                            and (_receipt_rows == []
                                 or (_retry_exhausted
                                     and _receipt_rows is not None
-                                    and all("result" in row for row in _receipt_rows))))
+                                    and all(local_requests.settled(row) for row in _receipt_rows))))
         if (not force) and existing and not _prior_queued and not already_current \
                 and ("<!-- head: %s -->" % head_sha) in (existing.body or ""):
             logger.info("pr_review: %s PR #%s re-reviewing — head unchanged but the PR "

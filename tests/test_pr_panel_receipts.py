@@ -1089,3 +1089,230 @@ def test_records_with_staged_panel_receipts_are_never_evicted(store, monkeypatch
     reviews["o/r#2"] = {"repo": REPO, "number": 2}
     _record(VERDICT)
     assert "o/r#1" in reviews and "o/r#2" not in reviews and KEY in reviews
+
+
+# ---- unknown-outcome envelopes are not results (ab#974: hub "done" + dispatch_outcome_unknown) ----
+
+#: The hub's own lost-response timeout, wrapped by its request journal as a finished request.
+WRAPPED_UNKNOWN = {"status": "ERROR", "code": "dispatch_outcome_unknown", "request_state": "done"}
+SUCCESS = {"status": "SUCCESS", "request_state": "done", "text": "ok"}
+
+
+class ByIdHub:
+    """Answers status per exact request ID (default ``unknown``); counts every dispatch."""
+
+    def __init__(self, default=None):
+        self.by_id = {}
+        self.default = default or {"request_state": "unknown"}
+        self.dispatches = 0
+        self.status_calls = 0
+
+    def request_sync(self, kind, payload, timeout=None, report_failure=None):
+        """Status answers come from ``by_id``; any dispatch is counted and succeeds."""
+        if payload.get("operation") == "status":
+            self.status_calls += 1
+            return dict(self.by_id.get(payload["request_id"], self.default))
+        self.dispatches += 1
+        return dict(SUCCESS)
+
+
+def _rid(n):
+    """A valid, ordered request ID."""
+    return f"1700000000-{n:032x}"
+
+
+def _put(scope, rid, payload=None, **extra):
+    """Write one journal row directly, keyed exactly as complete() keys it."""
+    import hashlib
+    import json as _json
+    payload = payload or {"task": "review", "prompt": rid}
+    key = hashlib.sha256(_json.dumps([str(scope), payload], sort_keys=True).encode()).hexdigest()
+    local_requests._change(lambda rows: rows.__setitem__(
+        key, {"scope": str(scope), "task": "review", "request_id": rid, **extra}))
+    return payload
+
+
+def test_wrapped_unknown_reply_is_never_cached_as_a_result_and_holds_without_replay(
+        store, journal, panel_review, monkeypatch):
+    """A fresh dispatch answered 'done' + dispatch_outcome_unknown stays unresolved and acknowledgeable."""
+    hub = FakeHub(reply=dict(WRAPPED_UNKNOWN))
+    panel_review(hub)
+    _use_hub(monkeypatch, hub)
+    pr = FakePR()
+    assert pp.run_panel(REPO, NUM, 1, pp.identity(pr, HEAD), _skeptical(pr)) == {
+        "status": "dispatch_outcome_unknown"}
+    rows = pp.pending_rows(REPO, NUM)
+    assert len(rows) == 1 and "result" not in rows[0]
+    assert not any(local_requests.settled(row) for row in rows)
+    # The hub keeps answering its wrapped unknown: that is unknown, not done.
+    assert pp.reconcile(REPO, NUM)[1] == "unknown"
+    assert pp.preflight(REPO, NUM, HEAD) is True
+    hold = _rec()["local_hold"]
+    assert hold["id"] == rows[0]["request_id"] and hold["panel"] == 1
+    # The same turn again (e.g. Reprocess) only queries status; it never re-dispatches.
+    assert pp.run_panel(REPO, NUM, 1, pp.identity(pr, HEAD), _skeptical(pr))["status"] == \
+        "dispatch_outcome_unknown"
+    assert hub.dispatches == 1 and "local_hold" in _rec()
+    # The existing operator acknowledgement now works, and only then is a fresh dispatch allowed.
+    assert pp.acknowledge_panel_hold(REPO, NUM, hold["id"]) is True
+    assert pp.pending_rows(REPO, NUM) == [] and "local_hold" not in _rec()
+    hub.reply = dict(SUCCESS)
+    assert pp.preflight(REPO, NUM, HEAD) is False
+    assert pp.run_panel(REPO, NUM, 1, pp.identity(pr, HEAD), _skeptical(pr)) == VERDICT
+    assert hub.dispatches == 2
+
+
+def test_legacy_cached_unknown_result_is_unresolved_held_and_never_replayed(store, journal, monkeypatch):
+    """A row an older build cached with an unknown envelope reads as unresolved, with its evidence kept."""
+    hub = ByIdHub(default=dict(WRAPPED_UNKNOWN))
+    _use_hub(monkeypatch, hub)
+    scope = pp.panel_scope(REPO, NUM, 1)
+    payload = _put(scope, _rid(1), result=dict(WRAPPED_UNKNOWN))
+    row = next(iter(local_requests.pending(scope).values()))
+    assert "result" not in row and row["inconclusive"]["code"] == "dispatch_outcome_unknown"
+    # Same payload: status only, never the cached envelope and never a new dispatch.
+    assert local_requests.complete(hub, payload, scope, 30) == {
+        "status": "ERROR", "code": "dispatch_outcome_unknown"}
+    # A different payload in the same scope is refused while the unknown row is unresolved.
+    assert local_requests.complete(hub, {"task": "review", "prompt": "new head"}, scope, 30)["code"] == \
+        "dispatch_outcome_unknown"
+    assert hub.dispatches == 0
+    assert pp.preflight(REPO, NUM, HEAD) is True and _rec()["local_hold"]["id"] == _rid(1)
+    # retire/consume never treat it as completed work.
+    local_requests.retire_completed(scope)
+    local_requests.consume(scope, [_rid(1)])
+    assert len(local_requests.pending(scope)) == 1
+
+
+def test_late_authoritative_completion_recovers_a_cached_unknown_without_dispatch(store, journal, monkeypatch):
+    """When status later proves a real result, the hold clears and that result is replayed, no inference."""
+    hub = ByIdHub(default=dict(WRAPPED_UNKNOWN))
+    _use_hub(monkeypatch, hub)
+    scope = pp.panel_scope(REPO, NUM, 1)
+    payload = _put(scope, _rid(1), result=dict(WRAPPED_UNKNOWN))
+    assert pp.preflight(REPO, NUM, HEAD) is True
+    hub.by_id[_rid(1)] = dict(SUCCESS)
+    assert pp.preflight(REPO, NUM, HEAD) is False and "local_hold" not in _rec()
+    assert local_requests.complete(hub, payload, scope, 30)["text"] == "ok"
+    assert hub.dispatches == 0
+
+
+def test_known_running_sibling_blocks_acknowledgement_and_is_never_discarded(store, journal, monkeypatch):
+    """Unknown + running in one scope reports running: the ack is refused and both rows stay."""
+    hub = ByIdHub()
+    _use_hub(monkeypatch, hub)
+    scope = pp.panel_scope(REPO, NUM, 1)
+    _put(scope, _rid(1), result=dict(WRAPPED_UNKNOWN))
+    _put(scope, _rid(2))
+    hub.by_id[_rid(2)] = {"request_state": "running"}
+    assert local_requests.reconcile(scope, hub) == "running"
+    # Running blocks preflight without a hold; a hold made earlier stays and refuses the ack.
+    assert pp.preflight(REPO, NUM, HEAD) is True and "local_hold" not in _rec()
+    hold = {"id": _rid(1), "scope": str(scope), "panel": 1, "head": HEAD, "at": "t",
+            "status": "dispatch_outcome_unknown"}
+    app_state.state["pr_reviews"][KEY] = {"repo": REPO, "number": NUM, "local_hold": dict(hold)}
+    with pytest.raises(ReviewPersistenceError, match="running"):
+        pp.acknowledge_panel_hold(REPO, NUM, _rid(1))
+    # An unreachable hub refuses too.
+    _use_hub(monkeypatch, None)
+    with pytest.raises(ReviewPersistenceError, match="unavailable"):
+        pp.acknowledge_panel_hold(REPO, NUM, _rid(1))
+    assert {r["request_id"] for r in local_requests.pending(scope).values()} == {_rid(1), _rid(2)}
+    assert _rec()["local_hold"] == hold and hub.dispatches == 0
+
+
+def test_acknowledgement_removes_only_the_marker_and_keeps_results_and_other_unknowns(
+        store, journal, monkeypatch):
+    """Mixed scope: the marker row goes; a confirmed result and another unknown row stay, nothing replays."""
+    hub = ByIdHub()
+    _use_hub(monkeypatch, hub)
+    scope = pp.panel_scope(REPO, NUM, 1)
+    _put(scope, _rid(1), result=dict(WRAPPED_UNKNOWN))
+    _put(scope, _rid(2))
+    done_payload = _put(scope, _rid(3), result=dict(SUCCESS))
+    assert pp.preflight(REPO, NUM, HEAD) is True
+    hold = _rec()["local_hold"]
+    assert hold["id"] == _rid(1)
+    # Exact marker ownership: another request's ID is not this hold.
+    assert pp.acknowledge_panel_hold(REPO, NUM, _rid(2)) is False
+    assert pp.acknowledge_panel_hold(REPO, NUM, _rid(1)) is True
+    left = {r["request_id"]: r for r in local_requests.pending(scope).values()}
+    assert set(left) == {_rid(2), _rid(3)} and local_requests.settled(left[_rid(3)])
+    # The other unknown row is held again before any dispatch; the confirmed result is reused.
+    assert pp.preflight(REPO, NUM, HEAD) is True and _rec()["local_hold"]["id"] == _rid(2)
+    assert local_requests.complete(hub, done_payload, scope, 30)["text"] == "ok"
+    assert hub.dispatches == 0
+
+
+def test_ack_save_failure_in_a_mixed_scope_retries_safely(store, journal, monkeypatch):
+    """The marker row is removed, the hold save fails; the retry clears only the hold, the sibling stays held."""
+    hub = ByIdHub()
+    _use_hub(monkeypatch, hub)
+    scope = pp.panel_scope(REPO, NUM, 1)
+    _put(scope, _rid(1))
+    _put(scope, _rid(2))
+    assert pp.preflight(REPO, NUM, HEAD) is True
+    store.fail = True
+    with pytest.raises(ReviewPersistenceError):
+        pp.acknowledge_panel_hold(REPO, NUM, _rid(1))
+    assert _rec()["local_hold"]["id"] == _rid(1)
+    store.fail = False
+    assert pp.acknowledge_panel_hold(REPO, NUM, _rid(1)) is True
+    assert [r["request_id"] for r in local_requests.pending(scope).values()] == [_rid(2)]
+    assert pp.preflight(REPO, NUM, HEAD) is True and _rec()["local_hold"]["id"] == _rid(2)
+    assert hub.dispatches == 0
+
+
+def test_cached_unknown_in_one_panel_never_touches_the_sibling_panel(store, journal, monkeypatch):
+    """Panel 2's confirmed result survives panel 1's acknowledgement and is reused without inference."""
+    hub = ByIdHub(default=dict(WRAPPED_UNKNOWN))
+    _use_hub(monkeypatch, hub)
+    _put(pp.panel_scope(REPO, NUM, 1), _rid(1), result=dict(WRAPPED_UNKNOWN))
+    p2 = _put(pp.panel_scope(REPO, NUM, 2), _rid(2), result=dict(SUCCESS))
+    assert pp.reconcile(REPO, NUM) == {1: "unknown", 2: "done"}
+    assert pp.preflight(REPO, NUM, HEAD) is True
+    assert pp.acknowledge_panel_hold(REPO, NUM, _rid(1)) is True
+    assert local_requests.complete(hub, p2, pp.panel_scope(REPO, NUM, 2), 30)["text"] == "ok"
+    assert hub.dispatches == 0
+
+
+def test_unreadable_journal_fails_closed_for_preflight_and_acknowledgement(store, journal, monkeypatch):
+    """A corrupt journal holds the PR and refuses acknowledgement; it is never read as empty or done."""
+    hub = ByIdHub()
+    _use_hub(monkeypatch, hub)
+    hold = {"id": _rid(1), "scope": "pr-review:o/r#7:panel1", "panel": 1, "head": HEAD, "at": "t",
+            "status": "dispatch_outcome_unknown"}
+    app_state.state["pr_reviews"][KEY] = {"repo": REPO, "number": NUM, "local_hold": dict(hold)}
+    with open(local_requests.PATH, "w", encoding="utf-8") as handle:
+        handle.write("{not json")
+    assert pp.preflight(REPO, NUM, HEAD) is True
+    assert pp.pending_rows(REPO, NUM) is None
+    with pytest.raises(ReviewPersistenceError):
+        pp.acknowledge_panel_hold(REPO, NUM, _rid(1))
+    assert _rec()["local_hold"] == hold and hub.dispatches == 0
+
+
+def test_fix_scope_unknown_envelope_is_not_done_and_never_replays(journal):
+    """A pr-fix / issue scope with a wrapped unknown stays unknown for status and is never re-sent."""
+    for scope in ("pr-fix:o/r#7", "o/r:12"):
+        hub = ByIdHub(default=dict(WRAPPED_UNKNOWN))
+        payload = _put(scope, _rid(len(scope)), result=dict(WRAPPED_UNKNOWN))
+        assert local_requests.reconcile(scope, hub) == "unknown"
+        assert local_requests.complete(hub, payload, scope, 30)["code"] == "dispatch_outcome_unknown"
+        assert hub.dispatches == 0 and len(local_requests.pending(scope)) == 1
+
+
+def test_review_one_does_not_count_an_unknown_cached_row_as_settled(harness, monkeypatch):
+    """Even past preflight, an unknown envelope row keeps the prior unknown status held: no dispatch."""
+    h, hub, pr, calls = harness
+    hub.lose = True
+    h.scan(pr)
+    assert hub.dispatches == 1 and _rec()["panel_status"] == "dispatch_outcome_unknown"
+    hub.lose = False
+    # Defence in depth: assume preflight let the scan through with the legacy cached envelope present.
+    rid = pp.pending_rows(REPO, NUM)[0]["request_id"]
+    local_requests._change(lambda rows: [r.update(result=dict(WRAPPED_UNKNOWN))
+                                         for r in rows.values() if r["request_id"] == rid])
+    monkeypatch.setattr(pp, "preflight", lambda *a, **k: False)
+    h.scan(pr)
+    assert hub.dispatches == 1 and len(calls) == 1
