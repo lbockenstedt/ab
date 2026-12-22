@@ -728,6 +728,8 @@ def submission_pr_snapshot(repo, number):
             return {"merge_status": "unknown"}
         if rec.get("merged") or rec.get("auto_merged"):
             return {"merge_status": "merged"}
+        if rec.get("denied"):
+            return {"merge_status": "denied"}
         if rec.get("closed"):
             return {"merge_status": "closed"}
         reason = rec.get("auto_merge_blocked_reason")

@@ -148,7 +148,7 @@ def test_dev_head_is_limited_to_the_keys_repository(client, monkeypatch):
 
 def test_submission_reports_own_last_observed_merge_state(client, monkeypatch):
     """Only the key owner can read the cached outcome of its own PR."""
-    import app_state
+    import main
 
     token = "absub_" + secrets.token_urlsafe(32)
     other = "absub_" + secrets.token_urlsafe(32)
@@ -166,16 +166,20 @@ def test_submission_reports_own_last_observed_merge_state(client, monkeypatch):
     claim = store.claim_publication()
     assert store.finish_publication(sid, claim["publication_attempt"], "published",
                                     pr_url="https://github.com/example/lm/pull/42")
-    monkeypatch.setitem(app_state.state, "pr_reviews", {})
+    monkeypatch.setitem(main.state, "pr_reviews", {})
     path = f"/v1/code-submissions/{sid}"
     assert client.get(path, headers=headers).json()["merge_status"] == "unknown"
     assert client.get(path, headers={"Authorization": f"Bearer {other}"}).status_code == 404
-    app_state.state["pr_reviews"]["Example/LM#42"] = {"auto_merge_blocked_reason": "CI is failing"}
+    main.state["pr_reviews"]["Example/LM#42"] = {"auto_merge_blocked_reason": "CI is failing"}
     response = client.get(path, headers=headers).json()
     assert response["merge_status"] == "held"
     assert response["merge_message"] == "CI is failing"
-    app_state.state["pr_reviews"]["Example/LM#42"] = {"merged": True}
+    main.state["pr_reviews"]["Example/LM#42"] = {"merged": True}
     assert client.get(path, headers=headers).json()["merge_status"] == "merged"
+    main.state["pr_reviews"]["Example/LM#42"] = {
+        "denied": True, "auto_merge_blocked_reason": "old hold"
+    }
+    assert client.get(path, headers=headers).json()["merge_status"] == "denied"
 
 
 @pytest.mark.skipif(not shutil.which("node"), reason="Node.js is unavailable")
