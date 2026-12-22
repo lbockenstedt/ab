@@ -398,6 +398,21 @@ def _scan_twice(record, label):
     ({"status": "triaged"}, 2),
     ({"status": "fixed"}, 0),
     ({"status": "awaiting_prod_verification"}, 0),
+    # A recorded fix PR is reconciled by the end-of-scan sweep before any re-dispatch.
+    ({"status": "pr_opened", "pr_url": PR_URL}, 0),
+    ({"status": "pending_verification", "pr_url": PR_URL}, 0),
+    ({"status": "closed", "status_before_close": "pr_opened", "pr_url": PR_URL}, 0),
+    ({"status": "closed", "status_before_close": "pending_verification", "pr_url": PR_URL}, 0),
+    # Missing/invalid PR, a closed issue record or a non-awaiting status keep prior behavior.
+    ({"status": "pr_opened"}, 2),
+    ({"status": "pr_opened", "pr_url": "https://example.com/not-a-pr"}, 2),
+    ({"status": "pr_opened", "pr_url": PR_URL, "issue_closed_at": "2026-01-01T00:00:00"}, 2),
+    ({"status": "closed", "status_before_close": "pr_opened", "pr_url": PR_URL,
+      "issue_closed_at": "2026-01-01T00:00:00"}, 2),
+    ({"status": "closed", "status_before_close": "triaged", "pr_url": PR_URL}, 2),
+    ({"status": "closed", "pr_url": PR_URL}, 2),
+    ({"status": "failed", "status_before_close": "pr_opened", "pr_url": PR_URL}, 2),
+    ({"status": "awaiting_human", "pr_url": PR_URL}, 0),
 ])
 def test_scanner_preserves_publication_and_human_holds_in_every_auto_fix_tier(record, expected, label):
     """Human/publication holds skip every tier; retries and triaged work stay eligible."""
@@ -418,3 +433,102 @@ def test_failed_issue_closure_does_not_dispatch_another_model_on_later_scans():
     case = _run_publication("direct", "close")
     assert case.result[0] is False and case.record["status"] == "pending_verification"
     assert _scan_twice(case.record, "bug") == ([], 0)
+
+
+def _real_scan(monkeypatch, record, pr_state, merged=False, on_get_pull=None):
+    """Run the real scan_repo_issues and close_merged_ai_fixes over an in-memory store.
+
+    Returns (store, dispatched, scan) where scan() runs one full scan cycle.
+    Only GitHub, storage and the model dispatch are fakes.
+    """
+    store = {"o/r:1": copy.deepcopy(record)}
+    dispatched = []
+    issue = N(state="open", pull_request=None, number=1, body="A real bug",
+              labels=[N(name="bug")])
+
+    def get_pull(number):
+        """Fake PR lookup; may simulate a decision made while the sweep runs."""
+        if on_get_pull:
+            on_get_pull(store)
+        return N(merged=merged, state=pr_state, html_url=PR_URL)
+
+    repo = N(owner=N(login="bot"), get_issues=lambda **kwargs: [issue],
+             get_issue=lambda number: issue, get_pull=get_pull)
+    gh = N(get_user=lambda: N(login="bot"), get_repo=lambda name: repo)
+    monkeypatch.setattr(workers, "load_processed", lambda: copy.deepcopy(store))
+    monkeypatch.setattr(workers, "update_processed", lambda mutator: mutator(store))
+    monkeypatch.setattr(workers, "requeue_stale_holds", lambda *args: [])
+    monkeypatch.setattr(workers, "sync_github_issue_state", lambda *args, **kwargs: None)
+    monkeypatch.setattr(workers, "close_shipped_features", lambda *args, **kwargs: None)
+    monkeypatch.setattr(workers, "update_task_state", Mock())
+    monkeypatch.setattr(workers, "_schedule_check", lambda config: {"allowed": True, "reason": "allowed"})
+    monkeypatch.setattr(workers, "_any_provider_available", lambda config: (True, 0))
+    monkeypatch.setattr(workers.main, "get_monitored_repos", lambda config: ["o/r"], raising=False)
+    monkeypatch.setattr(workers.main, "reclassify_ops_alerts", lambda *args: None, raising=False)
+    monkeypatch.setattr(workers.main, "_apply_closed_label", lambda *args: None, raising=False)
+    monkeypatch.setattr(workers.main, "process_single_issue",
+                        lambda *args, **kwargs: dispatched.append(args), raising=False)
+    config = {"monitored_labels": ["ANY"], "ghost_close_enabled": False,
+              "MAX_CONCURRENT_FIXES": 1}
+    processed = copy.deepcopy(store)
+
+    def scan():
+        """One full scan cycle over the shared in-memory store."""
+        workers.scan_repo_issues(gh, config, processed)
+
+    return store, dispatched, scan
+
+
+@pytest.mark.parametrize("record", [
+    {"status": "pr_opened", "pr_url": PR_URL, "timestamp": "2026-01-01T00:00:00"},
+    {"status": "pending_verification", "pr_url": PR_URL, "timestamp": "2026-01-01T00:00:00"},
+    {"status": "closed", "status_before_close": "pr_opened", "pr_url": PR_URL,
+     "timestamp": "2026-01-01T00:00:00"},
+    {"status": "closed", "status_before_close": "pending_verification", "pr_url": PR_URL,
+     "timestamp": "2026-01-01T00:00:00"},
+])
+def test_scan_holds_then_closed_unmerged_pr_enters_bounded_retry_without_dispatch(monkeypatch, record):
+    """Real scan + real sweep: no dispatch before reconciliation, then failed retry backoff holds."""
+    store, dispatched, scan = _real_scan(monkeypatch, record, "closed")
+    scan()
+    assert dispatched == []
+    assert store["o/r:1"]["status"] == "failed"
+    assert store["o/r:1"]["failure_kind"] == "pr_closed_unmerged"
+    scan()  # the failed record now waits out failed_retry_hours: still no dispatch
+    assert dispatched == []
+    assert store["o/r:1"]["status"] == "failed" and not store["o/r:1"].get("auto_retries")
+
+
+@pytest.mark.parametrize("status,before", [("pr_opened", None), ("closed", "pending_verification")])
+def test_scan_keeps_a_live_open_fix_pr_pending_without_dispatch(monkeypatch, status, before):
+    """An open PR is neither re-dispatched nor changed by the end-of-scan sweep."""
+    record = {"status": status, "pr_url": PR_URL, "timestamp": "2026-01-01T00:00:00"}
+    if before:
+        record["status_before_close"] = before
+    store, dispatched, scan = _real_scan(monkeypatch, record, "open")
+    scan()
+    scan()
+    assert dispatched == [] and store["o/r:1"]["status"] == status
+
+
+def test_scan_still_dispatches_records_without_a_valid_pr_reference(monkeypatch):
+    """Missing or invalid PR references keep the prior behavior (the fixer runs)."""
+    for pr_url in (None, "https://example.com/not-a-pr"):
+        record = {"status": "pr_opened", "timestamp": "2026-01-01T00:00:00"}
+        if pr_url:
+            record["pr_url"] = pr_url
+        _, dispatched, scan = _real_scan(monkeypatch, record, "closed")
+        scan()
+        assert len(dispatched) == 1
+
+
+def test_sweep_does_not_overwrite_a_newer_operator_decision_after_the_hold(monkeypatch):
+    """Race guard: a decision made while the sweep reads the PR keeps its compare-and-set."""
+    def operator_decides(store):
+        """Simulate an operator holding the record mid-sweep."""
+        store["o/r:1"]["status"] = "awaiting_human"
+
+    record = {"status": "pr_opened", "pr_url": PR_URL, "timestamp": "2026-01-01T00:00:00"}
+    store, dispatched, scan = _real_scan(monkeypatch, record, "closed", on_get_pull=operator_decides)
+    scan()
+    assert dispatched == [] and store["o/r:1"]["status"] == "awaiting_human"

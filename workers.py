@@ -1859,6 +1859,17 @@ def scan_repo_issues(gh_current, config, processed):
                                 continue
                             elif status == "pending_verification" and processed[issue_id].get("commit"):
                                 continue
+                            else:
+                                # Hold a record whose fix PR is still awaiting reconciliation.
+                                # close_merged_ai_fixes runs at the end of this scan and handles
+                                # open, merged and closed-unmerged PRs; dispatching first would
+                                # duplicate the fix or bypass the bounded retry. A state-sync
+                                # closed record counts by its status_before_close.
+                                _rec = processed[issue_id]
+                                _eff = _rec.get("status_before_close") if status == "closed" else status
+                                if (_eff in _AI_FIX_PR_AWAITING and not _rec.get("issue_closed_at")
+                                        and _PR_URL_RE.search(str(_rec.get("pr_url") or ""))):
+                                    continue
                             if status == "awaiting_local":
                                 pass
                             # For awaiting_review, we let it proceed to check the 1-hour timer in process_single_issue
