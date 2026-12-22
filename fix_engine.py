@@ -1483,6 +1483,11 @@ def run_sandboxed_command(command, cwd, network=True, timeout=SANDBOX_TEST_TIMEO
 
     try:
         if os.geteuid() != 0:
+            if not network:
+                msg = (f"{_SANDBOX_UNAVAILABLE_MARKER}: the Docker helper cannot disable "
+                       "network access; refusing to run the command")
+                logger.error(msg)
+                return MockResult("", msg, SANDBOX_UNAVAILABLE_RC)
             # Non-root (svc_bg): docker socket needs root, so delegate to the
             # root helper. The helper validates cwd is under /opt/ab and
             # runs `docker run` as root; it exits with the docker rc and passes
@@ -6924,7 +6929,7 @@ def _qa_service_verify(repo_name, config, timeout=120):
         return None, f"QA service error: {e}"
 
 
-def verify_fix(repo_path, repo_name, config):
+def verify_fix(repo_path, repo_name, config, network=True):
     """Run the tests for a fixed repo: the QA service or per-repo command when
     the operator configured one, else the fleet smoke test when the repo has a
     CI workflow, else detected local tests.
@@ -6932,13 +6937,17 @@ def verify_fix(repo_path, repo_name, config):
     """
     logger.info(f"Verifying fix in {repo_path}...")
 
+    # External QA bypasses this sandbox and cannot prove network isolation.
+    if not network and (config.get("QA_API_URL") or os.getenv("QA_REPO")):
+        return False, f"{VERIFICATION_INFRA_PREFIX} external QA is unavailable for isolated verification"
+
     # Priority 1: the fleet smoke test -- the checks and tests CI runs, read
     # from the repo's own ci.yml (see SMOKE_HELPERS_DIRNAME). A QA service or
     # per-repo command set in Settings is an explicit choice and wins.
     operator_set = config.get("QA_API_URL") or config.get("repo_tests", {}).get(repo_name)
     if _smoke_available(repo_path) and not operator_set:
         logger.info(f"Running the fleet smoke test for {repo_name}")
-        result = run_sandboxed_command(_smoke_command(), repo_path)
+        result = run_sandboxed_command(_smoke_command(), repo_path, network=network)
         if _sandbox_infra_failure(result):
             logger.error(f"Cannot verify (sandbox failure): {result.stderr}")
             return False, f"{VERIFICATION_INFRA_PREFIX} {result.stderr}"
@@ -6991,7 +7000,7 @@ def verify_fix(repo_path, repo_name, config):
             # Run the QA command in the sandbox; a sandbox failure is reported separately.
             logger.info(f"Executing QA command: {test_cmd}")
             full_cmd = f"{test_cmd} {repo_path}" if " " not in test_cmd else test_cmd
-            result = run_sandboxed_command(full_cmd, qa_path)
+            result = run_sandboxed_command(full_cmd, qa_path, network=network)
             if _sandbox_infra_failure(result):
                 logger.error(f"Cannot verify (sandbox failure): {result.stderr}")
                 return False, f"{VERIFICATION_INFRA_PREFIX} {result.stderr}"
@@ -7017,7 +7026,7 @@ def verify_fix(repo_path, repo_name, config):
             # Run the tests in the sandbox, excluding spoke core tests where needed.
             test_cmd = _exclude_spoke_core_from_pytest(test_cmd, repo_path)
             logger.info(f"Executing test command: {test_cmd}")
-            result = run_sandboxed_command(test_cmd, repo_path)
+            result = run_sandboxed_command(test_cmd, repo_path, network=network)
             if _sandbox_infra_failure(result):
                 logger.error(f"Cannot verify (sandbox failure): {result.stderr}")
                 return False, f"{VERIFICATION_INFRA_PREFIX} {result.stderr}"
@@ -7029,7 +7038,7 @@ def verify_fix(repo_path, repo_name, config):
                 logger.error(f"Tests failed: {_test_failure_headline(error_msg)}\n{error_msg}")
                 return False, error_msg
     # Per-repo command from settings: run it in the sandbox and report the result.
-    result = run_sandboxed_command(test_cmd, repo_path)
+    result = run_sandboxed_command(test_cmd, repo_path, network=network)
     if _sandbox_infra_failure(result):
         logger.error(f"Cannot verify (sandbox failure): {result.stderr}")
         return False, f"{VERIFICATION_INFRA_PREFIX} {result.stderr}"
