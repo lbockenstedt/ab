@@ -3127,7 +3127,8 @@ def _run_reviewer_turn(prompt, system_prompt, reviewer_candidate, task_id, repo,
                     files_fetched += 1
                     out = _fetch_repo_file_for_review(
                         repo, head_sha, fetch_key[0],
-                        checkout_path=repo_checkout_path, pattern=fetch_key[1])
+                        checkout_path=repo_checkout_path,
+                        pattern=(str(args["pattern"]) if args.get("pattern") else None))
                     if "content" in out:
                         last_key, last_ok, fail_streak = fetch_key, True, 0
                     else:
