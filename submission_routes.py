@@ -124,6 +124,24 @@ async def set_review_settings(request: Request):
     return {"enabled": body["enabled"]}
 
 
+@router.get("/api/code-submission/publication-settings")
+def get_publication_settings(request: Request):
+    """Return whether automatic PR publication is enabled."""
+    _require_admin(request)
+    return {"enabled": _store().publication_enabled()}
+
+
+@router.post("/api/code-submission/publication-settings")
+async def set_publication_settings(request: Request):
+    """Enable or disable automatic PR publication."""
+    _require_admin(request)
+    body = await _json_body(request, 1024)
+    if not isinstance(body.get("enabled"), bool):
+        raise HTTPException(400, "A boolean enabled value is required")
+    await run_in_threadpool(_store().set_publication_enabled, body["enabled"], request.state.user)
+    return {"enabled": body["enabled"]}
+
+
 @router.post("/api/code-submission/keys", status_code=201)
 async def create_key(request: Request):
     """Register a caller-generated key without returning it."""
@@ -236,13 +254,41 @@ async def submit(request: Request):
     return {"id": submission_id, "status": status, "created": created}
 
 
+@router.get("/v1/code-submissions/dev-head")
+async def submission_dev_head(request: Request, repository: str):
+    """Expose the current dev SHA only for a key's managed repository."""
+    token = _credential(request)
+    store = _store()
+    if not await run_in_threadpool(store.authenticate, token):
+        raise HTTPException(401, "Invalid submission key")
+    resolved = await run_in_threadpool(_managed_repo, repository)
+    if not resolved:
+        raise HTTPException(403, "Repository is not managed by AppBuilder")
+    try:
+        await run_in_threadpool(store.permits_repository, token, resolved)
+    except PermissionError:
+        raise HTTPException(403, "Key does not permit this repository")
+    head = await run_in_threadpool(_dev_head, resolved)
+    return JSONResponse({"repository": resolved, "base": "dev", "base_sha": head},
+                        headers={"Cache-Control": "no-store"})
+
+
 @router.get("/v1/code-submissions/{submission_id}")
 def status(submission_id: str, request: Request):
-    """Return a submitter's own quarantine status."""
+    """Return the caller's submission and last observed PR merge state."""
     try:
         result = _store().status(_credential(request), submission_id)
     except PermissionError:
         raise HTTPException(401, "Invalid submission key")
     if result is None:
         raise HTTPException(404, "Submission not found")
+    if result.get("status") == "published":
+        from app_state import submission_pr_snapshot
+        prefix = "https://github.com/" + result["repository"] + "/pull/"
+        url = result.get("pr_url") or ""
+        number = url[len(prefix):] if url.lower().startswith(prefix.lower()) else ""
+        if re.fullmatch(r"[1-9][0-9]*", number):
+            result.update(submission_pr_snapshot(result["repository"], number))
+        else:
+            result["merge_status"] = "unknown"
     return JSONResponse(result, headers={"Cache-Control": "no-store"})
