@@ -682,11 +682,13 @@ def promotion_lanes(repos, pr_reviews, now=None):
 
 
 def build(processed, pr_reviews, active_tasks=None, now=None, ci_seen=None, next_poll_at=None,
-          max_attempts=3, repos=None):
+          max_attempts=3, repos=None, worker_activity_enabled=True):
     """The dashboard summary: {"kpis", "working", "flight", "attention", "in_flight", "outcomes", "lanes"}.
 
     "working" are the running tasks' cards and "flight" the waiting in-flight
-    cards (Working on now); "in_flight" is the plain list the JSON API has always returned."""
+    cards (Working on now); "in_flight" is the plain list the JSON API has always returned.
+    With worker_activity_enabled False (the dashboard_mission_control knob) no activity is
+    read and the cards carry no "activity", but their Now, steps and hold state are unchanged."""
     now = now or datetime.now()
     attention, in_flight, outcomes = [], [], []
     fixed_recent = fixed_prev = failed_recent = auto_merged_recent = 0
@@ -783,12 +785,17 @@ def build(processed, pr_reviews, active_tasks=None, now=None, ci_seen=None, next
         item.pop("_t", None)
 
     # The tasks running right now (Working on now), oldest first, then everything else in flight.
-    activity_rows = worker_activity.snapshot()
+    # With the knob off, no snapshot is read and the cards are built with no activity rows.
+    activity_rows = worker_activity.snapshot() if worker_activity_enabled else []
     working = [task_card(tid, task, processed, pr_reviews, now, activity_rows)
                for tid, task in (active_tasks or {}).items()]
     working.sort(key=lambda t: str(t["started"] or ""))
     flight = flight_cards(processed, pr_reviews, active_tasks, ci_seen, next_poll_at,
                           max_attempts, now, activity_rows)
+    if not worker_activity_enabled:
+        # Drop the activity only; the Now, steps and hold state on each card stay as built.
+        for card in working + flight:
+            card.pop("activity", None)
 
     # Running, in flight and needs you are disjoint: flight_cards already drops
     # running items; a running task on an item that needs you is counted there,
@@ -820,4 +827,5 @@ def build(processed, pr_reviews, active_tasks=None, now=None, ci_seen=None, next
         "in_flight": in_flight,
         "outcomes": outcomes[:OUTCOMES_MAX],
         "lanes": promotion_lanes(repos, pr_reviews, now),
+        "worker_activity_enabled": bool(worker_activity_enabled),
     }

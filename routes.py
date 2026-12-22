@@ -1358,7 +1358,8 @@ def _mission(config=None):
     return mission_control.build(
         state["processed"], state.get("pr_reviews"), state["active_tasks"], ci_seen=ci_seen,
         next_poll_at=None if state.get("paused") else state.get("next_poll_at"),
-        max_attempts=int(config.get("pr_auto_remediate_max_attempts", 3) or 3), repos=repos)
+        max_attempts=int(config.get("pr_auto_remediate_max_attempts", 3) or 3), repos=repos,
+        worker_activity_enabled=config.get("dashboard_mission_control", True))
 
 
 # /history: the All activity table (every issue and PR, with filters and actions).

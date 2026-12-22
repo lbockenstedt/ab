@@ -48,7 +48,7 @@
             {% if c.desc %}<p class="text-sm text-slate-600 mt-1 truncate" title="{{ c.desc }}">{{ c.desc }}</p>{% endif %}
             {% if c.steps %}{{ stepper(c.steps) }}{% endif %}
             <p class="mt-3 text-sm"><span class="text-slate-500">Now:</span> <span class="text-slate-800">{{ c.now }}</span></p>
-            {{ worker_badges(c.get('activity')) }}
+            {% if (working or {}).get('worker_activity_enabled', True) %}{{ worker_badges(c.get('activity')) }}{% endif %}
             <div class="mt-3 flex items-center gap-3 text-xs">
                 <span class="text-slate-500 truncate" title="Models used so far; history, not current activity">{% if c.models %}Models used so far: {{ c.models }}{% endif %}</span>
                 {% if c.has_log %}<button type="button" data-wk-log="{{ c.id }}" class="ml-auto text-primary-text hover:underline"                 title="Show recorded model output beyond the Now line">Show log</button>{% endif %}
@@ -74,7 +74,7 @@
                 {% if c.desc %}<div class="text-xs text-slate-600 truncate" title="{{ c.desc }}">{{ c.desc }}</div>{% endif %}
             </div>
             <div class="w-full sm:w-80 flex-none">{{ stepper(c.steps, True) }}</div>
-            <div class="min-w-0 flex-1 basis-64 text-sm"><span class="text-slate-500">Now:</span> {{ c.now }}{% if c['for'] %} <span class="text-xs text-slate-500 whitespace-nowrap">· for {{ c['for'] }}</span>{% endif %}{{ worker_badges(c.get('activity')) }}</div>
+            <div class="min-w-0 flex-1 basis-64 text-sm"><span class="text-slate-500">Now:</span> {{ c.now }}{% if c['for'] %} <span class="text-xs text-slate-500 whitespace-nowrap">· for {{ c['for'] }}</span>{% endif %}{% if (working or {}).get('worker_activity_enabled', True) %}{{ worker_badges(c.get('activity')) }}{% endif %}</div>
         </div>
         {% endfor %}
     </div>

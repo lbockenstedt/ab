@@ -3719,9 +3719,9 @@ def _lm_hub_request(task, prompt=None, response_format=None, request_scope=None,
         if callable(on_progress):
             on_progress(info)
         if state == "queued":
-            step = f"Waiting on LabManager LLM ({task}); see queue badge for fresh counts"
+            step = f"Waiting on LabManager LLM ({task}); queue rank unconfirmed"
         elif state == "running":
-            step = (f"Worker reported an active job on LabManager LLM ({task}); see worker badge for freshness"
+            step = (f"Worker reported an active job on LabManager LLM ({task})"
                     if info.get("worker_state") == "executing"
                     else f"Assigned on LabManager LLM ({task}); execution unconfirmed")
         else:

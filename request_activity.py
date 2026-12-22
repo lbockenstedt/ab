@@ -4,6 +4,7 @@ from functools import wraps
 
 import requests
 
+import config_store
 import model_registry
 import worker_activity
 
@@ -29,13 +30,23 @@ def _category(provider):
     return "cloud" if provider in _CLOUD else "unknown"
 
 
+def _enabled(config=None):
+    """Return the dashboard_mission_control knob (default on), the switch for all observation.
+
+    Reads the config from disk only when the caller passes none (the pool wrapper has no config)."""
+    if config is None:
+        config = config_store.load_config()
+    return config.get("dashboard_mission_control", True)
+
+
 def candidate(function):
     """Track each selected seat while its per-model lock or provider call waits."""
     @wraps(function)
     def observed(candidate, messages, tools, effective_stream, task_id, config, **kwargs):
         """Retain one seat identity across the underlying provider attempt."""
         provider, model = candidate["provider"], candidate["model"]
-        if provider == "lm_pool":
+        # With the dashboard knob off, call the original without allocating any observation row.
+        if provider == "lm_pool" or not _enabled(config):
             return function(candidate, messages, tools, effective_stream, task_id, config, **kwargs)
         token = worker_activity.begin(_owner(task_id), provider, model, state="waiting",
                                       category=_category(provider))
@@ -61,7 +72,7 @@ def provider(function):
     def observed(provider, model, api_key, base_url, messages, tools, effective_stream,
                  task_id, config, **kwargs):
         """Never put endpoint URLs, credentials or message contents into telemetry."""
-        if provider == "lm_pool":
+        if provider == "lm_pool" or not _enabled(config):
             return function(provider, model, api_key, base_url, messages, tools,
                             effective_stream, task_id, config, **kwargs)
         # Preserve the selected seat across lock waiting and the provider call.
@@ -90,6 +101,10 @@ def pool(function):
     def observed(task, prompt=None, response_format=None, request_scope=None, *,
                  task_id=None, on_progress=None, chat=None):
         """Legacy running means assigned; only new worker proof means executing."""
+        # The pool wrapper has no config argument, so read the knob here; off means no row and no callback wrap.
+        if not _enabled():
+            return function(task, prompt, response_format, request_scope, task_id=task_id,
+                            on_progress=on_progress, chat=chat)
         # Bind each proof to this call's frozen owner, not a mutable scan subject.
         token = worker_activity.begin(_owner(task_id or request_scope), "lm_pool",
                                       category="local")

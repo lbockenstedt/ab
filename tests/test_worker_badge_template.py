@@ -266,3 +266,32 @@ def test_empty_model_history_renders_no_history_label():
     """An empty history renders no Models used so far label."""
     html = _render(running=[_card("r1", models="")])
     assert "Models used so far:" not in html
+
+
+def test_disabled_aggregate_hides_badges_but_keeps_now_and_history():
+    """With worker_activity_enabled False, no badges render; Now, steps and model history stay."""
+    activity = _activity(requests={"local": 1, "cloud": 0, "unknown": 0}, executing=1,
+                         entries=[_entry()])
+    template = ENV.get_template("_working.html")
+    html = template.render(working={
+        "working": [_card("r1", activity=activity, models="qwen-coder")],
+        "flight": [_card("f1", activity=activity)],
+        "worker_activity_enabled": False,
+    })
+    assert "Running the fix" in html
+    assert "Models used so far: qwen-coder" in html
+    assert 'data-id="f1"' in html
+    assert "wk-steps" in html
+    assert "confirmed worker" not in html
+    assert "provider/completion requests" not in html
+    assert "Workers unknown" not in html
+    assert "Node worker-a" not in html
+
+
+def test_enabled_aggregate_shows_badges():
+    """The default and an explicit True both keep the worker badges."""
+    activity = _activity(executing=1, entries=[_entry()])
+    template = ENV.get_template("_working.html")
+    html = template.render(working={"working": [_card("r1", activity=activity)], "flight": [],
+                                    "worker_activity_enabled": True})
+    assert "1 confirmed worker job<" in html

@@ -173,7 +173,7 @@ def test_lm_hub_request_opts_in_and_updates_mission_control_step(monkeypatch):
     assert sent[0][1]["notify_progress"] is True
     assert sent[0][3] == llm_client.LM_COMPLETE_TIMEOUT_S + 3600
     assert steps == [
-        ("PRReview", "Waiting on LabManager LLM (coding); see queue badge for fresh counts"),
+        ("PRReview", "Waiting on LabManager LLM (coding); queue rank unconfirmed"),
         ("PRReview", "Assigned on LabManager LLM (coding); execution unconfirmed"),
     ]
 

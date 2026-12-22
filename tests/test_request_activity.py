@@ -13,6 +13,7 @@ def isolated_activity(monkeypatch):
     """Keep process-local observations out of neighboring tests."""
     monkeypatch.setattr(worker_activity, "_ROWS", {})
     monkeypatch.setitem(main.state, "active_tasks", {})
+    monkeypatch.setattr(request_activity.config_store, "load_config", dict)
 
 
 def test_provider_candidate_is_one_seat_not_two_and_free_cloud_is_cloud():
@@ -136,3 +137,112 @@ def test_held_card_without_observations_is_unknown():
     rows = mission_control.flight_cards(
         {}, {"o/r#1": {"local_hold": {"id": "private-id"}}}, now=now, activity_rows=[])
     assert rows[0]["activity"]["unknown"] >= 1
+
+
+def _no_rows(*args, **kwargs):
+    """Fail the test if a disabled observation still reads or allocates activity state."""
+    raise AssertionError("activity observed while dashboard_mission_control is off")
+
+
+def test_disabled_knob_candidate_and_provider_run_original_without_rows(monkeypatch):
+    """With the knob off, candidate and provider forward unchanged and allocate no row."""
+    monkeypatch.setattr(worker_activity, "begin", _no_rows)
+    seen = []
+
+    @request_activity.provider
+    def provider(*args, **kwargs):
+        """Record exactly what the original provider received."""
+        seen.append((args, kwargs))
+        return "ok"
+
+    @request_activity.candidate
+    def candidate(entry, messages, tools, stream, task_id, config):
+        """Forward to the provider the way the production candidate does."""
+        return provider(entry["provider"], entry["model"], "secret", "https://private",
+                        messages, tools, stream, task_id, config, extra=1), None
+
+    off = {"dashboard_mission_control": False}
+    assert candidate({"provider": "openrouter", "model": "m"}, [], None, False, "o/r:1", off) == ("ok", None)
+    assert seen == [(("openrouter", "m", "secret", "https://private", [], None, False, "o/r:1", off),
+                     {"extra": 1})]
+    assert not worker_activity.snapshot()
+
+
+def test_disabled_knob_pool_forwards_progress_and_completion_without_rows(monkeypatch):
+    """Pool has no config argument, so it reads the knob itself and passes callbacks through unchanged."""
+    monkeypatch.setattr(worker_activity, "begin", _no_rows)
+    monkeypatch.setattr(request_activity.config_store, "load_config",
+                        lambda: {"dashboard_mission_control": False})
+    received, progress_seen = [], []
+
+    def callback(info):
+        """Record the exact progress payload the caller sent."""
+        progress_seen.append(info)
+
+    @request_activity.pool
+    def pool(task, prompt=None, response_format=None, request_scope=None, *,
+             task_id=None, on_progress=None, chat=None):
+        """Report progress through the caller's own callback, then complete."""
+        received.append((task, prompt, response_format, request_scope, task_id, chat, on_progress))
+        on_progress({"state": "running", "worker_state": "executing", "worker_name": "GPU"})
+        return {"status": "SUCCESS", "text": "done"}
+
+    reply = pool("coding", "private", "json", "scope", task_id="o/r:1", on_progress=callback, chat="c")
+    assert reply == {"status": "SUCCESS", "text": "done"}
+    assert received == [("coding", "private", "json", "scope", "o/r:1", "c", callback)]
+    assert progress_seen == [{"state": "running", "worker_state": "executing", "worker_name": "GPU"}]
+    assert not worker_activity.snapshot()
+
+
+def test_knob_defaults_to_enabled_when_unset(monkeypatch):
+    """A config without the knob keeps observation on, for both an explicit and a loaded config."""
+    monkeypatch.setattr(request_activity.config_store, "load_config", dict)
+    assert request_activity._enabled() is True
+    assert request_activity._enabled({}) is True
+    rows = []
+
+    @request_activity.provider
+    def provider(*args, **kwargs):
+        """Capture the one row a default-on provider call allocates."""
+        rows.extend(worker_activity.snapshot())
+        return "ok"
+
+    provider("copilot", "model", "", "", [], None, False, "o/r:1", {})
+    assert rows[0]["owner"] == "o/r:1"
+
+
+def test_disabled_build_keeps_cards_but_omits_activity(monkeypatch):
+    """With the knob off, build reads no activity; cards keep Now, steps and timing, minus activity."""
+    # Rows are stamped with the real clock, so the build must use it too or they read as stale.
+    now = mission_control.datetime.now()
+    worker_activity.begin("o/r:1", "ollama", "qwen", category="local")
+    worker_activity.begin("o/r:2", "ollama", "qwen", category="local")
+    processed = {"o/r:2": {"status": "processing"}}
+    active = {"o/r:1": {"name": "Bug fix"}}
+    on = mission_control.build(processed, {}, active, now=now)
+    assert on["worker_activity_enabled"] is True
+    assert on["working"][0]["activity"]["requests"]["local"] == 1
+    assert on["flight"][0]["activity"]["observed"] is True
+
+    monkeypatch.setattr(worker_activity, "snapshot", _no_rows)
+    off = mission_control.build(processed, {}, active, now=now, worker_activity_enabled=False)
+    assert off["worker_activity_enabled"] is False
+    assert off["working"] and off["flight"]
+    assert all("activity" not in card for card in off["working"] + off["flight"])
+    strip = lambda cards: [{k: v for k, v in card.items() if k != "activity"} for card in cards]
+    assert strip(off["working"]) == strip(on["working"])
+    assert strip(off["flight"]) == strip(on["flight"])
+
+
+def test_mission_route_passes_the_saved_knob_to_build(monkeypatch):
+    """routes._mission forwards dashboard_mission_control to mission_control.build as the activity gate."""
+    import github_ops
+    import routes
+    seen = []
+    monkeypatch.setattr(mission_control, "build", lambda *args, **kwargs: seen.append(kwargs) or {})
+    monkeypatch.setattr(github_ops, "get_monitored_repos", lambda config: [])
+    monkeypatch.setitem(routes.state, "processed", {})
+    monkeypatch.setitem(routes.state, "active_tasks", {})
+    routes._mission({"dashboard_mission_control": False})
+    routes._mission({})
+    assert [kwargs["worker_activity_enabled"] for kwargs in seen] == [False, True]
