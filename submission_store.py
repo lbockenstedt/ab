@@ -18,6 +18,7 @@ _MAX_PATCH = 1_000_000
 _MAX_PENDING = 100
 _MAX_PENDING_PER_KEY = 10
 _MAX_PENDING_BYTES = 10_000_000
+_ACTIVE_STATUSES = frozenset(("quarantined", "publishing", "publication_unknown", "publication_failed"))
 _LOCK = threading.RLock()
 
 
@@ -141,6 +142,11 @@ class SubmissionStore:
         with self._locked():
             return self._authenticate(self._read_keys(), token) is not None
 
+    def permits_repository(self, token, repository):
+        """Check a valid key's repository scope without reading submitted patches."""
+        with self._locked():
+            return self._authorized(token, repository)
+
     def review_enabled(self):
         """Return the explicit preliminary-review switch, disabled by default."""
         with self._locked():
@@ -155,6 +161,22 @@ class SubmissionStore:
             data["review_enabled"] = enabled
             data["review_setting_by"] = actor
             data["review_setting_at"] = int(time.time())
+            self._write(self.key_path, data)
+
+    def publication_enabled(self):
+        """Return the explicit automatic-publication switch, disabled by default."""
+        with self._locked():
+            return self._read_keys().get("publication_enabled") is True
+
+    def set_publication_enabled(self, enabled, actor):
+        """Save the administrator's automatic-publication switch."""
+        if not isinstance(enabled, bool):
+            raise TypeError("publication setting must be boolean")
+        with self._locked():
+            data = self._read_keys()
+            data["publication_enabled"] = enabled
+            data["publication_setting_by"] = actor
+            data["publication_setting_at"] = int(time.time())
             self._write(self.key_path, data)
 
     @staticmethod
@@ -227,13 +249,13 @@ class SubmissionStore:
             if existing:
                 return existing
             # Bound outstanding work independently by count, key, and bytes.
-            if sum(s.get("status") == "quarantined" for s in data["submissions"].values()) >= _MAX_PENDING:
+            if sum(s.get("status") in _ACTIVE_STATUSES for s in data["submissions"].values()) >= _MAX_PENDING:
                 raise OverflowError("submission queue is full")
-            if sum(s.get("status") == "quarantined" and s.get("key_id") == key_id
+            if sum(s.get("status") in _ACTIVE_STATUSES and s.get("key_id") == key_id
                    for s in data["submissions"].values()) >= _MAX_PENDING_PER_KEY:
                 raise OverflowError("submission key queue is full")
             pending_bytes = sum(len(s.get("patch", "").encode()) for s in data["submissions"].values()
-                                if s.get("status") == "quarantined")
+                                if s.get("status") in _ACTIVE_STATUSES)
             if pending_bytes + len(patch.encode()) > _MAX_PENDING_BYTES:
                 raise OverflowError("submission queue storage is full")
             submission_id = uuid.uuid4().hex
@@ -258,7 +280,7 @@ class SubmissionStore:
             if not record or record.get("key_id") != key_id:
                 return None
             visible = ("id", "repository", "base", "base_sha", "title", "status", "created_at",
-                       "patch_sha256", "review_status", "review_message")
+                       "patch_sha256", "review_status", "review_message", "publication_message", "pr_url")
             return {key: record[key] for key in visible if key in record}
 
     def claim_review(self, now=None):
@@ -366,6 +388,107 @@ class SubmissionStore:
         with self._locked():
             return self._read_submissions()["submissions"].get(submission_id)
 
+    @staticmethod
+    def _publication_review_ready(keys, record):
+        """Do not publish while an enabled or previously failed review is unresolved."""
+        reviews = record.get("preliminary_reviews") or []
+        status = record.get("review_status")
+        return not (status in ("running", "unknown", "failed")
+                    or (keys.get("review_enabled") is True and status != "complete")
+                    or (status == "complete" and
+                        (len(reviews) < 2 or any(
+                            not isinstance(review, dict) or review.get("verdict") != "Approve"
+                            for review in reviews))))
+
+    def claim_publication(self, now=None):
+        """Claim an authorized patch, fencing concurrent publishers."""
+        now = int(time.time()) if now is None else now
+        with self._locked():
+            keys = self._read_keys()
+            if keys.get("publication_enabled") is not True:
+                return None
+            data = self._read_submissions()
+            for record in data["submissions"].values():
+                if (record.get("status") != "quarantined"
+                        or record.get("publication_retry_at", 0) > now):
+                    continue
+                key = keys["keys"].get(record.get("key_id"))
+                patch = record.get("patch")
+                if (not key or key.get("revoked")
+                        or record.get("repository", "").lower() not in key["repositories"]
+                        or not isinstance(patch, str)
+                        or hashlib.sha256(patch.encode()).hexdigest() != record.get("patch_sha256")):
+                    continue
+                if not self._publication_review_ready(keys, record):
+                    continue
+                record["status"] = "publishing"
+                record["publication_attempt"] = uuid.uuid4().hex
+                record["publication_started_at"] = now
+                record["publication_branch"] = "ab-submission/" + record["id"]
+                self._write(self.path, data)
+                return dict(record)
+            return None
+
+    def publication_authorized(self, claim):
+        """Recheck the key, patch and publication switch before GitHub writes."""
+        with self._locked():
+            keys = self._read_keys()
+            record = self._read_submissions()["submissions"].get(claim["id"])
+            key = keys["keys"].get(claim["key_id"])
+            return bool(keys.get("publication_enabled") is True and key and not key.get("revoked")
+                        and record and record.get("status") == "publishing"
+                        and record.get("publication_attempt") == claim.get("publication_attempt")
+                        and self._publication_review_ready(keys, record)
+                        and record.get("repository", "").lower() in key["repositories"]
+                        and record.get("base_sha") == claim.get("base_sha")
+                        and record.get("title") == claim.get("title")
+                        and record.get("description") == claim.get("description")
+                        and record.get("patch_sha256") == claim.get("patch_sha256")
+                        and hashlib.sha256(claim.get("patch", "").encode()).hexdigest() == claim.get("patch_sha256"))
+
+    def finish_publication(self, submission_id, attempt, status, message=None, pr_url=None, now=None):
+        """Record a fenced result; ambiguous remote writes are never replayed."""
+        if status not in ("quarantined", "published", "publication_unknown", "publication_failed"):
+            raise ValueError("invalid publication status")
+        now = int(time.time()) if now is None else now
+        with self._locked():
+            data = self._read_submissions()
+            record = data["submissions"].get(submission_id)
+            if (not record or record.get("status") != "publishing"
+                    or record.get("publication_attempt") != attempt):
+                return False
+            record["status"] = status
+            record.pop("publication_attempt", None)
+            record["publication_updated_at"] = now
+            if status == "quarantined":
+                record["publication_retry_at"] = now + 120
+            else:
+                record.pop("publication_retry_at", None)
+            if message:
+                record["publication_message"] = message
+            else:
+                record.pop("publication_message", None)
+            if pr_url:
+                record["pr_url"] = pr_url
+            if status == "published":
+                record.pop("patch", None)
+            self._write(self.path, data)
+            return True
+
+    def interrupt_publications(self):
+        """Hold interrupted jobs whose GitHub write outcome may be unknown."""
+        with self._locked():
+            data = self._read_submissions()
+            changed = False
+            for record in data["submissions"].values():
+                if record.get("status") == "publishing":
+                    record["status"] = "publication_unknown"
+                    record.pop("publication_attempt", None)
+                    record["publication_message"] = "Publication interrupted; inspect GitHub before retrying"
+                    changed = True
+            if changed:
+                self._write(self.path, data)
+
     def reject(self, submission_id, actor):
         """Reject a quarantined patch while retaining its audit metadata."""
         # Fence any active review and remove the untrusted patch atomically.
@@ -374,7 +497,7 @@ class SubmissionStore:
             record = data["submissions"].get(submission_id)
             if not record:
                 return "missing"
-            if record.get("status") != "quarantined":
+            if record.get("status") not in ("quarantined", "publication_failed", "publication_unknown"):
                 return "conflict"
             record["status"] = "rejected"
             record["rejected_by"] = actor

@@ -718,6 +718,26 @@ def _stamp_pr_state(rec, prev):
 _UNSPECIFIED_HEAD = object()
 
 
+def submission_pr_snapshot(repo, number):
+    """Return only the last observed merge outcome and hold reason for a submission."""
+    with _task_state_lock:
+        reviews = state.get("pr_reviews") or {}
+        key = ("%s#%s" % (repo, number)).lower()
+        rec = next((value for name, value in reviews.items() if name.lower() == key), None)
+        if not rec:
+            return {"merge_status": "unknown"}
+        if rec.get("merged") or rec.get("auto_merged"):
+            return {"merge_status": "merged"}
+        if rec.get("denied"):
+            return {"merge_status": "denied"}
+        if rec.get("closed"):
+            return {"merge_status": "closed"}
+        reason = rec.get("auto_merge_blocked_reason")
+        if isinstance(reason, str) and reason:
+            return {"merge_status": "held", "merge_message": reason[:1000]}
+        return {"merge_status": "reviewing"}
+
+
 class ReviewPersistenceError(RuntimeError):
     """A reviewed-head approval could not be persisted."""
 
