@@ -395,6 +395,20 @@ def test_second_identical_repeat_goes_to_tools_free_wrapup(monkeypatch):
     assert "do not ask for more files" in calls[-1]["messages"][-1]["content"].lower()
 
 
+def test_pattern_not_found_is_completed_evidence_not_a_failure(monkeypatch):
+    """A valid missing-pattern result (real helper shape) is guarded like content."""
+    args = {"path": "a.py", "pattern": "missing"}
+    not_found = {"path": "a.py", "pattern": "missing", "total_lines": 10, "matches": 0,
+                 "error": "pattern 'missing' not found in a.py (10 lines)"}
+    fetch, fetched = _counting_fetch(results=[not_found])
+    results = [_fetch_turn(args), _fetch_turn(args), _fetch_turn(args),
+               {"text": VERDICT, "tool_calls": []}]
+    out, calls = _run_local(results, monkeypatch, fetch=fetch)
+    assert json.loads(out)["verdict"] == "Reject"
+    assert fetched == [("a.py", "missing")], "the repeats must not spend a fetch"
+    assert calls[-1]["tools"] is None, "next repeat leads to the tools-free wrap-up"
+
+
 def test_wrapup_history_answers_every_assistant_tool_call(monkeypatch):
     """Each assistant tool call in the history must have a tool response."""
     fetch, _ = _counting_fetch()

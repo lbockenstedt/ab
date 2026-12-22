@@ -3129,7 +3129,12 @@ def _run_reviewer_turn(prompt, system_prompt, reviewer_candidate, task_id, repo,
                         repo, head_sha, fetch_key[0],
                         checkout_path=repo_checkout_path,
                         pattern=(str(args["pattern"]) if args.get("pattern") else None))
-                    if "content" in out:
+                    # A pattern-not-found result of an existing file is completed
+                    # (negative) evidence, not a read error, so it counts like content.
+                    not_found = (fetch_key[1] and out.get("path") == fetch_key[0]
+                                 and out.get("pattern") == fetch_key[1]
+                                 and out.get("matches") == 0 and "total_lines" in out)
+                    if "content" in out or not_found:
                         last_key, last_ok, fail_streak = fetch_key, True, 0
                     else:
                         fail_streak = fail_streak + 1 if same else 1
