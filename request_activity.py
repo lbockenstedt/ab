@@ -64,6 +64,7 @@ def provider(function):
         if provider == "lm_pool":
             return function(provider, model, api_key, base_url, messages, tools,
                             effective_stream, task_id, config, **kwargs)
+        # Preserve the selected seat across lock waiting and the provider call.
         current = _CURRENT.get()
         reused = current is not None and current[1:] == (task_id, provider, model)
         token = current[0] if reused else worker_activity.begin(
@@ -89,6 +90,7 @@ def pool(function):
     def observed(task, prompt=None, response_format=None, request_scope=None, *,
                  task_id=None, on_progress=None, chat=None):
         """Legacy running means assigned; only new worker proof means executing."""
+        # Bind each proof to this call's frozen owner, not a mutable scan subject.
         token = worker_activity.begin(_owner(task_id or request_scope), "lm_pool",
                                       category="local")
 
