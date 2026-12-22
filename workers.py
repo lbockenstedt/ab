@@ -1640,8 +1640,11 @@ def close_merged_ai_fixes(gh_current, config, limit=SHIPPED_CHECK_PER_CYCLE, sha
 
                 # Not merged: a PR closed unmerged frees an issue still waiting on it.
                 if not pr.merged:
+                    # Effective status of this record (not the candidate-time pr_status): a
+                    # state-synced closed record still awaits its PR when status_before_close says so.
+                    rec_status = rec.get("status_before_close") if rec.get("status") == "closed" else rec.get("status")
                     if ((getattr(pr, "state", "") or "").lower() == "closed"
-                            and rec.get("status") in _AI_FIX_PR_AWAITING):
+                            and rec_status in _AI_FIX_PR_AWAITING):
                         repo_name, _, number = issue_id.rpartition(":")
                         repo = pr_repo if repo_name == pr_repo_name else gh_current.get_repo(repo_name)
                         if repo.get_issue(int(number)).state == "open":
