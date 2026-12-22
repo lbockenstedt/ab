@@ -94,7 +94,7 @@ class SubmissionStore:
                 os.unlink(tmp)
 
     def create_key(self, name, repositories, digest, actor):
-        """Store the verifier for a caller-generated, repository-scoped key."""
+        """Store only a verifier, like auth.py's password records, not the bearer key."""
         # Reject malformed scopes before entering the shared store lock.
         if not isinstance(name, str) or not name.strip() or len(name) > 100:
             raise ValueError("invalid key name")
