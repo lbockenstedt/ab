@@ -15,6 +15,22 @@ PATH = os.path.join(CONFIG_DIR, "local_requests.json")
 _LOCK = threading.RLock()
 
 
+def inconclusive(result):
+    """Return True when a reply proves only that a wait ended, not that inference finished.
+
+    The hub wraps its own lost-response timeout as ``request_state: done`` with
+    ``code: dispatch_outcome_unknown``; a worker may still be computing. Such a
+    reply is never a completed result: it is not replayed, consumed or counted
+    as settled, and its request stays queryable by status."""
+    return isinstance(result, dict) and (result.get("code") == "dispatch_outcome_unknown"
+                                         or result.get("request_state") == "unknown")
+
+
+def settled(row):
+    """Return True when a journal row holds a confirmed terminal result."""
+    return isinstance(row, dict) and "result" in row and not inconclusive(row["result"])
+
+
 class ReceiptScope(str):
     """Carry request-specific deliveries across an owner's worker threads, not between runs."""
 
@@ -42,8 +58,14 @@ def _read():
                 or not isinstance(row.get("scope"), str) or not isinstance(row.get("task"), str)
                 or not isinstance(row.get("request_id"), str)
                 or not re.fullmatch(r"[0-9]{10}-[a-f0-9]{32}", row["request_id"])
-                or ("result" in row and not isinstance(row["result"], dict))):
+                or ("result" in row and not isinstance(row["result"], dict))
+                or ("inconclusive" in row and not isinstance(row["inconclusive"], dict))):
             raise ProcessedStoreError("Invalid local request journal row")
+    # Older builds cached an unknown-outcome envelope as a result. Keep it only as
+    # evidence, so the row stays unresolved and status-queryable (never replayed).
+    for row in data.values():
+        if "result" in row and inconclusive(row["result"]):
+            row["inconclusive"] = row.pop("result")
     return data
 
 
@@ -185,7 +207,9 @@ def complete(client, payload, scope, timeout, *, on_progress=None, max_total_tim
                 **{k: reply[k] for k in ("position", "queued", "waited_s") if k in reply},
             })
         return {"status": "ERROR", "code": "request_running"}
-    if state == "unknown" or (not fresh and "result" not in row and state != "done"):
+    if (state == "unknown" or inconclusive(reply)
+            or (not fresh and "result" not in row and state != "done")):
+        # Not cached: the row stays unresolved, so status can still recover a late result.
         return {"status": "ERROR", "code": "dispatch_outcome_unknown"}
     # Legacy hubs can finish a new request, but cannot reconcile a lost one.
     terminal = state == "done" or reply.get("status") == "SUCCESS" or reply.get("code") in (
@@ -226,16 +250,21 @@ def reconcile(scope, client):
             logging.getLogger("AppBuilder").warning("Local request status unavailable (%s)", type(exc).__name__)
             return "unavailable"
         state = reply.get("request_state") if isinstance(reply, dict) else None
-        if state == "done":
+        if state == "done" and inconclusive(reply):
+            # The hub's wait ended without an outcome; the worker may still be running it.
+            state = "unknown"
+        elif state == "done":
             def cache(current, key=key, reply=reply):
                 """Retain proof and result until the original turn consumes it or its inputs change."""
                 if key in current:
                     current[key]["result"] = reply
             _change(cache)
         states.append(state)
-    if any(state not in ("running", "done") for state in states):
-        return "unknown"
-    return "running" if "running" in states else "done"
+    # Known-running work dominates, so an unknown sibling row can never let an
+    # acknowledgement discard a request that is still computing.
+    if "running" in states:
+        return "running"
+    return "done" if all(state == "done" for state in states) else "unknown"
 
 
 def status(scope):
@@ -269,7 +298,7 @@ def unresolved_fix_status():
     except Exception:  # noqa: BLE001 - uncertain work must defer the update
         return "unavailable"
     status = reply.get("request_state") if isinstance(reply, dict) else None
-    if status != "done":
+    if status != "done" or inconclusive(reply):
         return status if status == "running" else "unknown"
 
     def cache(current):
@@ -282,13 +311,23 @@ def unresolved_fix_status():
     return "checking" if len(unresolved) > 1 else "clear"
 
 
-def acknowledge_stopped(scope):
-    """Discard only an operator-confirmed stopped operation, never from an automatic retry."""
+def acknowledge_stopped(scope, request_ids=None):
+    """Discard only an operator-confirmed stopped operation, never from an automatic retry.
+
+    With ``request_ids``, only those unresolved rows of the scope are removed; its
+    confirmed results and any other request stay. Returns the number removed."""
+    removed = []
+
     def remove(rows):
         """Other operations' identities and results remain untouched."""
         for key, row in list(rows.items()):
-            if row["scope"] == str(scope):
-                del rows[key]
+            if row["scope"] != str(scope):
+                continue
+            if request_ids is not None and (row["request_id"] not in request_ids or settled(row)):
+                continue
+            del rows[key]
+            removed.append(key)
     with _LOCK:
         if pending(scope):
             _change(remove)
+    return len(removed)
