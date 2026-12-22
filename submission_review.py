@@ -151,18 +151,22 @@ def process_one(store):
 
 
 def submission_review_worker():
-    """Process enabled reviews serially and hold interrupted attempts on restart."""
+    """Process reviews and publication serially, holding interrupted attempts."""
     from config_store import CONFIG_DIR
+    from submission_publish import process_one as publish_one
 
     store = SubmissionStore(os.path.join(CONFIG_DIR, "code_submissions.json"))
     try:
         store.interrupt_reviews()
+        store.interrupt_publications()
     except Exception as error:  # noqa: BLE001 - refuse work if state cannot be recovered
         logger.error("Code review recovery failed: %s", type(error).__name__)
         return
     while True:
         try:
-            if not process_one(store):
+            reviewed = process_one(store)
+            published = publish_one(store)
+            if not reviewed and not published:
                 time.sleep(30)
         except Exception as error:  # noqa: BLE001 - storage failures remain visible and retryable
             logger.error("Code review worker failed: %s", type(error).__name__)
