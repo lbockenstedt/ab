@@ -183,6 +183,7 @@ def finish(token, *, unknown=False):
         if not unknown:
             _clear(key)
             return
+        # Drop only this wait's alias; the receipt's proof can outlive the wait.
         _TOKENS.pop(token)
         row = _ROWS.get(key)
         if row is None:
