@@ -163,8 +163,11 @@ These will mislead you if you don't know them:
    **UNRELIABLE** — use timestamped substantive lines instead.
 3. **"Update deferred: fix work is active"** is normal during a fix burst. Self-update
    defers indefinitely while the fix loop runs. Not a stuck service.
-4. **`pr_review` skips AppBuilder's own fix PRs by design** — AB will never review/merge
-   its own PRs. Those need a human (or explicit authorization) to merge.
+4. **AppBuilder's own fix PRs get the standard review** (since the ab#974 fix) — both
+   panels on the current head, then the normal merge gate. A boundary hit still needs the
+   owner's Approve (an authorization, not a code review). The issue stays open until the PR
+   merges. If the PR is closed without merging, the issue returns to the bounded retry lane
+   (`pr_closed_unmerged`).
 5. **Boundary routing:** diffs touching core-systems paths are blocked from direct push
    and routed to **human-reviewed PRs** ("Decision: Pull Request. Reason: Diff touches
    core-systems boundary path(s)... human-reviewed PR required"). This is how #862/#863

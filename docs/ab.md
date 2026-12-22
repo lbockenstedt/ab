@@ -427,6 +427,52 @@ an explicitly empty value still clears it.
   boundary check, always publishes through a topic-branch PR, regardless of confidence
   or direct-push eligibility. Non-boundary low-confidence integration pushes are unchanged.
 
+- **AI Fix PRs get the standard review and merge (ab#974, ab#881)** — `fix_engine` opens an
+  "AI Fix #N" PR on a `bug/` branch only when its own panel did not clear the fix for a
+  direct push (a non-Approve verdict, a boundary path or an untrusted repo), so opening the
+  PR is not an approval. `pr_review._review_one` used to skip these PRs as "already vetted"
+  and send them to a separate shortcut that labelled them approved and called `merge_pr`
+  with no review record for the head; `merge_pr` refused every time ("review changed; the
+  merge must be reconsidered"). The skip and the shortcut are gone: an AI Fix PR now goes
+  through Tier-1, both panels on its current head, the per-head `record_pr_review`,
+  remediation and `_maybe_auto_merge`, like every other PR. A new head (a remediation push)
+  is reviewed again and an approval is never carried over. A boundary hit still holds the PR
+  for the owner's Approve, and so does a merged panel below `feature_automerge_min_confidence`.
+  With the frontier reviewers off, `_review_ladder` finds no frontier candidate and the
+  allowlist picker seats the local `lm_pool` reviewers whose pool task is listed literally in
+  `pr_review_panel_allowlist` (for example `review` and `review_deep`); those seats are a
+  real panel and can approve under the same merge bar. Only an empty review pool leaves the
+  PR waiting. A red build on an AI Fix PR that both panels are content with is held, not
+  merged. `pr_remediate.maybe_auto_remediate` reads CI for it, but only on a `bug/` branch
+  whose review is recorded for the current head with at least one panel verdict. It does so
+  only after the existing `pr_auto_remediate_enabled`, guardrail latch, attempt limit, stall
+  and hold checks pass. The holds come from `remediation_hold_reason`, the same list
+  `should_remediate` uses, so an unresolved dispatch or unreachable seat on either panel
+  stops it. `head_ci_conclusion` returns only failing check names, which give a coder nothing
+  to fix. So the failure is recorded in `auto_remediate_reason`, no coder is dispatched and no
+  attempt is charged. A panel-driven fix on a red build is still seeded with the failing
+  check names, as before.
+  The issue stays open while the PR is under review: the publication comment says a PR was
+  opened, and only a direct or integration-branch commit is reported resolved and closed at
+  once. The issue's `pending_verification` record (with its commit) keeps the scanner from
+  fixing it again. `workers.close_merged_ai_fixes` closes the issue, labels it and sends the
+  LM bug-report "fixed" notice when the PR merges. A record already `closed` (or still
+  `pending_verification`) whose issue was closed before the merge is set to `resolved` once
+  the PR merges, without reopening, commenting on or relabelling the issue; other closed
+  records (failed, non-actionable, ops-alert or manual) are left alone. If the PR is closed
+  without merging while the record still waits for it (`pending_verification` or
+  `pr_opened`) and the issue is open, the record moves to `failed` with
+  `failure_kind="pr_closed_unmerged"` and a fresh `timestamp`, and the issue gets a comment.
+  The normal bounded retry lane then applies: `failed_retry_hours` before a retry, at most
+  `failed_retry_max` retries, then `ab-needs-human`. Label the issue `ab-dismissed` or close
+  it to stop the retries. Every sweep write is a compare-and-set: the sweep re-reads the
+  record and changes it only if its identity (`status`, `status_before_close`, `pr_url`,
+  `commit`, `timestamp`, `issue_closed_at`, `needs_human_at`) still matches what it saw and
+  the PR is the one recorded. Otherwise it only stamps `fix_close_checked_at`, so a newer
+  retry, operator decision or republication is never overwritten. Pinned by
+  `tests/test_ai_fix_pr_standard_review.py`, `tests/test_ai_fix_ci_repair.py`,
+  `tests/test_fix_publication_outcomes.py` and `tests/test_stage1_delivery.py`.
+
 - **Model Registry has its own Settings tab** — the capability/cost rules that rank every enabled endpoint used to be a raw JSON textarea inside Settings → LLM (Step 3). A rule carries 3 identity fields, 4 ranking fields drawn from 3 closed vocabularies (`cost_tier`, `max_complexity`/`capability_rank`, `speed_tier`) and 6 capability booleans, so editing it meant knowing both the field names and the legal values by heart, with a typo silently reclassifying a model. **Settings → Model Registry** now renders one card per rule with a labelled dropdown/number/checkbox per field, plus filter, duplicate and delete. The dropdown vocabularies are pinned to `model_registry.COST_TIER_RANK`/`COMPLEXITY_RANK`/`SPEED_RANK` by `test_model_registry_ui.py`, so adding a tier in Python fails the suite until the UI offers it. `capability_rank` and `speed_tier` both have server-side fallbacks, so clearing them *removes* the key rather than writing a zero — and a saved value the UI doesn't recognise is kept and marked, never silently rewritten on the next Save. The JSON is still the only thing that posts (`name="model_registry_json"`, rewritten by the cards on every edit) and remains editable under **Advanced — raw JSON**.
 - **Hub agent, not spoke** — registered in `active_connections` as `module_type="agent"`; does not register a spoke module or handle `CS_*`/`PXMX_*`/`LE_*` commands.
 - **Reimplements lm-core signing** — `hub_agent.py::MessageSigner` mirrors `lm/core/src/security/signer.py` (HMAC-SHA256 canonical JSON) so it can talk to the hub without depending on lm-core.

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 import main  # noqa: F401
-"""Stage 1 delivery tests: AI-Fix auto-merge, post-merge issue closure, transient retry guard.
+"""Stage 1 delivery tests: post-merge issue closure, transient retry guard.
 
-Tests _maybe_auto_merge_ai_fix, close_merged_ai_fixes, and failed_retry_decision
+AI Fix PRs merge through the standard review and merge gate; see
+test_ai_fix_pr_standard_review.py. Tests close_merged_ai_fixes and failed_retry_decision
 for transient infrastructure failures using mocks/MagicMock for offline testing.
 Run: PYTHONPATH=. pytest tests/test_stage1_delivery.py -v
 """
@@ -11,156 +12,6 @@ from datetime import datetime, timedelta
 from unittest import mock
 
 import pytest
-
-
-class TestMaybeAutoMergeAiFix:
-    """Tests for _maybe_auto_merge_ai_fix function."""
-
-    def test_maybe_auto_merge_ai_fix_success(self):
-        """Merges on CI "success" when feature_automerge_enabled=True and dev in target_branches."""
-        from pr_review import _maybe_auto_merge_ai_fix
-
-        # Mock PR with CI success
-        pr = mock.MagicMock()
-        pr.title = "AI Fix #123"
-        pr.number = 123
-        pr.head.sha = "abc123"
-        pr.head.ref = "bug/fix-123"
-        pr.base.ref = "dev"
-        pr.merged = False
-        pr.draft = False
-        pr.state = "open"
-        pr.mergeable = True
-
-        # Mock repo
-        repo = mock.MagicMock()
-        repo.full_name = "lbockenstedt/ab"
-        repo.default_branch = "main"
-
-        # Mock config with automerge enabled
-        config = {
-            "feature_automerge_enabled": True,
-            "feature_automerge_repos": ["lbockenstedt/ab"],
-            "feature_automerge_target_branches": ["dev", "qa"],
-            "feature_automerge_allow_release_branch": False,
-            "_state": {},
-            "github_token": "test_token",
-            "pr_auto_remediate_enabled": True,
-        }
-
-        # Mock gh client
-        gh = mock.MagicMock()
-
-        # Mock head_ci_conclusion to return success
-        with mock.patch("pr_actions.head_ci_conclusion", return_value=("success", None)):
-            with mock.patch("pr_review.approve_pr") as mock_approve:
-                with mock.patch("pr_review.merge_pr", return_value=(200, {"status": "success"})):
-                    with mock.patch("fix_engine._claim_issue", return_value=True):
-                        with mock.patch("fix_engine._release_issue"):
-                            result = _maybe_auto_merge_ai_fix(gh, repo, pr, config)
-                            assert result is True
-                            mock_approve.assert_called_once()
-
-    def test_maybe_auto_merge_ai_fix_pending_holds(self):
-        """Holds (does not call merge_pr) when CI is "pending"."""
-        from pr_review import _maybe_auto_merge_ai_fix
-
-        pr = mock.MagicMock()
-        pr.title = "AI Fix #123"
-        pr.number = 123
-        pr.head.sha = "abc123"
-        pr.base.ref = "dev"
-        pr.merged = False
-        pr.draft = False
-        pr.state = "open"
-        pr.mergeable = True
-
-        repo = mock.MagicMock()
-        repo.full_name = "lbockenstedt/ab"
-        repo.default_branch = "main"
-
-        config = {
-            "feature_automerge_enabled": True,
-            "feature_automerge_repos": ["lbockenstedt/ab"],
-            "feature_automerge_target_branches": ["dev"],
-            "feature_automerge_allow_release_branch": False,
-            "_state": {},
-            "github_token": "test_token",
-        }
-
-        gh = mock.MagicMock()
-
-        # Mock head_ci_conclusion to return pending
-        with mock.patch("pr_actions.head_ci_conclusion", return_value=("pending", None)):
-            with mock.patch("fix_engine._claim_issue", return_value=True):
-                with mock.patch("fix_engine._release_issue"):
-                    result = _maybe_auto_merge_ai_fix(gh, repo, pr, config)
-                    assert result is False
-
-    def test_maybe_auto_merge_ai_fix_failure_remediates(self):
-        """Invokes _maybe_auto_remediate when CI is "failure" and pr_auto_remediate_enabled=True."""
-        from pr_review import _maybe_auto_merge_ai_fix
-
-        pr = mock.MagicMock()
-        pr.title = "AI Fix #123"
-        pr.number = 123
-        pr.head.sha = "abc123"
-        pr.base.ref = "dev"
-        pr.merged = False
-        pr.draft = False
-        pr.state = "open"
-        pr.mergeable = True
-
-        repo = mock.MagicMock()
-        repo.full_name = "lbockenstedt/ab"
-        repo.default_branch = "main"
-
-        config = {
-            "feature_automerge_enabled": True,
-            "feature_automerge_repos": ["lbockenstedt/ab"],
-            "feature_automerge_target_branches": ["dev"],
-            "feature_automerge_allow_release_branch": False,
-            "_state": {},
-            "github_token": "test_token",
-            "pr_auto_remediate_enabled": True,
-        }
-
-        gh = mock.MagicMock()
-
-        # Mock head_ci_conclusion to return failure
-        with mock.patch("pr_actions.head_ci_conclusion", return_value=("failure", "CI failed")):
-            with mock.patch("pr_review._maybe_auto_remediate") as mock_remediate:
-                with mock.patch("fix_engine._claim_issue", return_value=True):
-                    with mock.patch("fix_engine._release_issue"):
-                        result = _maybe_auto_merge_ai_fix(gh, repo, pr, config)
-                        assert result is False
-                        mock_remediate.assert_called_once()
-
-    def test_maybe_auto_merge_ai_fix_disabled_noop(self):
-        """No-ops when feature_automerge_enabled=False."""
-        from pr_review import _maybe_auto_merge_ai_fix
-
-        pr = mock.MagicMock()
-        pr.title = "AI Fix #123"
-        pr.number = 123
-        pr.mergeable = True
-
-        repo = mock.MagicMock()
-        repo.full_name = "lbockenstedt/ab"
-
-        config = {
-            "feature_automerge_enabled": False,
-            "feature_automerge_repos": ["lbockenstedt/ab"],
-            "feature_automerge_target_branches": ["dev"],
-            "_state": {},
-        }
-
-        gh = mock.MagicMock()
-
-        with mock.patch("fix_engine._claim_issue", return_value=True):
-            with mock.patch("fix_engine._release_issue"):
-                result = _maybe_auto_merge_ai_fix(gh, repo, pr, config)
-                assert result is False
 
 
 class TestCloseMergedAiFixes:
@@ -288,6 +139,235 @@ class TestCloseMergedAiFixes:
                         assert "lbockenstedt/ab:456" in result
                         assert processed["lbockenstedt/ab:456"].get("issue_closed_at")
                         issue.edit.assert_called_once_with(state="closed")
+
+
+def _merged_sweep(record, issue_state="closed", merged=True, pr_state=None, concurrent=None,
+                  config=None):
+    """Run the real close_merged_ai_fixes on one record; return (result, record, issue, notify).
+
+    concurrent(rec) runs on the stored record after the sweep's first read, as
+    another writer (a new publication, an operator, the state sync) would."""
+    from workers import close_merged_ai_fixes
+    processed = {"lbockenstedt/ab:938": dict(record)}
+    pr = mock.MagicMock(merged=merged, html_url="https://github.com/lbockenstedt/ab/pull/974",
+                        state=pr_state or ("closed" if merged else "open"))
+    pr.base.ref = "dev"
+    repo = mock.MagicMock(default_branch="main")
+    repo.get_pull.return_value = pr
+    issue = mock.MagicMock(state=issue_state, number=938)
+    repo.get_issue.return_value = issue
+    gh_current = mock.MagicMock()
+    gh_current.get_repo.return_value = repo
+    config = config or {"close_ai_fix_on_dev_merge": True, "post_deploy_branch": "main"}
+    reads = []
+
+    def load():
+        """The store: a copy, and the concurrent writer acts after the first read."""
+        reads.append(1)
+        if concurrent and len(reads) == 2:
+            concurrent(processed["lbockenstedt/ab:938"])
+        return {k: dict(v) for k, v in processed.items()}
+
+    def update(fn):
+        """The locked read-modify-write, after any concurrent change."""
+        if concurrent and len(reads) < 2:
+            concurrent(processed["lbockenstedt/ab:938"])
+            reads.append(1)
+        return fn(processed)
+    with mock.patch("workers.load_processed", side_effect=load), \
+            mock.patch("workers.update_processed", side_effect=update), \
+            mock.patch("workers.main._apply_closed_label", create=True), \
+            mock.patch("fix_engine._notify_bug_fixed") as notify:
+        result = close_merged_ai_fixes(gh_current, config, shared=None)
+    return result, processed["lbockenstedt/ab:938"], issue, notify
+
+
+PR_RECORD = {"pr_url": "https://github.com/lbockenstedt/ab/pull/974", "commit_type": "Pull Request"}
+
+
+class TestMergedFixReconciliation:
+    """Fix PR records whose issue closed before the merge (ab#938 / #974, #881)."""
+
+    @pytest.mark.parametrize("record", [
+        {**PR_RECORD, "status": "closed", "status_before_close": "pending_verification"},
+        {**PR_RECORD, "status": "pending_verification"},
+    ])
+    def test_merged_pr_reconciles_an_already_closed_issue_without_touching_it(self, record):
+        """Merged: the record becomes resolved; the closed issue is never reopened or edited."""
+        result, rec, issue, notify = _merged_sweep(record)
+        assert rec["status"] == "resolved" and rec.get("issue_closed_at")
+        assert result == []  # nothing was closed by this sweep
+        issue.edit.assert_not_called()
+        issue.create_comment.assert_not_called()
+        notify.assert_not_called()
+
+    def test_unmerged_pr_leaves_a_closed_record_alone(self):
+        """No merge yet: the closed record keeps its state and history."""
+        record = {**PR_RECORD, "status": "closed", "status_before_close": "pending_verification"}
+        _result, rec, issue, _notify = _merged_sweep(record, merged=False)
+        assert rec["status"] == "closed" and not rec.get("issue_closed_at")
+        issue.edit.assert_not_called()
+
+    @pytest.mark.parametrize("before", ["failed", "non-actionable", "ops-alert", None])
+    def test_other_closed_states_are_never_rewritten(self, before):
+        """A closed record that was not awaiting its PR (manual or failed) stays as it is."""
+        record = {**PR_RECORD, "status": "closed", "status_before_close": before}
+        _result, rec, issue, _notify = _merged_sweep(record)
+        assert rec["status"] == "closed" and not rec.get("issue_closed_at")
+        issue.edit.assert_not_called()
+
+    def test_open_issue_is_closed_and_reported_fixed_on_merge(self):
+        """The normal new path: the issue stayed open while the PR was reviewed."""
+        result, rec, issue, notify = _merged_sweep(
+            {**PR_RECORD, "status": "pending_verification"}, issue_state="open")
+        assert result == ["lbockenstedt/ab:938"] and rec["status"] == "resolved"
+        issue.edit.assert_called_once_with(state="closed")
+        notify.assert_called_once_with(issue)
+
+
+class TestClosedUnmergedFixPr:
+    """A fix PR closed without merging must not strand its open issue."""
+
+    WAITING = {**PR_RECORD, "status": "pending_verification", "commit": "abc1234",
+               "timestamp": "2026-12-20T10:00:00"}
+
+    def test_open_issue_goes_back_to_the_bounded_retry_lane(self):
+        """pending_verification + PR closed unmerged + issue open: failed/pr_closed_unmerged."""
+        from workers import FAILED_RETRY_STATUSES, failed_retry_decision
+        _result, rec, issue, notify = _merged_sweep(
+            self.WAITING, issue_state="open", merged=False, pr_state="closed")
+        assert rec["status"] in FAILED_RETRY_STATUSES
+        assert rec["failure_kind"] == "pr_closed_unmerged"
+        assert rec["pr_url"] == PR_RECORD["pr_url"] and not rec.get("issue_closed_at")
+        issue.edit.assert_not_called()
+        notify.assert_not_called()
+        assert "closed without merging" in issue.create_comment.call_args[0][0]
+        # Retried after failed_retry_hours, at most failed_retry_max times, then a human.
+        cfg = {"failed_retry_max": 2, "failed_retry_hours": 24}
+        assert failed_retry_decision(rec, cfg) == "wait"
+        later = datetime.fromisoformat(rec["timestamp"]) + timedelta(hours=25)
+        assert failed_retry_decision(rec, cfg, now=later) == "retry"
+        assert failed_retry_decision({**rec, "auto_retries": 2}, cfg, now=later) == "needs_human"
+
+    def test_scanner_no_longer_skips_the_requeued_issue(self):
+        """The pending skip (pending_verification + commit) no longer applies."""
+        _result, rec, _issue, _notify = _merged_sweep(
+            self.WAITING, issue_state="open", merged=False, pr_state="closed")
+        assert not (rec["status"] == "pending_verification" and rec.get("commit"))
+
+    @pytest.mark.parametrize("merged,pr_state,issue_state", [
+        (False, "open", "open"),      # PR still under review
+        (True, "closed", "open"),     # merged: closed as fixed, never retried
+        (False, "closed", "closed"),  # issue closed (by a person or the sync): left alone
+    ])
+    def test_other_pr_states_never_requeue(self, merged, pr_state, issue_state):
+        """Only closed-unmerged with the issue still open is requeued."""
+        _result, rec, _issue, _notify = _merged_sweep(
+            self.WAITING, issue_state=issue_state, merged=merged, pr_state=pr_state)
+        assert rec.get("failure_kind") != "pr_closed_unmerged"
+        assert rec["status"] in ("pending_verification", "resolved")
+
+    def test_closed_record_with_closed_unmerged_pr_stays_closed(self):
+        """A record the state sync closed is a genuine closed state; never reopened."""
+        record = {**PR_RECORD, "status": "closed", "status_before_close": "pending_verification"}
+        _result, rec, issue, _notify = _merged_sweep(
+            record, issue_state="closed", merged=False, pr_state="closed")
+        assert rec["status"] == "closed" and rec.get("failure_kind") is None
+        issue.create_comment.assert_not_called()
+
+    @pytest.mark.parametrize("before", ["pending_verification", "pr_opened"])
+    def test_closed_record_awaiting_its_pr_is_requeued_when_pr_closed_unmerged(self, before):
+        """State-synced closed record, awaiting status before close, PR closed unmerged, issue open: failed/pr_closed_unmerged."""
+        record = {**self.WAITING, "status": "closed", "status_before_close": before}
+        _result, rec, issue, notify = _merged_sweep(
+            record, issue_state="open", merged=False, pr_state="closed")
+        assert rec["status"] == "failed" and rec["failure_kind"] == "pr_closed_unmerged"
+        assert rec["pr_url"] == PR_RECORD["pr_url"] and not rec.get("issue_closed_at")
+        issue.edit.assert_not_called()
+        notify.assert_not_called()
+
+    @pytest.mark.parametrize("before", ["pending_verification", "pr_opened"])
+    @pytest.mark.parametrize("pr_state,issue_state", [
+        ("open", "open"),      # PR still under review: no requeue
+        ("closed", "closed"),  # issue already closed: left alone
+    ])
+    def test_closed_record_awaiting_its_pr_not_requeued_by_other_states(self, before, pr_state, issue_state):
+        """Closed record: requeue needs both the PR closed unmerged and the issue still open."""
+        record = {**self.WAITING, "status": "closed", "status_before_close": before}
+        _result, rec, issue, _notify = _merged_sweep(
+            record, issue_state=issue_state, merged=False, pr_state=pr_state)
+        assert rec["status"] == "closed" and rec.get("failure_kind") is None
+        issue.edit.assert_not_called()
+
+    @pytest.mark.parametrize("before", ["fixed", "resolved", "failed", "non-actionable", None])
+    def test_closed_record_not_awaiting_its_pr_is_never_requeued(self, before):
+        """Closed record whose status before close is not awaiting a PR stays closed, even if the PR was closed unmerged."""
+        record = {**self.WAITING, "status": "closed", "status_before_close": before}
+        _result, rec, issue, _notify = _merged_sweep(
+            record, issue_state="open", merged=False, pr_state="closed")
+        assert rec["status"] == "closed" and rec.get("failure_kind") is None
+        issue.create_comment.assert_not_called()
+
+    def test_closed_record_changed_before_requeue_is_not_overwritten(self):
+        """Compare-and-set: a closed record whose status_before_close changed after the read keeps the newer state."""
+        record = {**self.WAITING, "status": "closed", "status_before_close": "pending_verification"}
+        _result, rec, issue, _notify = _merged_sweep(
+            record, issue_state="open", merged=False, pr_state="closed",
+            concurrent=lambda r: r.update({"status_before_close": "failed"}))
+        assert rec["status"] == "closed" and rec["status_before_close"] == "failed"
+        assert rec.get("failure_kind") is None
+        issue.create_comment.assert_not_called()
+
+    @pytest.mark.parametrize("change", [
+        {"pr_url": "https://github.com/lbockenstedt/ab/pull/990", "timestamp": "2026-12-21T09:00:00"},
+        {"status": "awaiting_human"},
+        {"status": "closed", "status_before_close": "pending_verification"},
+        {"needs_human_at": "2026-12-21T09:00:00"},
+    ])
+    def test_a_newer_decision_is_never_overwritten(self, change):
+        """A new publication, an operator's decision or the state sync after the read wins."""
+        _result, rec, issue, _notify = _merged_sweep(
+            self.WAITING, issue_state="open", merged=False, pr_state="closed",
+            concurrent=lambda r: r.update(change))
+        assert rec.get("failure_kind") != "pr_closed_unmerged"
+        for k, v in change.items():
+            assert rec[k] == v
+        issue.create_comment.assert_not_called()
+
+
+class TestSweepCompareAndSet:
+    """The merged-PR outcomes apply only to the record identity the sweep read."""
+
+    @pytest.mark.parametrize("change", [
+        {"pr_url": "https://github.com/lbockenstedt/ab/pull/990", "timestamp": "2026-12-21T09:00:00"},
+        {"status": "failed"},
+        {"status": "closed", "status_before_close": "pending_verification"},
+    ])
+    def test_open_issue_is_not_closed_when_the_record_changed(self, change):
+        """Merged PR, open issue, but the record moved on: neither the issue nor the record is touched."""
+        result, rec, issue, notify = _merged_sweep(
+            {**PR_RECORD, "status": "pending_verification", "timestamp": "2026-12-20T10:00:00"},
+            issue_state="open", concurrent=lambda r: r.update(change))
+        assert result == []
+        issue.edit.assert_not_called()
+        notify.assert_not_called()
+        assert rec.get("issue_closed_at") is None
+        for k, v in change.items():
+            assert rec[k] == v
+
+    @pytest.mark.parametrize("change", [
+        {"pr_url": "https://github.com/lbockenstedt/ab/pull/990"},
+        {"status_before_close": "failed"},
+        {"status": "resolved", "issue_closed_at": "2026-12-21T09:00:00"},
+    ])
+    def test_reconcile_skips_a_record_that_changed(self, change):
+        """Already-closed issue, merged PR: reconciliation never rewrites a changed record."""
+        record = {**PR_RECORD, "status": "closed", "status_before_close": "pending_verification"}
+        _result, rec, issue, _notify = _merged_sweep(record, concurrent=lambda r: r.update(change))
+        for k, v in change.items():
+            assert rec[k] == v
+        assert rec["status"] != "resolved" or change.get("status") == "resolved"
+        issue.edit.assert_not_called()
 
 
 class TestFailedRetryDecisionTransient:
