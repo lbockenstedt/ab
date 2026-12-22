@@ -5,6 +5,7 @@ from functools import wraps
 import requests
 
 import config_store
+import local_requests
 import model_registry
 import worker_activity
 
@@ -94,7 +95,6 @@ def provider(function):
                 worker_activity.finish(token, unknown=unknown)
     return observed
 
-
 def pool(function):
     """Associate progress only with the exact LM call that receives its callback."""
     @wraps(function)
@@ -105,9 +105,9 @@ def pool(function):
         if not _enabled():
             return function(task, prompt, response_format, request_scope, task_id=task_id,
                             on_progress=on_progress, chat=chat)
-        # Bind each proof to this call's frozen owner, not a mutable scan subject.
-        token = worker_activity.begin(_owner(task_id or request_scope), "lm_pool",
-                                      category="local")
+        # An explicit receipt scope names this call's work; the task subject can change under it.
+        owner = str(request_scope) if request_scope else _owner(task_id)
+        token = worker_activity.begin(owner, "lm_pool", category="local", unowned=True)
 
         def progress(info):
             """Record only this call's allowlisted progress fields."""
@@ -117,12 +117,11 @@ def pool(function):
 
         unknown = True
         try:
-            reply = function(task, prompt, response_format, request_scope, task_id=task_id,
-                             on_progress=progress, chat=chat)
-            unknown = not isinstance(reply, dict) or (
-                reply.get("request_state") in ("running", "unknown")
-                or reply.get("code") in ("dispatch_outcome_unknown", "request_running",
-                                         "request_status_unavailable"))
+            with worker_activity.pool_scope(token):
+                reply = function(task, prompt, response_format, request_scope, task_id=task_id,
+                                 on_progress=progress, chat=chat)
+            # Only a confirmed terminal reply clears the receipt; anything else stays uncertain.
+            unknown = not local_requests.definitive(reply)
             return reply
         finally:
             worker_activity.finish(token, unknown=unknown)

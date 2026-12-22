@@ -8,6 +8,7 @@ import worker_activity as activity
 def isolated(monkeypatch):
     """Keep process-local telemetry and the test clock deterministic."""
     monkeypatch.setattr(activity, "_ROWS", {})
+    monkeypatch.setattr(activity, "_TOKENS", {})
     monkeypatch.setattr(activity.time, "time", lambda: 1000)
 
 
@@ -135,8 +136,9 @@ def test_terminal_unknown_absent_and_held_are_distinct():
     token = activity.begin("issue", "lm_pool", category="local")
     activity.finish(token, unknown=True)
     assert activity.summary(activity.snapshot(), {"issue"})["unknown"] == 1
+    # A detached call cannot settle its receipt; only the journal's terminal clears it.
     activity.finish(token)
-    assert not activity.snapshot()
+    assert activity.summary(activity.snapshot(), {"issue"})["unknown"] == 1
 
 
 def test_snapshots_and_summaries_do_not_mutate_registry_or_expose_internal_tokens():

@@ -12,7 +12,8 @@ import app_state
 import hub_agent
 import llm_client
 import local_requests
-
+import request_activity
+import worker_activity
 
 def _make_agent_client():
     """Construct a minimal HubAgentClient ready to send/receive framed messages."""
@@ -225,3 +226,37 @@ def test_local_requests_keeps_receipt_key_stable_and_forwards_status_queue_progr
         "queued": 2, "waited_s": 10.0,
         **extra,
     }]
+
+
+def test_lm_hub_request_keeps_cached_proof_for_a_client_without_progress_support(monkeypatch, tmp_path):
+    """A client that cannot stream progress still hands status proof to the pool; request_running keeps it."""
+    monkeypatch.setattr(local_requests, "PATH", str(tmp_path / "local_requests.json"))
+    monkeypatch.setattr(request_activity.config_store, "load_config", dict)
+    monkeypatch.setattr(worker_activity, "_ROWS", {})
+    monkeypatch.setattr(worker_activity, "_TOKENS", {})
+
+    class _PlainClient:
+        """Old client without on_progress: the first wire call is unknown, the next is a status reply."""
+
+        def __init__(self):
+            self.calls = 0
+
+        def request_sync(self, req_type, data, timeout=20.0, report_failure=False):
+            """Answer as the hub would; the status reply carries a live executing age."""
+            self.calls += 1
+            if self.calls == 1:
+                return {"status": "ERROR", "code": "dispatch_outcome_unknown"}
+            return {"status": "ERROR", "code": "request_running", "request_state": "running",
+                    "queue_state": "running", "worker_state": "executing", "worker_name": "GPU North",
+                    "model": "qwen", "worker_age_s": 4.0}
+
+    client = _PlainClient()
+    workers_mod = types.ModuleType("workers")
+    workers_mod._get_hub_agent_client = lambda: client
+    with patch.dict("sys.modules", {"workers": workers_mod}):
+        llm_client._lm_hub_request("coding", "fix bug", request_scope="o/r#7")
+        reply = llm_client._lm_hub_request("coding", "fix bug", request_scope="o/r#7")
+
+    assert reply == {"status": "ERROR", "code": "request_running"}
+    summary = worker_activity.summary(worker_activity.snapshot(), {"o/r#7"})
+    assert summary["executing"] == 1 and summary["entries"][0]["worker_name"] == "GPU North"

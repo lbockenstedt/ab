@@ -300,6 +300,8 @@ Mission Control worker badges distinguish **local/cloud requests** from **confir
 
 The existing **Settings → Mission Control** toggle (`dashboard_mission_control`, default on) also controls worker tracking and badges. Turning it off hides worker observations from the dashboard, fragment and JSON responses without hiding Working on now or changing running work.
 
+Repeated waits/status reads of one durable completion receipt share one observation, not extra workers. Fresh queued/worker proof can outlive AB's wait; terminal outcomes clear it, while transport uncertainty is not proof of stopping. Cached proof requires its explicit age and cannot extend its first expiry without a new live progress report, so status-only recovery can become unknown even while a worker is still active. These are observed owned completion requests, not a count of polling threads.
+
 ## Key commands / handlers
 
 - **Closed-issue recurrence:** a failed GitHub reopen is reported as failure and remains retryable; no recurrence comment is posted.

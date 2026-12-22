@@ -9,6 +9,7 @@ import threading
 import time
 import uuid
 
+import worker_activity
 from config_store import CONFIG_DIR, ProcessedStoreError, _atomic_write_json
 
 PATH = os.path.join(CONFIG_DIR, "local_requests.json")
@@ -29,6 +30,22 @@ def inconclusive(result):
 def settled(row):
     """Return True when a journal row holds a confirmed terminal result."""
     return isinstance(row, dict) and "result" in row and not inconclusive(row["result"])
+
+
+_TERMINAL_CODES = ("no_capacity", "no_hub", "not_configured", "invalid_request",
+                   "truncated_response", "invalid_response", "invalid_python", "inference_failed",
+                   "inference_timeout")
+
+
+def definitive(reply):
+    """Return True only for a confirmed terminal reply, the one test a cached result is keyed on.
+
+    Running, unknown and inconclusive replies are never terminal, so an unrecognized outcome
+    cannot clear observations."""
+    if not isinstance(reply, dict) or inconclusive(reply) or reply.get("request_state") in ("running", "unknown"):
+        return False
+    return (reply.get("request_state") == "done" or reply.get("status") == "SUCCESS"
+            or reply.get("code") in _TERMINAL_CODES)
 
 
 class ReceiptScope(str):
@@ -69,16 +86,40 @@ def _read():
     return data
 
 
-def _change(edit):
-    """Serialize strict atomic updates independently of mutable issue history."""
+def _change(edit, *, observe_key=None):
+    """Serialize strict atomic updates independently of mutable issue history.
+
+    After a successful write, still under the lock, worker activity observes what was committed.
+    Observation can never change this edit's result or raise into the caller."""
     with _LOCK:
         rows = _read()
+        before = {key: (row["scope"], row["request_id"]) for key, row in rows.items()}
         result = edit(rows)
         try:
             _atomic_write_json(PATH, rows)
         except OSError as exc:
             raise ProcessedStoreError("Could not persist local request identity") from exc
+        _observe(before, rows, observe_key)
         return result
+
+
+def _observe(before, rows, observe_key):
+    """Tell worker activity what this committed write decided; a failure is logged, never raised."""
+    try:
+        def identity(row):
+            """The journal identity worker activity keys its observations by."""
+            return (row["scope"], row["request_id"])
+        after = {identity(row) for row in rows.values()}
+        # A receipt that left the journal, or holds a confirmed result, is terminal.
+        clear = [pair for pair in before.values() if pair not in after]
+        clear += [identity(row) for row in rows.values() if settled(row)]
+        # Bind only an unresolved receipt; a settled one is cleared above, never re-bound.
+        bind = None
+        if observe_key in rows and "result" not in rows[observe_key]:
+            bind = identity(rows[observe_key])
+        worker_activity.observe_journal(bind=bind, clear=clear)
+    except Exception as exc:  # noqa: BLE001 - telemetry must never change a journal outcome
+        logging.getLogger("AppBuilder").warning("Local request observation skipped (%s)", type(exc).__name__)
 
 
 def pending(scope):
@@ -144,11 +185,12 @@ def _supports_progress(client):
 
 
 def _notify_progress(on_progress, info):
-    """Best-effort delivery of a queue/running status dict to on_progress."""
+    """Best-effort delivery of a queue/running status dict to on_progress; replies are cached proof."""
     if not callable(on_progress) or not isinstance(info, dict):
         return
     try:
-        on_progress(info)
+        with worker_activity.cached_status():
+            on_progress(info)
     except Exception:  # noqa: BLE001 — progress notifications are best-effort
         pass
 
@@ -172,7 +214,7 @@ def complete(client, payload, scope, timeout, *, on_progress=None, max_total_tim
         return row, True
 
     for _ in range(2):
-        row, fresh = _change(claim)
+        row, fresh = _change(claim, observe_key=key)
         if row is not None:
             break
         outcome = reconcile(scope, client)
@@ -214,10 +256,7 @@ def complete(client, payload, scope, timeout, *, on_progress=None, max_total_tim
         # Not cached: the row stays unresolved, so status can still recover a late result.
         return {"status": "ERROR", "code": "dispatch_outcome_unknown"}
     # Legacy hubs can finish a new request, but cannot reconcile a lost one.
-    terminal = state == "done" or reply.get("status") == "SUCCESS" or reply.get("code") in (
-        "no_capacity", "no_hub", "not_configured", "invalid_request",
-        "truncated_response", "invalid_response", "invalid_python", "inference_failed", "inference_timeout")
-    if terminal:
+    if definitive(reply):
         def cache(rows):
             """The result is durable before returning it; only its owner can consume it."""
             if key in rows:

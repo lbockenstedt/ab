@@ -12,6 +12,7 @@ import worker_activity
 def isolated_activity(monkeypatch):
     """Keep process-local observations out of neighboring tests."""
     monkeypatch.setattr(worker_activity, "_ROWS", {})
+    monkeypatch.setattr(worker_activity, "_TOKENS", {})
     monkeypatch.setitem(main.state, "active_tasks", {})
     monkeypatch.setattr(request_activity.config_store, "load_config", dict)
 
@@ -104,7 +105,10 @@ def test_pool_unknown_and_legacy_running_remain_unproven():
         return {"status": "ERROR", "code": "dispatch_outcome_unknown"}
 
     pool("coding", task_id="o/r:1")
-    assert worker_activity.summary(worker_activity.snapshot(), {"o/r:1"})["unknown"] == 1
+    # A fresh legacy reservation is a positive assignment observation; finishing unknown keeps it.
+    result = worker_activity.summary(worker_activity.snapshot(), {"o/r:1"})
+    assert result["executing"] == 0 and result["requests"]["local"] == 1
+    assert result["entries"][0]["state"] == "assigned"
 
 
 def test_scan_owner_is_frozen_and_panels_match_only_the_exact_pr(monkeypatch):

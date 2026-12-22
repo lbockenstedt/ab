@@ -3739,8 +3739,10 @@ def _lm_hub_request(task, prompt=None, response_format=None, request_scope=None,
     max_total = LM_COMPLETE_TIMEOUT_S + 3600
     if request_scope:
         import local_requests
-        req_kw = {"on_progress": _handle_progress, "max_total_timeout": max_total} if supports_progress else {}
-        reply = local_requests.complete(client, payload, request_scope, LM_COMPLETE_TIMEOUT_S, **req_kw)
+        # Always hand over the callback: complete() puts it on the wire only when the client supports
+        # it, but a status reply can still deliver cached proof through it.
+        reply = local_requests.complete(client, payload, request_scope, LM_COMPLETE_TIMEOUT_S,
+                                        on_progress=_handle_progress, max_total_timeout=max_total)
     elif supports_progress:
         wire_payload = {**payload, "notify_progress": True}
         reply = client.request_sync(
