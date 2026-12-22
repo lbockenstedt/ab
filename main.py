@@ -781,6 +781,8 @@ if not os.environ.get("AB_DISABLE_WORKERS"):
 # (see llm_proxy), so it's exempt from the WebUI session middleware above.
 from llm_proxy import router as _llm_proxy_router  # noqa: E402
 app.include_router(_llm_proxy_router)
+from submission_routes import router as _submission_router  # noqa: E402
+app.include_router(_submission_router)
 
 # ── Single-instance guard for the scan workers ────────────────────────────────
 # These threads start at IMPORT time, before uvicorn binds the port. So a second
@@ -847,6 +849,8 @@ def _acquire_worker_singleton():
 # AB_DISABLE_WORKERS: the updater hard-resets the checkout and restarts.
 if not os.environ.get("AB_DISABLE_WORKERS") and _acquire_worker_singleton():
     # Start each background worker as a daemon thread.
+    from submission_review import submission_review_worker
+    threading.Thread(target=submission_review_worker, daemon=True).start()
     threading.Thread(target=connectivity_worker, daemon=True).start()
     threading.Thread(target=heartbeat_worker, daemon=True).start()
     threading.Thread(target=poller_worker, daemon=True).start()

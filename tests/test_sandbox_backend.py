@@ -289,6 +289,15 @@ def test_docker_fallback_can_sever_network(fake_subprocess, tmp_path, monkeypatc
     assert argv[0] == "docker" and "none" in argv
 
 
+def test_nonroot_docker_refuses_when_network_isolation_requested(fake_subprocess, tmp_path, monkeypatch):
+    """The privileged helper has no network-isolation argument."""
+    monkeypatch.setattr(os, "geteuid", lambda: 501, raising=False)
+    calls = fake_subprocess({"docker"})
+    result = MOD["run_sandboxed_command"]("pytest", str(tmp_path), network=False)
+    assert MOD["_sandbox_infra_failure"](result)
+    assert not any(argv[0] == "sudo" for argv, _ in calls)
+
+
 # ── _sandbox_unavailable ────────────────────────────────────────────────────
 
 def test_infra_failure_is_distinguished_from_test_failure():
@@ -490,7 +499,8 @@ def _run_with(fn_name, results, *args):
 
     ns = dict(MOD)
     ns["run_sandboxed_command"] = runner
-    fn = types.FunctionType(MOD[fn_name].__code__, ns, fn_name)
+    fn = types.FunctionType(MOD[fn_name].__code__, ns, fn_name,
+                            MOD[fn_name].__defaults__)
     return seen, fn(*args)
 
 
@@ -528,6 +538,39 @@ def test_a_configured_per_repo_command_wins_over_the_smoke_test(tmp_path):
                           "lbockenstedt/kvm", {"repo_tests": {"lbockenstedt/kvm": "pytest -q tests"}})
     assert out == (True, None)
     assert [c for c, _ in seen] == ["pytest -q tests"]
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_isolated_verification_disables_network(tmp_path, configured):
+    """Both the fleet smoke test and configured test command must be isolated."""
+    repo = _smoke_repo(tmp_path)
+    seen = []
+
+    def runner(command, path, network=True, timeout=None):
+        seen.append(network)
+        return FakeCompleted("ok", "", 0)
+
+    ns = dict(MOD, run_sandboxed_command=runner)
+    verify = types.FunctionType(MOD["verify_fix"].__code__, ns, "verify_fix")
+    cfg = {"repo_tests": {"owner/repo": "pytest"}} if configured else {}
+    assert verify(str(repo), "owner/repo", cfg, network=False) == (True, None)
+    assert seen == [False]
+
+
+def test_isolated_verification_rejects_external_qa(tmp_path):
+    """External QA cannot prove the submitted code stayed off the network."""
+    passed, reason = MOD["verify_fix"](str(tmp_path), "owner/repo",
+                                       {"QA_API_URL": "https://example.invalid"}, network=False)
+    assert not passed
+    assert MOD["is_verification_infra_failure"](reason)
+
+
+def test_isolated_verification_rejects_external_qa_repository(tmp_path, monkeypatch):
+    """An environment-configured QA repository is also an external path."""
+    monkeypatch.setenv("QA_REPO", "owner/qa")
+    passed, reason = MOD["verify_fix"](str(tmp_path), "owner/repo", {}, network=False)
+    assert not passed
+    assert MOD["is_verification_infra_failure"](reason)
 
 
 def test_a_failed_per_repo_run_names_its_failures_on_the_logged_line(tmp_path, monkeypatch):
