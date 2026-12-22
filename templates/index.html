@@ -5845,12 +5845,22 @@
                             reject.type = 'button'; reject.textContent = 'Reject';
                             reject.className = 'text-red-600 font-bold';
                             reject.addEventListener('click', async () => {
-                                if (!confirm('Reject this submission and remove its patch?')) return;
+                                if (reject.disabled) return;
+                                if (reject.textContent !== 'Confirm rejection') {
+                                    reject.textContent = 'Confirm rejection';
+                                    return;
+                                }
+                                reject.disabled = true;
                                 try {
                                     await post('submissions/' + encodeURIComponent(submission.id) + '/reject', {});
                                     el('patch').textContent = '';
                                     await refresh();
-                                } catch (error) { message(error.message); }
+                                    showToast('Submission rejected and patch removed.', 'success');
+                                } catch (error) {
+                                    reject.disabled = false;
+                                    reject.textContent = 'Reject';
+                                    message(error.message);
+                                }
                             });
                             row.append(reject);
                         }

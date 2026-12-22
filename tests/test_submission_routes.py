@@ -179,6 +179,64 @@ setImmediate(async () => {
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.skipif(not shutil.which("node"), reason="Node.js is unavailable")
+def test_submission_ui_rejects_with_inline_confirmation_and_feedback():
+    """Rejection requires a second click, handles errors, and does not double-submit."""
+    html = (Path(__file__).resolve().parents[1] / "templates" / "index.html").read_text()
+    script = html.split("// Manage restricted submission keys and display quarantined patches as text.\n", 1)[1].split(
+        "async function runLlmDiag()", 1)[0]
+    runner = r"""
+const vm = require('node:vm');
+const elements = {};
+class Element {
+  constructor() { this.value = ''; this.textContent = ''; this.selectedOptions = []; this.events = {}; this.children = []; }
+  addEventListener(event, handler) { this.events[event] = handler; }
+  replaceChildren(...children) { this.children = children; }
+  append(child) { this.children.push(child); }
+}
+global.document = {
+  getElementById(id) { return elements[id] ||= new Element(); },
+  createElement() { return new Element(); }
+};
+global.Option = class {};
+global.confirm = () => { throw Error('native confirmation used'); };
+let posts = 0, fail = true, finishPost, toast;
+global.showToast = (message, type) => { toast = [message, type]; };
+global.fetch = async (url, opts = {}) => {
+  if (url.endsWith('/reject')) {
+    posts++;
+    if (fail) return {ok: false, json: async () => ({detail: 'rejection failed'})};
+    await new Promise(resolve => { finishPost = resolve; });
+    return {ok: true, json: async () => ({status: 'rejected'})};
+  }
+  let data = [];
+  if (url.endsWith('/submissions')) data = [{id: 'one', status: 'quarantined', repository: 'example/lm', title: 'Fix'}];
+  if (url.endsWith('/review-settings')) data = {enabled: false};
+  return {ok: true, json: async () => data};
+};
+vm.runInThisContext(process.argv[1]);
+setImmediate(async () => {
+  const reject = elements['submission-list'].children[0].children[1];
+  await reject.events.click();
+  if (posts || reject.textContent !== 'Confirm rejection') throw Error('missing inline confirmation');
+  await reject.events.click();
+  if (posts !== 1 || reject.disabled || reject.textContent !== 'Reject' ||
+      elements['submission-message'].textContent !== 'rejection failed') throw Error('failure not reset');
+  fail = false;
+  await reject.events.click();
+  const pending = reject.events.click();
+  await new Promise(resolve => setImmediate(resolve));
+  await reject.events.click();
+  if (posts !== 2 || !reject.disabled) throw Error('duplicate rejection');
+  finishPost();
+  await pending;
+  if (!toast || toast[1] !== 'success') throw Error('missing success toast');
+});
+"""
+    result = subprocess.run(["node", "-e", runner, script], text=True, capture_output=True, check=False)
+    assert result.returncode == 0, result.stderr
+
+
 def test_real_app_session_boundary(tmp_path, monkeypatch):
     """The actual middleware protects admin routes while keys access only intake."""
     import main
