@@ -3051,6 +3051,10 @@ def _run_reviewer_turn(prompt, system_prompt, reviewer_candidate, task_id, repo,
     # shape the adapter accepts as text. The diff and full file context are
     # already in the prompt, so the verdict is still evidence-based.
     from local_repo_agent import LocalAgentResponseError
+    # Pool-only repeat guard state: the last executed fetch (key and whether it
+    # returned content), its consecutive failures, and a repeat already answered once.
+    last_key, last_ok, fail_streak = None, False, 0
+    repeat_key = None
     # Each turn: call the model with the fetch tool available.
     for _ in range(_REVIEW_TOOL_MAX_ITER):
         try:
@@ -3083,6 +3087,7 @@ def _run_reviewer_turn(prompt, system_prompt, reviewer_candidate, task_id, repo,
         # Record the assistant turn, then run each tool call.
         messages.append({"role": "assistant", "content": _cap_assistant(text),
                          "tool_calls": tool_calls})
+        wrap_up = False
         for tc in tool_calls:
             # Tool name and its arguments (JSON string or dict).
             fn = tc.get("function") or {}
@@ -3092,19 +3097,54 @@ def _run_reviewer_turn(prompt, system_prompt, reviewer_candidate, task_id, repo,
                 args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
             except Exception:  # noqa: BLE001
                 args = {}
-            # Fetch the file while under the per-review file budget.
-            if name == "fetch_repo_file" and files_fetched < _REVIEW_TOOL_MAX_FILES:
-                files_fetched += 1
-                out = _fetch_repo_file_for_review(
-                    repo, head_sha, str(args.get("path") or ""),
-                    checkout_path=repo_checkout_path,
-                    pattern=(str(args["pattern"]) if args.get("pattern") else None))
-            # Over budget, or an unknown tool: return an error the model can see.
-            elif name == "fetch_repo_file":
-                out = {"error": "file-fetch budget exhausted for this review (%d files) "
-                                "— decide from what you've already seen" % _REVIEW_TOOL_MAX_FILES}
+            fetch_key = (str(args.get("path") or ""),
+                         str(args["pattern"]) if args.get("pattern") else None)
+            # Pool-only guard: a sole call repeating the previous fetch (same path and
+            # pattern) is a loop unless it is one retry after a failure.
+            same = (local_adapter is not None and len(tool_calls) == 1
+                    and name == "fetch_repo_file" and last_key is not None and fetch_key == last_key)
+            if same and last_ok and repeat_key == fetch_key:
+                # Second identical repeat of a successful fetch: end the tools.
+                wrap_up = True
+                out = {"error": "repeated the same fetch_repo_file call again. No further "
+                                "file tools run for this review; reply with the verdict now."}
+            elif same and last_ok:
+                # First repeat of a successful fetch: answer without fetching again.
+                repeat_key = fetch_key
+                out = {"error": "already fetched: this exact fetch_repo_file call (same path "
+                                "and pattern) was answered by the previous result. Do not repeat "
+                                "it. Choose a different file or pattern, or finish with your verdict."}
+            elif same and fail_streak >= 2:
+                # Two failures and still asked for the same file: no evidence, so fail the seat.
+                raise LocalAgentResponseError(
+                    "Local repository agent repeated a fetch_repo_file call (%s) that failed "
+                    "twice; no evidence for a verdict" % fetch_key[0])
             else:
-                out = {"error": f"unknown tool: {name}"}
+                # A new request, or the one allowed retry after a failure.
+                repeat_key = None
+                # Fetch the file while under the per-review file budget.
+                if name == "fetch_repo_file" and files_fetched < _REVIEW_TOOL_MAX_FILES:
+                    files_fetched += 1
+                    out = _fetch_repo_file_for_review(
+                        repo, head_sha, fetch_key[0],
+                        checkout_path=repo_checkout_path, pattern=fetch_key[1])
+                    if "content" in out:
+                        last_key, last_ok, fail_streak = fetch_key, True, 0
+                    else:
+                        fail_streak = fail_streak + 1 if same else 1
+                        last_key, last_ok = fetch_key, False
+                        if fail_streak >= 2:
+                            out = dict(out, note="this fetch has now failed twice. Do not request "
+                                                 "it again: choose another file or pattern, or reply "
+                                                 "with your verdict.")
+                # Over budget, or an unknown tool: return an error the model can see.
+                elif name == "fetch_repo_file":
+                    last_key, last_ok, fail_streak = None, False, 0
+                    out = {"error": "file-fetch budget exhausted for this review (%d files) "
+                                    "— decide from what you've already seen" % _REVIEW_TOOL_MAX_FILES}
+                else:
+                    last_key, last_ok, fail_streak = None, False, 0
+                    out = {"error": f"unknown tool: {name}"}
             # Feed the tool result back to the model, capped in size. The cap is
             # deliberately tighter than the inline-context budget: a reviewer that
             # fetches several large files would otherwise re-grow the conversation
@@ -3112,6 +3152,12 @@ def _run_reviewer_turn(prompt, system_prompt, reviewer_candidate, task_id, repo,
             messages.append({"role": "tool", "name": name or "unknown",
                              "content": json.dumps(out)[:_REVIEW_CONTEXT_MAX_CHARS // 2],
                              "tool_call_id": tc.get("id") or f"call_{name}"})
+        # A multi-call turn never primes the sole-call repeat guard for the next turn.
+        if len(tool_calls) != 1:
+            last_key, last_ok, fail_streak, repeat_key = None, False, 0, None
+        # Every assistant tool call now has its tool response; stop to the wrap-up.
+        if wrap_up:
+            break
     # Reached either by exhausting the iteration budget or by a narration-only
     # turn above. In both cases `last_text` is something the model said while
     # still mid-investigation — the narration alongside its final tool call

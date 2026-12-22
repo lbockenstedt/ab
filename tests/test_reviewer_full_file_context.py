@@ -376,7 +376,9 @@ def test_local_review_dispatch_signal_is_never_swallowed(fail_at_wrapup):
             DIFF, "sys", {"provider": "lm", "lm_task": "review"}, "t", None, None,
             repo_checkout_path="/checkout")
     assert err.value is marker
-    assert len(turns) == (ns["_REVIEW_TOOL_MAX_ITER"] + 1 if fail_at_wrapup else 1)
+    # The model repeats one fetch: the first call fetches, the next is answered
+    # "already fetched", the third stops to the wrap-up, which then fails.
+    assert len(turns) == (4 if fail_at_wrapup else 1)
     assert cloud_calls == []
 
 
