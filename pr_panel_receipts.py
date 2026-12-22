@@ -4,8 +4,12 @@ Each ordinary panel (panel 1 = skeptical review, panel 2 = state-logic review)
 runs under a fixed owner scope, ``pr-review:<repo>#<n>:panel<k>``, so every
 inference it journals in local_requests belongs to exactly one PR and panel.
 Preflight queries only status; panel runners dispatch through the existing
-review engine. Acknowledgement discards only an operator-confirmed stopped
-panel's scope, leaving the other panel's receipts untouched.
+review engine. Acknowledgement discards only the operator-confirmed stopped
+request of one panel, leaving its other rows and the other panel's receipts
+untouched. An unknown-outcome envelope (the hub's wait ended, the worker may
+still run) is never a result: it holds the panel until status proves an
+outcome or an operator confirms the request stopped. This is not automatic
+recovery; a safe automatic retry needs worker-side proof the job stopped.
 """
 import contextlib
 import hashlib
@@ -97,7 +101,8 @@ def _record_key(repo, number):
 
 def _unresolved(scope):
     """Return the request IDs of this scope's rows that have no durable result yet."""
-    return sorted(row["request_id"] for row in local_requests.pending(scope).values() if "result" not in row)
+    return sorted(row["request_id"] for row in local_requests.pending(scope).values()
+                  if not local_requests.settled(row))
 
 
 def _persist_hold(repo, number, panel, head_sha):
@@ -147,7 +152,7 @@ def _tracked_done(scope, hold_id):
         rows = local_requests.pending(scope).values()
     except Exception:  # noqa: BLE001 - an unreadable journal is never proof
         return False
-    return any(row["request_id"] == hold_id and "result" in row for row in rows)
+    return any(row["request_id"] == hold_id and local_requests.settled(row) for row in rows)
 
 
 def _clear_hold(repo, number, hold):
@@ -277,10 +282,12 @@ def acknowledge_panel_hold(repo, number, marker_id):
     equals ``marker_id``, so the caller's fix path continues unchanged. For an
     ordinary hold, the review claim is taken, the scope must match this PR and
     panel, the unresolved request ID must equal ``marker_id``, and status must be
-    exactly "unknown". Then only that scope is discarded, and the hold is removed
-    and saved. A refused status, a busy claim or a failed save raises
-    ReviewPersistenceError, changes nothing, and keeps the hold. A retry after a
-    failed save is safe: the journal rows are already gone and the hold remains."""
+    exactly "unknown" (no row of the scope running or unreachable). Then only that
+    exact unresolved row is discarded, and the hold is removed and saved. A
+    refused status, a busy claim or a failed save raises ReviewPersistenceError,
+    changes nothing, and keeps the hold. A retry after a failed save is safe:
+    the marker row is already gone, so only the hold is cleared. A cached
+    unknown-outcome envelope counts as unresolved (local_requests.settled)."""
     key = _record_key(repo, number)
     with app_state._task_state_lock:
         hold = ((app_state.state.get("pr_reviews") or {}).get(key) or {}).get("local_hold")
@@ -295,17 +302,22 @@ def acknowledge_panel_hold(repo, number, marker_id):
             unresolved = _unresolved(scope)
         except Exception as exc:  # noqa: BLE001 - corrupt journal fails closed
             raise ReviewPersistenceError("panel %s journal unreadable" % panel) from exc
-        if unresolved:
-            if marker_id not in unresolved:
-                raise ReviewPersistenceError("panel %s hold no longer matches its request" % panel)
+        # The marker is gone or has a confirmed result (a retry after a failed hold save, or a
+        # late completion): only the hold goes. Any other unresolved row keeps its journal entry,
+        # and the next preflight holds it again before any dispatch.
+        if marker_id in unresolved:
             try:
                 state = local_requests.status(scope)
             except Exception as exc:  # noqa: BLE001 - status failure is never evidence of stopped work
                 raise ReviewPersistenceError("panel %s status unavailable" % panel) from exc
+            # status() reports "running" or "unavailable" when ANY row of the scope is, so a
+            # known-running sibling refuses the acknowledgement rather than being discarded.
             if state != "unknown":
                 raise ReviewPersistenceError("panel %s is %s; not acknowledged" % (panel, state))
             try:
-                local_requests.acknowledge_stopped(scope)
+                # Only the exact marker row, and only while it is still unresolved; confirmed
+                # results and other requests of this scope stay, so nothing is replayed.
+                local_requests.acknowledge_stopped(scope, [marker_id])
             except Exception as exc:  # noqa: BLE001 - a failed removal keeps the hold
                 raise ReviewPersistenceError("panel %s acknowledgement not saved" % panel) from exc
         with app_state._task_state_lock:
