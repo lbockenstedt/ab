@@ -16,7 +16,8 @@ POOL_TOOL_SYSTEM = (
     "the checkout, return ONLY a JSON object of this form: "
     '{"tool_calls":[{"function":{"name":"<offered tool name>","arguments":{"<argument name>":"<value>"}}}]}. '
     "Angle-bracket text is a placeholder, not data: never copy it. Use only the "
-    "tools offered in this request, and only real paths from the repository. "
+    "tools offered in this request. For reads, use existing repository paths. "
+    "When create_file is offered, you may use a new repository-relative path. "
     "Do not repeat a tool call whose result you already have. Arguments are JSON "
     "objects. The host "
     "executes them and supplies the results on the next turn. When finished, "
