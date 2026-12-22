@@ -88,3 +88,25 @@ def test_corrupt_journal_raises_instead_of_reporting_idle(receipts):
     path.write_text("invalid json")
     with pytest.raises(local_requests.ProcessedStoreError):
         local_requests.unresolved_fix_status()
+
+
+def test_wrapped_unknown_done_reply_never_clears_the_update(receipts):
+    """The hub's "done" wrapper around dispatch_outcome_unknown is not proof a fix stopped."""
+    path, client = receipts
+    _write(path, _row("pr-fix:a/b#7"))
+    client.request_sync = lambda *args, **kwargs: {
+        "status": "ERROR", "code": "dispatch_outcome_unknown", "request_state": "done"}
+    assert local_requests.unresolved_fix_status() == "unknown"
+    assert local_requests.unresolved_fix_status() == "unknown"
+    assert "result" not in next(iter(json.loads(path.read_text()).values()))
+
+
+def test_legacy_cached_unknown_fix_result_still_defers_the_update(receipts):
+    """An older build's cached unknown envelope reads as unresolved, so self-update waits."""
+    path, client = receipts
+    _write(path, _row("a/b:7", result={"status": "ERROR", "code": "dispatch_outcome_unknown",
+                                       "request_state": "done"}))
+    client.request_sync = lambda *args, **kwargs: {"request_state": "unknown"}
+    assert local_requests.unresolved_fix_status() == "unknown"
+    client.request_sync = lambda *args, **kwargs: {"status": "SUCCESS", "request_state": "done"}
+    assert local_requests.unresolved_fix_status() == "clear"
