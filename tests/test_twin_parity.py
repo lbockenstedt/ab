@@ -265,7 +265,10 @@ def _should_remediate():
     # _clears_merge_bar is only reached once findings are clear; stub it so the
     # findings branches under test can be exercised in isolation.
     ns = {"DEFAULT_TARGET_SCORE": 0.95, "logger": _NoLog(),
-          "_clears_merge_bar": lambda *a, **k: (True, 0.90)}
+          "_clears_merge_bar": lambda *a, **k: (True, 0.90),
+          "_NO_FIX_STATUSES": ("dispatch_outcome_unknown", "local_unavailable")}
+    # The real shared hold check should_remediate calls first.
+    exec(_extract("remediation_hold_reason", src), ns)
     exec(_extract("should_remediate", src), ns)
     return ns["should_remediate"]
 
