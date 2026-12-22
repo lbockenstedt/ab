@@ -2354,12 +2354,24 @@
                             <select id="submission-key-repos" multiple class="w-full p-2 text-sm rounded border border-slate-300"></select>
                             <div class="flex gap-2">
                                 <button type="button" id="submission-key-create" class="btn-primary px-3 py-2 rounded text-xs">Create key</button>
-                                <button type="button" id="submission-refresh" class="btn-sec px-3 py-2 rounded text-xs">Refresh</button>
                             </div>
                             <div id="submission-message" role="status" class="text-xs"></div>
-                            <label for="submission-new-key" class="text-xs text-slate-600">New key (shown once)</label>
-                            <textarea id="submission-new-key" readonly rows="2" class="w-full p-2 text-xs rounded border border-slate-300"></textarea>
-                            <div id="submission-keys" class="text-xs"></div>
+                            <div id="submission-new-key-panel" hidden>
+                                <label for="submission-new-key" class="text-xs text-slate-600">New key (shown once)</label>
+                                <textarea id="submission-new-key" readonly rows="2" class="w-full p-2 text-xs rounded border border-slate-300"></textarea>
+                            </div>
+                            <div class="flex items-center justify-between gap-2">
+                                <h6 class="text-sm font-semibold text-slate-700">Existing code submission keys</h6>
+                                <button type="button" id="submission-refresh" class="btn-sec px-3 py-2 rounded text-xs">Refresh</button>
+                            </div>
+                            <p class="text-xs text-slate-500">Secret values are shown only when created. Keys listed below remain active until revoked.</p>
+                            <div id="submission-keys-message" role="status" class="text-xs">Loading keys...</div>
+                            <div class="overflow-x-auto">
+                                <table class="w-full text-xs text-left whitespace-nowrap">
+                                    <thead><tr><th class="p-2">Name</th><th class="p-2">Status</th><th class="p-2">Actions</th><th class="p-2">Allowed repositories</th></tr></thead>
+                                    <tbody id="submission-keys"></tbody>
+                                </table>
+                            </div>
                             <h6 class="text-xs font-semibold text-slate-700">Quarantined submissions</h6>
                             <div id="submission-list" class="text-xs"></div>
                             <pre id="submission-review" class="text-xs whitespace-pre-wrap overflow-auto"></pre>
@@ -5794,10 +5806,59 @@
             const post = (path, body) => call(path, {
                 method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)
             });
-            const refresh = async () => {
+            // Keep credential controls independent of unrelated submission-panel failures.
+            const refreshKeys = async () => {
+                el('keys-message').textContent = 'Loading keys...';
                 try {
-                    const [repos, keys, submissions, settings, publication] = await Promise.all([
-                        call('repositories'), call('keys'), call('submissions'), call('review-settings'),
+                    const keys = await call('keys');
+                    const rows = keys.map(key => {
+                        const row = document.createElement('tr');
+                        const name = document.createElement('td');
+                        const status = document.createElement('td');
+                        const actions = document.createElement('td');
+                        const repositories = document.createElement('td');
+                        [name, status, actions, repositories].forEach(cell => { cell.className = 'p-2'; });
+                        name.textContent = key.name;
+                        status.textContent = key.revoked ? 'Revoked' : 'Active';
+                        repositories.textContent = key.repositories.join(', ');
+                        if (!key.revoked) {
+                            const button = document.createElement('button');
+                            button.type = 'button'; button.textContent = 'Revoke';
+                            button.className = 'text-red-600 font-bold';
+                            button.addEventListener('click', async () => {
+                                if (button.disabled) return;
+                                if (button.textContent !== 'Confirm revoke') {
+                                    button.textContent = 'Confirm revoke';
+                                    return;
+                                }
+                                button.disabled = true;
+                                try {
+                                    await post('keys/' + encodeURIComponent(key.id) + '/revoke', {});
+                                    status.textContent = 'Revoked';
+                                    actions.replaceChildren();
+                                    message('Key revoked. New requests using it will be refused.');
+                                    await refreshKeys();
+                                } catch (error) {
+                                    button.disabled = false;
+                                    button.textContent = 'Revoke';
+                                    message('Could not revoke key: ' + error.message);
+                                }
+                            });
+                            actions.append(button);
+                        }
+                        row.append(name, status, actions, repositories);
+                        return row;
+                    });
+                    el('keys').replaceChildren(...rows);
+                    el('keys-message').textContent = keys.length ? '' : 'No code submission keys have been created.';
+                } catch (error) {
+                    el('keys-message').textContent = 'Could not load existing keys: ' + error.message;
+                }
+            };
+            const refreshDetails = async () => {
+                try {
+                    const [repos, submissions, settings, publication] = await Promise.all([
+                        call('repositories'), call('submissions'), call('review-settings'),
                         call('publication-settings')
                     ]);
                     el('review-enabled').checked = settings.enabled;
@@ -5808,23 +5869,6 @@
                         option.selected = selected.has(repo);
                         return option;
                     }));
-                    el('keys').replaceChildren();
-                    keys.forEach(key => {
-                        const row = document.createElement('div');
-                        row.textContent = key.name + ' — ' + key.repositories.join(', ') +
-                            (key.revoked ? ' (revoked)' : ' ');
-                        if (!key.revoked) {
-                            const button = document.createElement('button');
-                            button.type = 'button'; button.textContent = 'Revoke';
-                            button.className = 'text-red-600 font-bold';
-                            button.addEventListener('click', async () => {
-                                try { await post('keys/' + encodeURIComponent(key.id) + '/revoke', {}); await refresh(); }
-                                catch (error) { message(error.message); }
-                            });
-                            row.append(button);
-                        }
-                        el('keys').append(row);
-                    });
                     el('list').replaceChildren();
                     submissions.forEach(submission => {
                         const row = document.createElement('div');
@@ -5876,6 +5920,8 @@
                     });
                 } catch (error) { message(error.message); }
             };
+            // Start both panels together without making the key list wait for the other panel.
+            const refresh = () => Promise.all([refreshKeys(), refreshDetails()]);
             el('refresh').addEventListener('click', refresh);
             el('review-enabled').addEventListener('change', async () => {
                 try {
@@ -5893,6 +5939,7 @@
                 const button = el('key-create');
                 button.disabled = true;
                 el('new-key').value = '';
+                el('new-key-panel').hidden = true;
                 try {
                     const bytes = crypto.getRandomValues(new Uint8Array(32));
                     const key = 'absub_' + btoa(String.fromCharCode(...bytes))
@@ -5905,6 +5952,7 @@
                         key_sha256: keySha256
                     });
                     el('new-key').value = key;
+                    el('new-key-panel').hidden = false;
                     message('Copy this key now; it will not be shown again.');
                     await refresh();
                 } catch (error) { message(error.message); }
