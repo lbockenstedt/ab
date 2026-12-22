@@ -553,6 +553,31 @@ def _clears_merge_bar(rec, config):
     return True, threshold
 
 
+# Remediation or panel states in which no automatic fix may run: a dispatch whose
+# outcome is unknown, or a local seat that could not be reached.
+_NO_FIX_STATUSES = ("dispatch_outcome_unknown", "local_unavailable")
+
+
+def remediation_hold_reason(rec):
+    """Pure: why no automatic fix may run on this review record, or "" when none.
+
+    The one list of holds every remediation trigger honours, so a new trigger
+    (such as the CI repair for AI Fix PRs) cannot miss one: a human override, a
+    local hold or in-flight marker, an unresolved remediation dispatch, and an
+    unresolved dispatch or unreachable seat on EITHER panel -- even when the
+    other panel gave a verdict."""
+    rec = rec or {}
+    if rec.get("human_override"):
+        return "human review override awaits a separate merge"
+    if rec.get("local_hold") or rec.get("local_in_flight"):
+        return "local remediation requires human review"
+    if rec.get("auto_remediate_status") in _NO_FIX_STATUSES:
+        return "local remediation requires human review"
+    if any(s in _NO_FIX_STATUSES for s in (rec.get("panel_status"), rec.get("panel2_status"))):
+        return "local review requires human attention"
+    return ""
+
+
 def should_remediate(rec, config):
     """THE SINGLE CHOKE POINT that defines AppBuilder's remediation OBJECTIVE.
 
@@ -581,15 +606,10 @@ def should_remediate(rec, config):
     # No review record: nothing to act on.
     if not rec:
         return False, "no review record yet", 0.0
-    if rec.get("human_override"):
-        return False, "human review override awaits a separate merge", 0.0
-    if rec.get("local_hold") or rec.get("local_in_flight"):
-        return False, "local remediation requires human review", 0.0
-    if rec.get("auto_remediate_status") in ("dispatch_outcome_unknown", "local_unavailable"):
-        return False, "local remediation requires human review", 0.0
-    if any(s in ("dispatch_outcome_unknown", "local_unavailable")
-           for s in (rec.get("panel_status"), rec.get("panel2_status"))):
-        return False, "local review requires human attention", 0.0
+    # Holds that stop every automatic fix (shared with ai_fix_ci_repair_ready).
+    hold = remediation_hold_reason(rec)
+    if hold:
+        return False, hold, 0.0
 
     # Each panel's status (set when it failed to run).
     panel_status = rec.get("panel_status")
@@ -948,6 +968,71 @@ def _rework_comment(rec, config, head_sha):
 
 
 DOCS_ONLY_SKIP = "documentation-only PR — reviewed but not accuracy-gated"
+
+# Appended to the CI failure on an AI Fix PR that both panels are content with.
+AI_FIX_CI_NO_EVIDENCE = ("; no failing-test evidence is available to a coder, so no automatic "
+                         "fix was dispatched and no attempt was charged")
+
+
+def ai_fix_ci_repair_ready(rec, head_sha, head_ref):
+    """Pure: (ready, why) -- may CI be read for a repair of AppBuilder's own fix PR?
+
+    should_remediate is driven by the panels, which judge the diff and never see
+    CI, so an AI Fix PR both panels approved but whose build is red is held for
+    a person ("needs human review ... click Fix").
+
+    Ready only when:
+    - the PR is AB's own fix branch;
+    - the review on record is for THIS head (a stale record says nothing about
+      this build);
+    - at least one panel actually gave a verdict (an outage is not something an
+      edit can clear);
+    - no hold from remediation_hold_reason is set, on either panel.
+    The caller then reads CI."""
+    from branch_policy import AUTO_BRANCH_PREFIXES_BY_KIND
+    # Only AppBuilder's own fix PRs ("AI Fix #N" on bug/).
+    if not str(head_ref or "").startswith(AUTO_BRANCH_PREFIXES_BY_KIND["bug"]):
+        return False, "not an AppBuilder fix PR"
+    # The review must be the one for this head.
+    if not rec or not head_sha or rec.get("head") != head_sha:
+        return False, "no review recorded for this head yet"
+    # Exactly the holds should_remediate honours, including either panel's.
+    hold = remediation_hold_reason(rec)
+    if hold:
+        return False, hold
+    # At least one panel must have run.
+    ran = [v for v, st in ((rec.get("panel_verdict"), rec.get("panel_status")),
+                           (rec.get("panel2_verdict"), rec.get("panel2_status")))
+           if v is not None and not st]
+    if not ran:
+        return False, "no panel verdict for this head"
+    return True, ""
+
+
+def _ai_fix_ci_failure(repo_full_name, pr, rec, head_sha, config):
+    """A description of the red build on AppBuilder's own fix PR at its reviewed
+    head, else "". Reads CI only when ai_fix_ci_repair_ready holds.
+
+    The description names only the failing checks: head_ci_conclusion has no
+    failing-test or log evidence, so the caller records it and does NOT dispatch
+    a coder on it (see maybe_auto_remediate)."""
+    head_ref = getattr(getattr(pr, "head", None), "ref", "") or ""
+    ready, _why = ai_fix_ci_repair_ready(rec, head_sha, head_ref)
+    if not ready:
+        return ""
+    # Ground truth: the CI verdict for this head (any lookup error means "no").
+    try:
+        import os
+        from pr_actions import head_ci_conclusion
+        token = config.get("GITHUB_TOKEN") or os.environ.get("GITHUB_TOKEN", "")
+        ci_state, details = head_ci_conclusion(repo_full_name, head_sha, token)
+    except Exception as e:  # noqa: BLE001 -- no CI verdict, no CI-driven fix
+        logger.debug("maybe_auto_remediate: CI lookup skipped for %s#%s: %s",
+                     repo_full_name, getattr(pr, "number", "?"), e)
+        return ""
+    if ci_state != "failure":
+        return ""
+    return "CI is failing on AppBuilder fix PR head %s (%s)" % (head_sha[:8], details or "see checks")
 
 
 def skips_docs_only(pr_files, config):
@@ -1875,6 +1960,14 @@ def maybe_auto_remediate(
     # recommendation trigger a repair instead of just being published.
     should, reason, deficit = should_remediate(rec, config)
     if not should:
+        # The panels are content, but AB's own fix PR may still have a red build.
+        # Only the failing check names are known: a coder asked to fix that would
+        # get a green review and no failure to work from, and would spend the
+        # attempt budget guessing. Record the failure on the PR (visible, no
+        # attempt charged) and dispatch nothing until failure evidence exists.
+        ci_reason = _ai_fix_ci_failure(repo_full_name, pr, rec, head_sha, config)
+        if ci_reason:
+            return _skip(ci_reason + AI_FIX_CI_NO_EVIDENCE, auto_remediate_deficit=0.0)
         return _skip(reason, auto_remediate_deficit=0.0)
     logger.info("maybe_auto_remediate: %s — %s (deficit %.2f)", key, reason, deficit)
     update_pr_review(repo_full_name, pr.number, auto_remediate_reason=reason,

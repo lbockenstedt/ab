@@ -1266,6 +1266,7 @@ FAILED_RETRY_STATUSES = ("failed", "non-actionable")
 NEEDS_HUMAN_LABEL = "ab-needs-human"
 NONRECURRING_FIX_FAILURES = frozenset({
     "no_json", "no_edits", "edit_anchor_miss", "review_rejected", "held_no_model",
+    "pr_closed_unmerged",
 })
 # Transient infrastructure failures that should retry with backoff, never needs_human.
 TRANSIENT_INFRA_FAILURES = frozenset({"empty_response", "lm_pool_deferred", "provider_timeout", "rate_limited"})
@@ -1551,17 +1552,45 @@ def close_shipped_features(gh_current, config, limit=SHIPPED_CHECK_PER_CYCLE, sh
     return sorted(changed)
 
 
+# Record statuses of a published AI Fix whose PR merge closes (or resolves) the issue.
+_AI_FIX_PR_STATUSES = ("pending_verification", "fixed", "resolved", "pr_opened")
+# Of those, the states that still wait on the PR: one closed unmerged goes back to retry.
+_AI_FIX_PR_AWAITING = ("pending_verification", "pr_opened")
+# Fields that identify a record's decision. The sweep reads the record, then talks to
+# GitHub; it changes the record only if none of these moved meanwhile (a new
+# publication, an operator's decision or the state sync), so a newer decision wins.
+_FIX_RECORD_IDENTITY = ("status", "status_before_close", "pr_url", "commit", "timestamp",
+                        "issue_closed_at", "needs_human_at")
+
+
+def _fix_record_identity(rec):
+    """The decision-identifying fields of a processed record, for a compare-and-set."""
+    return tuple((rec or {}).get(k) for k in _FIX_RECORD_IDENTITY)
+
+
 def close_merged_ai_fixes(gh_current, config, limit=SHIPPED_CHECK_PER_CYCLE, shared=None):
     """Close open GitHub issues for merged AI Fix PRs and reconcile resolved zombies.
 
     Finds two candidate sets without issue_closed_at:
       (a) Records with status in (pending_verification, fixed, resolved, pr_opened)
           and pr_url matching _PR_URL_RE, where PR is merged to dev or deployed branch.
+          Also records whose status is "closed" by the GitHub state sync while the
+          fix PR was still open (status_before_close is one of those statuses).
       (b) Records with status == "resolved" and no pr_url (already_fixed/zombie records).
 
     For (a): fetch PR, check if merged to dev/deployed branch, fetch issue, close if open.
+    An issue that is already closed is never reopened or edited: its record is only
+    reconciled to "resolved", because the merged PR is what fixed it.
+    A PR closed WITHOUT merging, on a record still waiting for it with its issue
+    open, sends the record back to the failed-retry lane ("pr_closed_unmerged"):
+    the scanner would otherwise skip the issue forever (pending_verification with a
+    commit), and failed_retry_decision bounds the retries and hands it to a human.
     For (b): fetch issue, close if open with comment.
 
+    Every record change is a compare-and-set: it applies only while the record's
+    decision fields (_FIX_RECORD_IDENTITY) still equal the ones this sweep read,
+    so a new publication, an operator's decision or the state sync made meanwhile
+    is never overwritten; the next sweep looks again.
     Atomically persist fix_close_checked_at (and issue_closed_at/status for closed).
     Returns sorted list of closed issue_ids.
     """
@@ -1575,20 +1604,30 @@ def close_merged_ai_fixes(gh_current, config, limit=SHIPPED_CHECK_PER_CYCLE, sha
             continue
         status = rec.get("status")
         pr_url = rec.get("pr_url")
-        if (status in ("pending_verification", "fixed", "resolved", "pr_opened")
+        # A record the state sync closed before its PR merged still awaits that PR.
+        pr_status = rec.get("status_before_close") if status == "closed" else status
+        if (pr_status in _AI_FIX_PR_STATUSES
                 and pr_url and _PR_URL_RE.search(str(pr_url))):
-            candidates.append((issue_id, rec, "pr_based"))
+            candidates.append((issue_id, dict(rec), "pr_based"))
         elif status == "resolved" and not pr_url:
-            candidates.append((issue_id, rec, "zombie"))
+            candidates.append((issue_id, dict(rec), "zombie"))
 
     # Sort by oldest unset fix_close_checked_at first
     candidates.sort(key=lambda x: x[1].get("fix_close_checked_at") or "")
 
     closed_issues = []
+    reconciled = []
+    unmerged = {}  # issue_id -> the closed PR's url
     checked_ids = []
+    seen = {}  # issue_id -> the record identity this sweep acted on
+
+    def unchanged(issue_id):
+        """True while the stored record still has the identity this sweep read."""
+        return _fix_record_identity(load_processed().get(issue_id)) == seen[issue_id]
 
     for issue_id, rec, kind in candidates[:limit]:
         checked_ids.append(issue_id)
+        seen[issue_id] = _fix_record_identity(rec)
         try:
             if kind == "pr_based":
                 # Fetch PR from pr_url
@@ -1599,8 +1638,17 @@ def close_merged_ai_fixes(gh_current, config, limit=SHIPPED_CHECK_PER_CYCLE, sha
                 pr_repo = gh_current.get_repo(pr_repo_name)
                 pr = pr_repo.get_pull(int(pr_num))
 
-                # Check if PR qualifies for closing
+                # Not merged: a PR closed unmerged frees an issue still waiting on it.
                 if not pr.merged:
+                    # Effective status of this record (not the candidate-time pr_status): a
+                    # state-synced closed record still awaits its PR when status_before_close says so.
+                    rec_status = rec.get("status_before_close") if rec.get("status") == "closed" else rec.get("status")
+                    if ((getattr(pr, "state", "") or "").lower() == "closed"
+                            and rec_status in _AI_FIX_PR_AWAITING):
+                        repo_name, _, number = issue_id.rpartition(":")
+                        repo = pr_repo if repo_name == pr_repo_name else gh_current.get_repo(repo_name)
+                        if repo.get_issue(int(number)).state == "open":
+                            unmerged[issue_id] = getattr(pr, "html_url", None) or rec.get("pr_url")
                     continue
 
                 # Determine if PR is on dev or deployed branch
@@ -1616,16 +1664,26 @@ def close_merged_ai_fixes(gh_current, config, limit=SHIPPED_CHECK_PER_CYCLE, sha
                 issue = repo.get_issue(int(number))
 
                 if issue.state != "closed":
+                    # A record changed since it was read (a newer decision): leave it.
+                    if not unchanged(issue_id):
+                        continue
                     # Post concise comment
                     issue.create_comment(
                         f"✅ **AppBuilder** — merged: {pr.html_url} to `{pr.base.ref}`. "
                         f"Closing issue.")
                     main._apply_closed_label(repo, issue, issue_id)
                     issue.edit(state="closed")
+                    # The fix landed only now: tell an LM bug report it is fixed (best effort).
+                    from fix_engine import _notify_bug_fixed
+                    _notify_bug_fixed(issue)
                     closed_issues.append(issue_id)
                     # Update record
                     rec["issue_closed_at"] = now
                     rec["status"] = "resolved"
+                else:
+                    # Already closed (before the merge, or by a person): record the
+                    # merge without reopening, commenting on or relabelling it.
+                    reconciled.append(issue_id)
             elif kind == "zombie":
                 # Fetch issue and close if open
                 repo_name, _, number = issue_id.rpartition(":")
@@ -1633,6 +1691,9 @@ def close_merged_ai_fixes(gh_current, config, limit=SHIPPED_CHECK_PER_CYCLE, sha
                 issue = repo.get_issue(int(number))
 
                 if issue.state != "closed":
+                    # A record changed since it was read (a newer decision): leave it.
+                    if not unchanged(issue_id):
+                        continue
                     # Post concise comment
                     issue.create_comment(
                         f"✅ **AppBuilder** — resolved: {rec.get('resolution') or 'resolved'}. "
@@ -1651,25 +1712,47 @@ def close_merged_ai_fixes(gh_current, config, limit=SHIPPED_CHECK_PER_CYCLE, sha
 
     # Atomically persist changes
     def apply_closed(current):
-        """Record check timestamps and mark closed issues as resolved."""
-        changed, applied = [], {}
+        """Record check timestamps, then apply each outcome only to the record it was read from."""
+        changed, requeued, applied = [], [], {}
         for issue_id in checked_ids:
             rec = current.get(issue_id)
             if not rec:
                 continue
             rec["fix_close_checked_at"] = now
-            if issue_id in closed_issues:
+            # Compare-and-set: a decision made since the read is never overwritten.
+            if _fix_record_identity(rec) != seen[issue_id]:
+                if issue_id in closed_issues or issue_id in reconciled or issue_id in unmerged:
+                    logger.info(f"AI Fix sweep: {issue_id} changed while it was checked; "
+                                f"keeping the newer state")
+            elif issue_id in closed_issues or issue_id in reconciled:
                 rec["issue_closed_at"] = now
                 rec["status"] = "resolved"
                 changed.append(issue_id)
+            elif issue_id in unmerged:
+                rec.update({"status": "failed", "failure_kind": "pr_closed_unmerged",
+                            "error": f"fix PR {unmerged[issue_id]} was closed without merging",
+                            "timestamp": now, "pr_closed_unmerged_at": now})
+                requeued.append(issue_id)
             applied[issue_id] = dict(rec)
-        return changed, applied
+        return changed, requeued, applied
 
-    changed, applied = update_processed(apply_closed)
+    changed, requeued, applied = update_processed(apply_closed)
     if shared is not None:
         shared.update(applied)
     if changed:
-        logger.info(f"Closed {len(changed)} AI Fix issue(s): {', '.join(changed)}")
+        logger.info(f"Closed or reconciled {len(changed)} AI Fix issue(s): {', '.join(changed)}")
+    # Say so on each requeued issue (best effort; the record already holds the state).
+    for issue_id in requeued:
+        logger.info(f"AI Fix PR for {issue_id} closed without merging; back in the retry lane")
+        try:
+            repo_name, _, number = issue_id.rpartition(":")
+            gh_current.get_repo(repo_name).get_issue(int(number)).create_comment(
+                f"↩️ **AppBuilder** — the fix PR {unmerged[issue_id]} was closed without "
+                f"merging. This issue goes back to the automatic retry lane "
+                f"(up to `failed_retry_max` retries, at most one per `failed_retry_hours`); "
+                f"label it `ab-dismissed` or close it to stop.")
+        except Exception as e:  # noqa: BLE001 - the comment is informational
+            logger.debug(f"AI Fix requeue comment skipped for {issue_id}: {e}")
     return sorted(closed_issues)
 
 
@@ -1776,6 +1859,17 @@ def scan_repo_issues(gh_current, config, processed):
                                 continue
                             elif status == "pending_verification" and processed[issue_id].get("commit"):
                                 continue
+                            else:
+                                # Hold a record whose fix PR is still awaiting reconciliation.
+                                # close_merged_ai_fixes runs at the end of this scan and handles
+                                # open, merged and closed-unmerged PRs; dispatching first would
+                                # duplicate the fix or bypass the bounded retry. A state-sync
+                                # closed record counts by its status_before_close.
+                                _rec = processed[issue_id]
+                                _eff = _rec.get("status_before_close") if status == "closed" else status
+                                if (_eff in _AI_FIX_PR_AWAITING and not _rec.get("issue_closed_at")
+                                        and _PR_URL_RE.search(str(_rec.get("pr_url") or ""))):
+                                    continue
                             if status == "awaiting_local":
                                 pass
                             # For awaiting_review, we let it proceed to check the 1-hour timer in process_single_issue
