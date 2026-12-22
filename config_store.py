@@ -428,7 +428,7 @@ def _config_view(config, read_fallback=True):
             "default_branch": "main",
             "direct_push_enabled": False,
             "dev_branch": "dev",
-            "repo_tests": {},
+            "repo_tests": {"lbockenstedt/labmanager": "cargo test --workspace"},
             "GITHUB_TOKEN": "",
             "monitored_labels": ["automated-fix"],
             "enabled_models": [],
