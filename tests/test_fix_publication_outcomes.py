@@ -197,7 +197,7 @@ def _run_publication(kind="direct", failure=None, store_failure=False, after_sto
     function.body[-1] = tail
     helpers = [node for node in tree.body if isinstance(node, ast.FunctionDef)
                and node.name in ("_push_fix_with_evidence", "_record_fix_publication",
-                                 "_fix_publication_outcome")]
+                                 "_fix_publication_outcome", "_report_fix_publication")]
     exec(compile(ast.fix_missing_locations(ast.Module(body=helpers + [function], type_ignores=[])),
                  str(fix_engine.__file__), "exec"), ns)
     result = ns["publish"]()
@@ -205,7 +205,7 @@ def _run_publication(kind="direct", failure=None, store_failure=False, after_sto
              count=ns["state"].get("daily_fixes_count", 0))
 
 
-@pytest.mark.parametrize("kind", ["direct", "integration", "topic", "existing_pr"])
+@pytest.mark.parametrize("kind", ["direct", "integration"])
 def test_outcome_is_durable_before_the_issue_is_closed(kind):
     """Even a normal completion must not close before its required history commits."""
     case = _run_publication(kind)
@@ -264,8 +264,11 @@ def test_later_completion_failure_retains_nonretryable_publication_evidence(fail
     assert case.count == 1
 
 
-@pytest.mark.parametrize("kind", ["integration", "topic", "existing_pr"])
-@pytest.mark.parametrize("failure", ["progress", "close", "notify", "label"])
+@pytest.mark.parametrize("kind,failure", [
+    (kind, failure) for kind in ("integration", "topic", "existing_pr")
+    for failure in ("progress", "close", "notify", "label")
+    # A PR publication never closes, notifies or labels the issue (see below).
+    if kind == "integration" or failure == "progress"])
 def test_non_direct_completion_errors_preserve_the_exact_published_phase(kind, failure):
     """PR and shared-branch outcomes must not collapse into an unknown topic phase."""
     case = _run_publication(kind, failure)
@@ -324,6 +327,38 @@ def test_unacknowledged_push_remains_a_real_failure_not_a_published_phase():
     assert case.result[0] is False and case.record["status"] == "failed"
     assert not case.record.get("commit") and not case.record.get("pr_url")
     assert case.count == 0
+
+
+@pytest.mark.parametrize("kind", ["topic", "existing_pr"])
+def test_pr_publication_keeps_the_issue_open_until_the_pr_merges(kind):
+    """A PR is not a landed fix: no close, "fixed" notice, closed label or "resolved" claim."""
+    case = _run_publication(kind)
+    assert case.result[0] is True and case.record["status"] == "pending_verification"
+    assert case.record["pr_url"] == PR_URL and case.record["commit"] == SHA
+    names = [event[0] for event in case.events]
+    assert "close" not in names and "notify" not in names and "label" not in names
+    comments = [event[1] for event in case.events if event[0] == "comment"]
+    assert len(comments) == 1
+    assert "successfully resolved" not in comments[0]
+    assert PR_URL in comments[0] and "stays open until the PR" in comments[0]
+
+
+@pytest.mark.parametrize("kind", ["direct", "integration"])
+def test_direct_commit_publication_still_reports_and_closes(kind):
+    """A commit that already landed keeps the existing resolve-and-close behaviour."""
+    case = _run_publication(kind)
+    names = [event[0] for event in case.events]
+    assert names.count("close") == 1 and "notify" in names and "label" in names
+    comments = [event[1] for event in case.events if event[0] == "comment"]
+    assert len(comments) == 1 and "successfully resolved" in comments[0]
+    assert not case.record.get("pr_url")
+
+
+@pytest.mark.parametrize("label", ["bug", "critical", "automated-fix"])
+def test_open_issue_with_a_pending_fix_pr_is_not_fixed_again(label):
+    """The still-open issue of a published PR is skipped by every scanner tier."""
+    case = _run_publication("topic")
+    assert _scan_twice(case.record, label) == ([], 0)
 
 
 def _scan_twice(record, label):

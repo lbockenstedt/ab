@@ -1,90 +1,52 @@
 #!/usr/bin/env python3
-"""Self-test pinning that pr_review._review_one's "skip AppBuilder's own AI Fix
-PR" check does NOT match feature-auto-drive PRs.
+"""Pin that pr_review._review_one reviews AppBuilder's own PRs like any other PR.
 
-Run:  python3 ab/test_pr_review_own_pr_skip.py
+AI Fix PRs ("AI Fix #N" on a bug/ branch) used to be skipped as "already
+vetted by the fix panel" and merged by a separate shortcut. fix_engine opens
+a PR exactly when its own panel did not clear the fix for a direct push (a
+non-Approve verdict, a boundary path or an untrusted repo), so the skip left
+those PRs without a review record for their head and the merge refused them
+forever (ab#974, ab#881). Feature PRs ("AI Feature #N") were never skipped.
 
-Standalone: the predicate under test is a string literal (title) + a
-branch_policy.AUTO_BRANCH_PREFIXES_BY_KIND["bug"] lookup (pr_review.py),
-extracted/resolved from the real source rather than reimplemented so a
-future edit to the real check is what this test actually exercises.
-
-Regression guard: _review_one skips a PR when its title starts "AI Fix #" or
-its head branch starts with the "bug" auto-branch prefix (AppBuilder's own
-bug-fix PRs, already vetted by the fix panel when opened — re-reviewing them
-is redundant). feature_build.py deliberately titles feature PRs
-"AI Feature #N" on the "feature" auto-branch prefix — SIMILAR but NOT
-matching the bug ones — specifically so the pre-review panel DOES run on
-them (feature builds need the same scrutiny a human PR gets, unlike an
-already-panel-reviewed bug fix). If a future edit widened the skip prefix
-(e.g. to match both kinds), feature PRs would silently stop being reviewed
-with no error anywhere — this test is the only thing standing between that
-and a bug-fix-only change quietly disabling review for the entire feature
-auto-drive pipeline."""
-import re
-import sys
+Behaviour is covered end to end in test_ai_fix_pr_standard_review.py; this
+file guards the source shape so a title/branch skip is not reintroduced.
+"""
+import ast
+from pathlib import Path
 
 import branch_policy
 
-
-def _extract_skip_predicate():
-    """Pulls the title literal out of pr_review.py's own source, and resolves
-    the branch prefix through the SAME branch_policy lookup pr_review.py
-    itself uses (not a memorized copy of the string) so this test tracks the
-    REAL check, not a snapshot of it that could drift silently."""
-    src = open("pr_review.py").read()
-    m = re.search(
-        r'_title\.startswith\("([^"]+)"\)\s+or\s+_head_ref\.startswith\('
-        r'AUTO_BRANCH_PREFIXES_BY_KIND\["([^"]+)"\]\)',
-        src,
-    )
-    assert m, "pr_review.py's own-PR skip predicate not found — did its shape change?"
-    title_prefix, kind = m.group(1), m.group(2)
-    return title_prefix, branch_policy.AUTO_BRANCH_PREFIXES_BY_KIND[kind]
+SRC = Path(__file__).resolve().parents[1] / "pr_review.py"
 
 
-def _check(label, cond):
-    print(f"  [{'PASS' if cond else 'FAIL'}] {label}")
-    return cond
+def _review_one_source():
+    """Source of _review_one, taken from the real module file."""
+    tree = ast.parse(SRC.read_text())
+    node = next(n for n in tree.body
+                if isinstance(n, ast.FunctionDef) and n.name == "_review_one")
+    return ast.get_source_segment(SRC.read_text(), node)
 
 
-def main():
-    print("Running pr_review own-PR-skip / feature-PR-naming self-test...")
-    ok = True
-
-    title_prefix, branch_prefix = _extract_skip_predicate()
-    ok &= _check("extracted title prefix is 'AI Fix #'", title_prefix == "AI Fix #")
-    ok &= _check("extracted branch prefix is 'bug/'", branch_prefix == "bug/")
-
-    def is_skipped(title, branch):
-        return title.startswith(title_prefix) or branch.startswith(branch_prefix)
-
-    # ── real branch names, built the same way fix_engine/feature_build do ───
-    bug_branch = branch_policy.auto_branch_name("bug", description="null pointer")
-    feature_branch = branch_policy.auto_branch_name("feature", description="clear-dongles button")
-
-    # ── bug-fix PRs (fix_engine.py) ARE skipped ──────────────────────────────
-    ok &= _check("a real bug-fix PR title is skipped",
-                is_skipped("AI Fix #42", bug_branch))
-    ok &= _check("a bug-fix PR is skipped even if only the branch matches",
-                is_skipped("something else", bug_branch))
-
-    # ── feature-auto-drive PRs (feature_build.py) are NOT skipped ───────────
-    feature_title = "AI Feature #42: Add a clear-dongles button"
-    ok &= _check("a feature-build PR title does NOT match the skip prefix",
-                not feature_title.startswith(title_prefix))
-    ok &= _check("a feature-build PR branch does NOT match the skip prefix",
-                not feature_branch.startswith(branch_prefix))
-    ok &= _check("a feature-build PR is therefore NOT skipped by _review_one — the panel runs on it",
-                not is_skipped(feature_title, feature_branch))
-
-    print()
-    if ok:
-        print("ALL CASES PASSED")
-        return 0
-    print("ONE OR MORE CASES FAILED")
-    return 1
+def test_review_one_has_no_own_pr_title_or_branch_skip():
+    """No "AI Fix #"/bug/ (or feature) prefix test decides whether a PR is reviewed."""
+    body = _review_one_source()
+    assert '"AI Fix #"' not in body
+    assert '"AI Feature #"' not in body
+    assert "AUTO_BRANCH_PREFIXES_BY_KIND" not in body
+    assert "skipping AppBuilder's own fix PR" not in body
 
 
-if __name__ == "__main__":
-    sys.exit(main())
+def test_ai_fix_shortcut_merge_is_gone():
+    """The separate AI Fix merge shortcut (approval without a head-bound record) is removed."""
+    src = SRC.read_text()
+    assert "def _maybe_auto_merge_ai_fix" not in src
+    assert "_maybe_auto_merge(gh, repo, pr, config)" in _review_one_source()
+
+
+def test_branch_kinds_still_distinct():
+    """fix_engine and feature_build still publish on distinct auto-branch prefixes."""
+    bug = branch_policy.auto_branch_name("bug", description="null pointer")
+    feature = branch_policy.auto_branch_name("feature", description="clear-dongles button")
+    assert bug.startswith(branch_policy.AUTO_BRANCH_PREFIXES_BY_KIND["bug"])
+    assert feature.startswith(branch_policy.AUTO_BRANCH_PREFIXES_BY_KIND["feature"])
+    assert not feature.startswith(branch_policy.AUTO_BRANCH_PREFIXES_BY_KIND["bug"])

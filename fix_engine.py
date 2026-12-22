@@ -7130,6 +7130,46 @@ def _record_fix_publication(issue_id, publication, context, was_reopened, error=
     update_processed(fixed)
 
 
+def _report_fix_publication(repo_obj, issue, issue_id, commit_type, detail_msg,
+                            files_list, commit_hash, awaiting_merge):
+    """Tell the issue how its verified fix was published.
+
+    A direct commit is reported as resolved and the issue is closed, held in
+    Pending verification. A fix published as a pull request has NOT landed: it
+    still needs the standard PR review, the merge gate and CI. The issue stays
+    open with a "PR opened" comment; workers.close_merged_ai_fixes closes it
+    once the PR merges. Its pending_verification record (with the commit) keeps
+    the issue poller from fixing it again meanwhile.
+    """
+    # Comment on the issue; a failed comment never blocks the rest.
+    if awaiting_merge:
+        comment_body = (
+            f"🤖 **AppBuilder AI Update**\n\n"
+            f"A fix was verified and published as a {commit_type}.\n"
+            f"{detail_msg}\n\n"
+            f"**Changes:**\n- Files modified: `{files_list}`\n- Commit: `{commit_hash[:7]}`\n\n"
+            f"The issue stays open until the PR passes review and merges.")
+    else:
+        comment_body = (
+            f"🤖 **AppBuilder AI Update**\n\n"
+            f"The issue has been successfully resolved via {commit_type}.\n"
+            f"{detail_msg}\n\n"
+            f"**Changes:**\n- Files modified: `{files_list}`\n- Commit: `{commit_hash[:7]}`\n\n"
+            f"Verification: ✅ Tests passed successfully.")
+    try:
+        issue.create_comment(comment_body)
+    except Exception as ce:
+        logger.warning(f"Could not post publication comment to {issue_id}: {ce}")
+    # An unmerged PR is not a fix yet: no close, "fixed" notice or closed label.
+    if awaiting_merge:
+        return
+    # Direct commit: close on GitHub, then hold in PENDING VERIFICATION until a
+    # person confirms the problem is gone (Resolved) or clicks Re-open.
+    issue.edit(state='closed')
+    _notify_bug_fixed(issue)  # LM "File a Bug" → hub → UI shows "Fixed"
+    _apply_closed_label(repo_obj, issue, issue_id)
+
+
 def _notify_human_hold(repo_obj, issue, issue_id):
     """Best effort: label the issue ab-needs-human and say how to unblock it.
 
@@ -8504,30 +8544,11 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                 _trigger_spoke_updates(config)
                 _wait_for_spokes_online(config, min_count=1, timeout=90)
 
-            # Summarise the change for the optional success comment.
+            # Report the publication on the issue. A PR leaves the issue open until it merges.
             files_list = ", ".join(fixes.keys()) if fixes else "No files changed"
-            commit_hash = publication["commit"]
-
-            # Post the success comment to the issue.
-            comment_body = (
-                f"🤖 **AppBuilder AI Update**\n\n"
-                f"The issue has been successfully resolved via {commit_type}.\n"
-                f"{detail_msg}\n\n"
-                f"**Changes:**\n- Files modified: `{files_list}`\n- Commit: `{commit_hash[:7]}`\n\n"
-                f"Verification: ✅ Tests passed successfully."
-            )
-            try:
-                issue.create_comment(comment_body)
-            except Exception as ce:
-                logger.warning(f"Could not post success comment to {issue_id}: {ce}")
-
-            # Auto-committed → close on GitHub, then hold in PENDING VERIFICATION: a
-            # human opens AppBuilder, confirms the issue is actually gone and clicks
-            # Resolved (→ Resolved bucket), or clicks Re-open if it's still there.
-            # EVERY direct-commit fix goes here — one consistent human-check gate.
-            issue.edit(state='closed')
-            _notify_bug_fixed(issue)  # LM "File a Bug" → hub → UI shows "Fixed"
-            _apply_closed_label(repo_obj, issue, issue_id)
+            _report_fix_publication(repo_obj, issue, issue_id, commit_type, detail_msg,
+                                    files_list, publication["commit"],
+                                    awaiting_merge=bool(publication.get("pr_url")))
 
             # End the task.
             update_task_state(task_id=issue_id, action="end")

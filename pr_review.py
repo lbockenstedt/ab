@@ -82,7 +82,7 @@ import feature_allowlist
 import fix_failures
 import fix_update_guard
 import pr_panel_receipts
-from branch_policy import AUTO_BRANCH_PREFIXES_BY_KIND, DEFAULT_AUTO_PREFIXES, DEFAULT_PROTECTED, is_release_locked, parse_names
+from branch_policy import DEFAULT_AUTO_PREFIXES, DEFAULT_PROTECTED, is_release_locked, parse_names
 from pr_actions import approve_pr, merge_pr
 from secrets_scan import check_secrets
 from check_tooltips import find_missing_tooltips_in_files
@@ -2145,149 +2145,6 @@ def _maybe_auto_remediate(gh, repo, pr, config):
         return False
 
 
-def _maybe_auto_merge_ai_fix(gh, repo, pr, config):
-    """Best-effort auto-merge for AI Fix PRs that passed CI.
-
-    Guards gates (return False early):
-      - feature_automerge_enabled must be True
-      - state must not have 'paused' or 'blackout'
-      - PR must not be draft/merged and must be 'open'
-      - repo.full_name must be in feature_automerge_repos
-      - base ref must be in feature_automerge_target_branches
-      - Never merge into protected default/release branches unless allowed
-
-    CI Check:
-      - If mergeable is None, wait for mergeable via _wait_mergeable
-      - Check CI via head_ci_conclusion
-      - infra failure: handle gh_actions_health outage/rerun if not down
-      - failure: if pr_auto_remediate_enabled, call _maybe_auto_remediate
-      - pending: log and return False
-      - success/none/unknown: may proceed
-
-    Claim via fix_engine._claim_issue, call approve_pr and merge_pr.
-    Returns True if merged cleanly, else False."""
-    try:
-        # Guard: feature_automerge_enabled must be True
-        if not config.get("feature_automerge_enabled", False):
-            logger.debug("pr_review: auto-merge disabled by config")
-            return False
-
-        # Guard: check module-level state (or explicit test override) for paused/blackout
-        _cur_state = config.get("_state") if isinstance(config.get("_state"), dict) else state
-        if _cur_state.get("paused") or _cur_state.get("blackout"):
-            logger.debug("pr_review: auto-merge blocked by paused/blackout state")
-            return False
-
-        # Guard: PR must be open, not draft, not already merged
-        if getattr(pr, "draft", False):
-            logger.debug("pr_review: auto-merge blocked: PR is draft")
-            return False
-        if getattr(pr, "merged", False):
-            logger.debug("pr_review: auto-merge blocked: PR already merged")
-            return False
-        if (pr.state or "open") != "open":
-            logger.debug("pr_review: auto-merge blocked: PR not open")
-            return False
-
-        # Guard: repo must be in automerge whitelist
-        allowed_repos = config.get("feature_automerge_repos") or []
-        if repo.full_name not in allowed_repos:
-            logger.debug("pr_review: auto-merge blocked: repo not in whitelist")
-            return False
-
-        # Guard: base ref must be in target branches
-        base_ref = getattr(getattr(pr, "base", None), "ref", "")
-        allowed_branches = config.get("feature_automerge_target_branches") or []
-        if base_ref not in allowed_branches:
-            logger.debug("pr_review: auto-merge blocked: base ref not in target branches")
-            return False
-
-        # Guard: protected branch check
-        _allow_release = bool(config.get("feature_automerge_allow_release_branch", False))
-        if base_ref in ("main", "master", "qa"):
-            if not _allow_release:
-                logger.debug("pr_review: auto-merge blocked: protected branch not allowed")
-                return False
-        if base_ref == repo.default_branch and not _allow_release:
-            logger.debug("pr_review: auto-merge blocked: default branch not allowed")
-            return False
-
-        # Check mergeability - if None, wait for it
-        if getattr(pr, "mergeable", None) is None:
-            try:
-                from pr_actions import _wait_mergeable
-                mergeable = _wait_mergeable(pr, timeout=10.0)
-            except Exception as e:
-                logger.warning("pr_review: mergeable wait failed for %s#%s: %s", repo.full_name, pr.number, e)
-                return False
-        else:
-            mergeable = pr.mergeable
-
-        if mergeable is not True:
-            logger.debug("pr_review: auto-merge blocked: PR not mergeable")
-            return False
-
-        # Check CI via head_ci_conclusion
-        token = config.get("GITHUB_TOKEN") or config.get("github_token") or os.environ.get("GITHUB_TOKEN", "")
-        try:
-            from pr_actions import head_ci_conclusion
-            _ci_state, _ci_details = head_ci_conclusion(repo.full_name, pr.head.sha, token)
-        except Exception as e:
-            logger.warning("pr_review: CI check failed for %s#%s: %s", repo.full_name, pr.number, e)
-            return False
-
-        if _ci_state == "infra":
-            # Handle gh_actions_health outage/rerun if not down, holding until checks pass
-            try:
-                import gh_actions_health
-                down, why = gh_actions_health.outage(config)
-                if not down:
-                    gh_actions_health.rerun_infra_failed(repo.full_name, pr.head.sha, token)
-                logger.debug("pr_review: auto-merge held on GitHub Actions infra state: %s", why)
-            except Exception as e:
-                logger.warning("pr_review: infra handling failed for %s#%s: %s", repo.full_name, pr.number, e)
-            return False
-
-        if _ci_state == "failure":
-            if config.get("pr_auto_remediate_enabled", False):
-                logger.info("pr_review: CI failed for %s#%s, attempting remediation", repo.full_name, pr.number)
-                _maybe_auto_remediate(gh, repo, pr, config)
-            logger.debug("pr_review: auto-merge blocked: CI failure")
-            return False
-
-        if _ci_state == "pending":
-            logger.debug("pr_review: auto-merge blocked: CI pending")
-            return False
-
-        # CI is clean (success/none/unknown) - proceed to merge
-        # Claim pr-fix lock
-        from fix_engine import _claim_issue, _release_issue
-        lock_id = "pr-fix:%s#%s" % (repo.full_name, pr.number)
-        if not _claim_issue(lock_id):
-            logger.debug("pr_review: auto-merge blocked: could not claim lock")
-            return False
-
-        try:
-            # Approve and merge the PR via shared pr_actions helpers
-            approve_pr(gh, repo.full_name, pr.number, actor="ab-auto")
-            status_code, result = merge_pr(
-                gh, repo.full_name, pr.number, expected_head=pr.head.sha, fix_claimed=True
-            )
-            if status_code == 200 and isinstance(result, dict) and result.get("status") == "success":
-                logger.info("pr_review: auto-merged AI Fix PR %s#%s", repo.full_name, pr.number)
-                return True
-            logger.warning("pr_review: auto-merge failed for %s#%s: %s", repo.full_name, pr.number, result)
-            return False
-        except Exception as e:
-            logger.warning("pr_review: auto-merge exception for %s#%s: %s", repo.full_name, pr.number, e)
-            return False
-        finally:
-            _release_issue(lock_id)
-    except Exception as e:
-        logger.exception("pr_review: auto-merge AI Fix failed for %s#%s: %s", repo.full_name, pr.number, e)
-        return False
-
-
 _LOCAL_REVIEW_RE = re.compile(r"<!--\s*ab-local-review:\s*(\{.*?\})\s*-->", re.DOTALL)
 # PR authors with these permissions can push to dev directly (dev is not a
 # protected branch), so an attestation they write grants nothing they lack.
@@ -2478,29 +2335,14 @@ def _review_one(gh, repo, pr, config, force=False):
     # Skip drafts.
     if getattr(pr, "draft", False):
         return  # skip WIP drafts
-    # Skip AppBuilder's OWN AI-fix PRs — they were already vetted by the fix panel
-    # when it opened them; pre-reviewing them is redundant and clutters the bot's
-    # own fix backlog. Signals: title "AI Fix #N" and head branch "bug/..."
-    # (fix_engine.create_pull, via branch_policy.auto_branch_name("bug", ...)).
-    # AppBuilder commits under the operator's token, so author can't distinguish
-    # it — use the title/branch signal.
-    # DELIBERATELY does not match feature_build.py's PRs ("AI Feature #N" /
-    # "ai-feature/...") — those have NOT been vetted by any panel yet (the
-    # build agent has no reviewer), so they MUST fall through to a real
-    # review here. Do not widen this prefix (e.g. to match both kinds) without
-    # checking test_pr_review_own_pr_skip.py — a match here silently disables
-    # review for the entire feature auto-drive pipeline, with no error anywhere.
-    _title = pr.title or ""
+    # AppBuilder's own AI Fix PRs ("AI Fix #N" on a bug/ branch) get the SAME
+    # review as every other PR: Tier-1, both panels on the current head, the
+    # per-head review record, remediation and the standard merge gate below.
+    # fix_engine opens a PR precisely when its own panel did NOT clear the fix
+    # for a direct push (low verdict, a boundary path, or an untrusted repo),
+    # so the publication is never evidence of approval. A head moved by
+    # remediation is reviewed afresh because record_pr_review is per head.
     _head_ref = getattr(getattr(pr, "head", None), "ref", "") or ""
-    if _title.startswith("AI Fix #") or _head_ref.startswith(AUTO_BRANCH_PREFIXES_BY_KIND["bug"]):
-        # Try to auto-merge AI Fix PRs that passed CI
-        try:
-            _maybe_auto_merge_ai_fix(gh, repo, pr, config)
-        except Exception as e:
-            # Wrap in try/except so _review_one never crashes
-            logger.warning("pr_review: auto-merge AI Fix failed for %s#%s: %s", repo.full_name, pr.number, e)
-        logger.info("pr_review: skipping AppBuilder's own fix PR %s #%s", repo.full_name, pr.number)
-        return
     # The commit under review.
     head_sha = pr.head.sha
     # Each stage announces itself so the Active Tasks card shows real progress
