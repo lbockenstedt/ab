@@ -1076,7 +1076,7 @@ def test_strict_rollback_restores_an_evicted_record_and_legacy_stays_best_effort
     """A strict failure restores every mutated or evicted entry; the legacy call keeps its in-memory update."""
     monkeypatch.setattr(app_state, "_PR_REVIEWS_MAX", 1)
     reviews = app_state.state["pr_reviews"]
-    reviews["o/r#1"] = {"repo": REPO, "number": 1}
+    reviews["o/r#1"] = {"repo": REPO, "number": 1, "merged": True}
     store.fail = True
     with pytest.raises(ReviewPersistenceError):
         _record(VERDICT)
@@ -1089,9 +1089,9 @@ def test_records_with_staged_panel_receipts_are_never_evicted(store, monkeypatch
     """A low cap and another PR's save evict a plain record, never one holding a staged aggregate."""
     monkeypatch.setattr(app_state, "_PR_REVIEWS_MAX", 2)
     reviews = app_state.state["pr_reviews"]
-    reviews["o/r#1"] = {"repo": REPO, "number": 1,
+    reviews["o/r#1"] = {"repo": REPO, "number": 1, "closed": True,
                         "panel_receipts": {"1": {"identity": "i", "result": VERDICT, "request_ids": []}}}
-    reviews["o/r#2"] = {"repo": REPO, "number": 2}
+    reviews["o/r#2"] = {"repo": REPO, "number": 2, "merged": True}
     _record(VERDICT)
     assert "o/r#1" in reviews and "o/r#2" not in reviews and KEY in reviews
 
