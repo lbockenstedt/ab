@@ -329,7 +329,7 @@ def test_failed_journal_write_neither_binds_nor_clears(monkeypatch):
         """Drop the receipt again."""
         rows.pop(key, None)
 
-    def fail(path, data):
+    def fail(path, data, *, durable=False):
         """Simulate a full disk at the point the write would commit."""
         raise OSError("disk full")
 
