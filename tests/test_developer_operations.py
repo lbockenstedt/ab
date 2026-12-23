@@ -147,6 +147,22 @@ def test_ambiguous_write_is_held_without_retry(operation):
     assert repo.created == 1
 
 
+def test_ambiguous_collision_with_identical_ref_is_not_adopted(operation):
+    """A competing actor's identical ref is indistinguishable after a timeout."""
+    store, repo, request, _, authorize, create = operation
+
+    def competing_create(*, ref, sha):
+        repo.refs[ref.removeprefix("refs/heads/")] = sha
+        raise TimeoutError("write result lost")
+
+    repo.create_git_ref = competing_create
+    assert create()["status"] == "unknown"
+    assert repo.refs["lrb"] == SHA
+    assert create()["status"] == "unknown"
+    assert store.status(request_id=request, authorize=authorize)["status"] == "unknown"
+    assert repo.created == 0
+
+
 def test_verification_error_after_write_is_unknown(operation):
     """A post-write error is not mistaken for a create conflict."""
     _, repo, _, _, _, create = operation
