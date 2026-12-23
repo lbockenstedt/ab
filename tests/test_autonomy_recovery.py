@@ -148,13 +148,13 @@ def test_terminal_cache_write_failure_prevents_delivery(journal, monkeypatch):
     write = journal._atomic_write_json
     writes = 0
 
-    def fail_completion(*args):
+    def fail_completion(*args, **kwargs):
         """Admit the request but fail its terminal-result persistence."""
         nonlocal writes
         writes += 1
         if writes == 2:
             raise OSError("state volume full")
-        return write(*args)
+        return write(*args, **kwargs)
 
     monkeypatch.setattr(journal, "_atomic_write_json", fail_completion)
     scope = journal.ReceiptScope("issue")
@@ -186,7 +186,7 @@ def test_journal_corruption_and_write_failure_prevent_dispatch(journal, monkeypa
     """A receipt write is mandatory, and malformed rows are not an empty queue."""
     client = SimpleNamespace(request_sync=lambda *a, **k: pytest.fail("unsafe dispatch"))
 
-    def fail(*args):
+    def fail(*args, **kwargs):
         """Simulate a full state volume."""
         raise OSError("full")
 
@@ -199,6 +199,37 @@ def test_journal_corruption_and_write_failure_prevent_dispatch(journal, monkeypa
         journal.pending("issue")
 
 
+def test_receipt_claim_writes_durably_and_uncertain_rename_blocks_dispatch(journal, monkeypatch):
+    """The claim is a durable write; an uncertain rename propagates and sends nothing."""
+    import config_store
+    seen = []
+    real = config_store._atomic_write_json
+
+    def spy(*args, **kwargs):
+        """Record the durable flag and delegate to the real writer."""
+        seen.append(kwargs.get("durable"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(local_requests, "_atomic_write_json", spy)
+    ok = SimpleNamespace(request_sync=lambda *a, **k: {
+        "status": "SUCCESS", "request_state": "done", "text": "x"})
+    journal.complete(ok, {"task": "coding"}, "first", 5)
+    assert seen and all(seen)
+
+    def fsync_parent_fails(fd):
+        """Fail only fsync of a directory fd (the post-rename step)."""
+        import os
+        import stat
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError("dir fsync failed")
+
+    monkeypatch.setattr(local_requests, "_atomic_write_json", real)
+    monkeypatch.setattr(config_store.os, "fsync", fsync_parent_fails)
+    client = SimpleNamespace(request_sync=lambda *a, **k: pytest.fail("dispatched after uncertain claim"))
+    with pytest.raises(config_store.AtomicDurabilityUncertain):
+        journal.complete(client, {"task": "coding"}, "second", 5)
+
+
 def test_retry_requires_operator_ack_and_refuses_known_running(journal, monkeypatch):
     """The UI/API retry cannot discard unresolved identities without an explicit confirmation."""
     import routes
@@ -206,12 +237,38 @@ def test_retry_requires_operator_ack_and_refuses_known_running(journal, monkeypa
     for scope in ("o/r:1", "other"):
         with pytest.raises(TimeoutError):
             journal.complete(client, {"task": "coding", "prompt": "fixture"}, scope, 5)
-    monkeypatch.setattr(routes, "_run_issue_action", lambda issue, fn: fn())
+    claims, releases, workers, held = [], [], [], set()
+
+    def claim(ids):
+        """Model the process-shared claim held from route admission through worker completion."""
+        ids = list(ids)
+        if any(issue in held for issue in ids):
+            return False, ids
+        claims.append(ids)
+        held.update(ids)
+        return True, []
+
+    def release(ids):
+        """Release only identities this test's route actually acquired."""
+        ids = list(ids)
+        releases.append(ids)
+        held.difference_update(ids)
+
+    monkeypatch.setattr(routes, "_claim_issues", claim)
+    monkeypatch.setattr(routes, "_release_issues", release)
     records = {"o/r:1": {"status": "awaiting_human", "_processing_unfinished": True}}
     monkeypatch.setattr(routes, "update_processed", lambda fn: fn(records))
+    # The publication guard reads through fix_engine; give it the same history, never the real machine's.
+    import fix_engine
+    monkeypatch.setattr(fix_engine, "update_processed", lambda fn: fn(records))
     monkeypatch.setattr(journal, "status", lambda scope: "unknown")
     started = []
-    monkeypatch.setattr(routes.threading, "Thread", lambda **kw: SimpleNamespace(start=lambda: started.append(True)))
+
+    def fake_thread(**kw):
+        """Capture the retry worker so the test can observe claim transfer."""
+        worker = SimpleNamespace(target=kw["target"], start=lambda: (started.append(True), workers.append(worker)))
+        return worker
+    monkeypatch.setattr(routes.threading, "Thread", fake_thread)
     response = routes._retry_issue_when_idle("o/r:1")
     assert response.status_code == 409 and json.loads(response.body)["requires_local_ack"]
     assert journal.pending("o/r:1") and not started
@@ -223,6 +280,14 @@ def test_retry_requires_operator_ack_and_refuses_known_running(journal, monkeypa
     assert routes._retry_issue_when_idle("o/r:1", True)["status"] == "triggered"
     assert not journal.pending("o/r:1") and journal.pending("other")
     assert "_processing_unfinished" not in records["o/r:1"] and started == [True]
+    assert claims == [["o/r:1"]] * 4 and releases == [["o/r:1"]] * 3
+    assert routes._retry_issue_when_idle("o/r:1", True).status_code == 409
+    assert held == {"o/r:1"}
+    monkeypatch.setattr(routes, "process_single_issue",
+                        lambda repo, number, claim_held=False: (True, "done") if claim_held else pytest.fail())
+    workers[0].target()
+    assert releases == [["o/r:1"]] * 4
+    assert not held
 
 
 def test_legacy_acknowledgement_does_not_create_journal(journal, monkeypatch):
@@ -421,7 +486,8 @@ def test_feature_pipeline_resumes_saved_proposal(tmp_path, monkeypatch, journal,
     ns["_run_build_agent"] = build
     ns["_run_guardrails"] = guard
     ns["_authenticated_remote"] = lambda *a: contextlib.nullcontext()
-    ns["push_or_raise"] = lambda *a, **k: published.append(True)
+    ns["push_or_raise"] = lambda remote, *a, **k: (
+        setattr(gh_repo, "head_sha", remote.repo.head.commit.hexsha), published.append(True))
     assert ns["build_feature"](None, gh_repo, issue, classification, config)[0] is False
     rec = ns["load_processed"]()["owner/repo:42"]
     assert rec["status"] == "awaiting_local" and not published
@@ -464,7 +530,7 @@ def test_feature_protocol_stall_selects_cloud_only_after_two_failures(tmp_path, 
     ns["_run_build_agent"] = build
     ns["_run_guardrails"] = lambda *a: (True, "passed", "", 0.95)
     ns["_authenticated_remote"] = lambda *a: contextlib.nullcontext()
-    ns["push_or_raise"] = lambda *a, **k: None
+    ns["push_or_raise"] = lambda remote, *a, **k: setattr(repo, "head_sha", remote.repo.head.commit.hexsha)
     for _ in range(2):
         assert ns["build_feature"](None, repo, issue, {"skill": "fixture"}, {"GITHUB_TOKEN": "fixture"})[0] is False
         assert ns["load_processed"]()["owner/repo:42"]["status"] == "awaiting_local"

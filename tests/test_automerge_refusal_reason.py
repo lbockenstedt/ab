@@ -14,8 +14,11 @@ the functions are extracted by source via ast and exec'd against fakes.
 """
 import ast
 import re
+import sys
 import threading
 from datetime import datetime
+from types import SimpleNamespace
+from unittest.mock import patch
 
 HEAD = "9f0d19f88196c460595c4434ec1b737a1d16b166"
 BODY = """<!-- ab-pr-review -->
@@ -141,7 +144,17 @@ class _Env:
         self.ns = ns
 
     def run(self):
-        self.ns["_maybe_auto_merge"](None, _Repo, self.pr, {})
+        """Exercise merge decisions without importing modules that boot the live app."""
+        modules = {
+            "fix_engine": SimpleNamespace(_claim_issue=lambda _key: True, _release_issue=lambda _key: None),
+            "pr_actions": SimpleNamespace(
+                head_ci_conclusion=lambda *a, **k: ("success", ""),
+                _wait_mergeable=lambda *a, **k: True,
+            ),
+            "pr_remediate": SimpleNamespace(remediation_pending=lambda *a, **k: (False, "")),
+        }
+        with patch.dict(sys.modules, modules):
+            self.ns["_maybe_auto_merge"](None, _Repo, self.pr, {})
 
     @property
     def rec(self):

@@ -17,11 +17,14 @@ main module's file instead.
 # os builds paths and swaps files; json reads/writes the stores; git reads the running
 # commit for the startup stamp; datetime timestamps records.
 import os
+import contextlib
 import copy
 import json
 import threading
 import git
 from datetime import datetime
+
+import state_lock
 
 # Shared AppBuilder logger (main defines it before importing this module).
 from main import logger
@@ -110,7 +113,7 @@ CHAT_CONFIG_DEFAULTS = {
 }
 
 
-def _atomic_write_json(path, data, *, indent=2, chmod=None):
+def _atomic_write_json(path, data, *, indent=2, chmod=None, durable=False):
     """Write `data` as JSON to `path` atomically, creating its directory first.
 
     Two separate hazards, one helper, because every writer here needs both:
@@ -128,6 +131,15 @@ def _atomic_write_json(path, data, *, indent=2, chmod=None):
 
     Raises on failure after removing the temp file: callers own their own
     fallback and logging, so the error must still reach them.
+
+    ``durable=True`` additionally fsyncs the temp file (and its chmod metadata)
+    before the rename and the parent directory after it. An error from
+    os.replace, or from the directory open/fsync after it, leaves the
+    destination in an unknown state (the new file may already be visible and
+    nothing is rolled back): it raises AtomicDurabilityUncertain (never
+    success, never a reason to try another file). Durability is for
+    local filesystems and an already-provisioned parent; newly created parent
+    components are not made durable.
     """
     import tempfile
 
@@ -143,14 +155,46 @@ def _atomic_write_json(path, data, *, indent=2, chmod=None):
                 suffix=".tmp", delete=False) as f:
             tmp = f.name
             json.dump(data, f, indent=indent)
+            if durable:
+                f.flush()
+                os.fsync(f.fileno())
         # Optionally restrict permissions (e.g. 0600 for files holding secrets).
         if chmod is not None:
             try:
                 os.chmod(tmp, chmod)
             except Exception:
                 pass
+            if durable:
+                # chmod changed inode metadata after the data fsync; sync it too.
+                fd = os.open(tmp, os.O_RDONLY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
         # Atomically swap the finished file into place.
-        os.replace(tmp, path)
+        try:
+            os.replace(tmp, path)
+        except OSError as exc:
+            if not durable:
+                raise
+            # An error from replace does not prove the destination is unchanged, so a
+            # durable caller must fail closed (the cleanup below still removes our temp).
+            raise AtomicDurabilityUncertain(
+                f"{path}: replace reported an error; the destination state is uncertain: {exc}"
+            ) from exc
+        if durable:
+            # The temp name is gone; from here on there is nothing of ours to clean up.
+            tmp = None
+            try:
+                dir_fd = os.open(parent, os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except OSError as exc:
+                raise AtomicDurabilityUncertain(
+                    f"{path} was renamed into place but its directory entry may not be durable: {exc}"
+                ) from exc
     # Clean up only this writer's temp file, then let the caller handle the error.
     except Exception:
         if tmp is not None:
@@ -440,13 +484,81 @@ class ProcessedStoreError(RuntimeError):
     """History persistence failed; never retry a fix or report success for this."""
 
 
+class AtomicDurabilityUncertain(ProcessedStoreError):
+    """A durable write could not confirm the rename or the directory sync.
+
+    The destination may or may not hold the new file and nothing is rolled back;
+    never report success or fall back to a different file."""
+
+
 class ProcessedUnreadableError(ProcessedStoreError):
     """The authoritative history exists but cannot safely be read."""
 
 
-# Single-interpreter coordination, not a process-shared/file lock. The application
-# layer holds this same RLock through committed feed/counter publication.
+class ProcessedFallbackUncoordinated(ProcessedUnreadableError):
+    """The primary history is absent and the cwd fallback cannot be coordinated.
+
+    A cwd file outside the shared lock root cannot be protected from another
+    process, so nothing is read for authority or written; neither file changes."""
+
+
+# Process-local coordination. The application layer holds this same RLock through
+# committed feed/counter publication. It is the LAST lock in the global order:
+# shared-store transaction -> process inflight lock -> journal RLock -> this lock.
 _processed_lock = threading.RLock()
+
+
+def _state_root():
+    """Directory that holds the authoritative history, and so the shared lock."""
+    return os.path.dirname(STATE_FILE)
+
+
+@contextlib.contextmanager
+def shared_store_transaction(journal_path=None):
+    """Hold the one cross-process lock over the state root (history and receipts).
+
+    Reentrant for the owning thread. The lock root is always the directory of
+    ``STATE_FILE``; when ``journal_path`` is given it must live in that SAME
+    directory, checked before anything is locked, so history and receipts can
+    never use separate lock roots. A mismatch, a missing or unusable root, a
+    timeout or an ambiguous release all raise ProcessedStoreError; there is no
+    fallback root. Hold it only for short local JSON work: never across a
+    network, model or GitHub call.
+    """
+    root = _state_root()
+    if journal_path is not None and os.path.dirname(journal_path) != root:
+        raise ProcessedStoreError(
+            f"Receipt journal {journal_path} is not in the history lock root {root}")
+    try:
+        lock = state_lock.StateLock(root)
+        lock.acquire()
+    except (state_lock.StateLockError, OSError) as e:
+        raise ProcessedStoreError(f"Shared state lock unavailable for {root}: {e}") from e
+    try:
+        yield
+    except BaseException:
+        _release_shared(lock)  # a cleanup failure is raised, chained to the body's error
+        raise
+    _release_shared(lock)
+
+
+def _release_shared(lock):
+    """Release one level; uncertain cleanup is an explicit store error, never success."""
+    try:
+        lock.release()
+    except state_lock.StateLockError as e:
+        raise ProcessedStoreError(f"Shared state lock cleanup uncertain: {e}") from e
+
+
+def _fallback_coordinated():
+    """True only when the cwd history is the same directory as the lock root.
+
+    Any other cwd file is outside the shared lock and cannot be demonstrably
+    coordinated with every other process's cwd, so it is never used for authority."""
+    try:
+        return os.path.realpath(os.getcwd()) == os.path.realpath(_state_root())
+    except OSError:
+        return False
 
 
 def _read_processed_file(path):
@@ -472,14 +584,19 @@ def _validate_processed(data):
 
 
 def _read_processed_authority():
-    """Return (fresh history, primary exists); only absence permits cwd authority."""
+    """Return (fresh history, primary exists); an existing primary always wins.
+
+    With the primary absent, a cwd file is authority only when it is in the lock
+    root (see _fallback_coordinated). Otherwise it cannot be coordinated across
+    processes, so fail closed without reading, creating or changing either file."""
     try:
         return _read_processed_file(STATE_FILE), True
     except FileNotFoundError:
-        try:
-            return _read_processed_file("processed_issues.json"), False
-        except FileNotFoundError:
-            return {}, False
+        if os.path.lexists("processed_issues.json") and not _fallback_coordinated():
+            raise ProcessedFallbackUncoordinated(
+                "primary history is absent and the cwd processed_issues.json is outside "
+                f"the shared lock root {_state_root()}; refusing to use or replace it")
+        return {}, False
 
 
 def load_processed():
@@ -502,11 +619,15 @@ def _write_processed(processed, primary_exists):
         # Validate before attempting either destination, including for no-op/raw saves.
         json.dumps(processed)
         try:
-            _atomic_write_json(STATE_FILE, processed)
+            _atomic_write_json(STATE_FILE, processed, durable=True)
         except OSError:
-            if primary_exists:
+            # The cwd fallback is only usable where every process can lock it.
+            if primary_exists or not _fallback_coordinated():
                 raise
-            _atomic_write_json("processed_issues.json", processed)
+            _atomic_write_json("processed_issues.json", processed, durable=True)
+    except AtomicDurabilityUncertain:
+        # Not an OSError, so no fallback ran; surface it unchanged.
+        raise
     except Exception as e:
         raise ProcessedStoreError(f"Could not publish processed history: {e}") from e
 
@@ -516,8 +637,10 @@ def _update_processed(mutator):
 
     Callbacks do local dictionary work only: no network, application-state changes
     or nested transactions. RLock reentrancy is for the application/storage layers.
+    The cross-process shared-store lock is held from the fresh read through the
+    durable write, so another process cannot lose or interleave an update.
     """
-    with _processed_lock:
+    with shared_store_transaction(), _processed_lock:
         current, primary_exists = _read_processed_authority()
         before = copy.deepcopy(current)
         result = mutator(current)
@@ -537,7 +660,7 @@ def save_processed(processed):
     Production writers use app_state.update_processed. Even this compatibility
     writer refuses to overwrite an unreadable primary OR cwd-only authority.
     """
-    with _processed_lock:
+    with shared_store_transaction(), _processed_lock:
         _, primary_exists = _read_processed_authority()
         _write_processed(processed, primary_exists)
 
@@ -562,16 +685,17 @@ def load_pr_reviews():
     return {}
 
 
-def save_pr_reviews(pr_reviews):
+def save_pr_reviews(pr_reviews, durable=False):
     """Persist the PR pre-review store so merged/denied/approved survive restarts.
 
     Written via a temp file + os.replace (see save_config) so a crash mid-write
     can't leave a truncated/empty PR_REVIEWS_FILE for the next load to choke on.
     Errors propagate: callers must not treat a failed approval write as success.
+    ``durable=True`` also fsyncs, for evidence that gates retiring a receipt.
     """
     # Log and propagate failure to the review-state caller.
     try:
-        _atomic_write_json(PR_REVIEWS_FILE, pr_reviews)
+        _atomic_write_json(PR_REVIEWS_FILE, pr_reviews, durable=durable)
     except Exception as e:
         logger.error(f"Error saving PR reviews to {PR_REVIEWS_FILE}: {e}")
         raise
@@ -794,6 +918,8 @@ __all__ = [
     "load_processed",
     "save_processed",
     "ProcessedStoreError",
+    "ProcessedFallbackUncoordinated",
+    "shared_store_transaction",
     "ProcessedUnreadableError",
     "load_pr_reviews",
     "save_pr_reviews",

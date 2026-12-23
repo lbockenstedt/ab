@@ -56,6 +56,7 @@ def _case(tmp_path, *, pause=None, error=None):
         router=APIRouter(), JSONResponse=JSONResponse, asyncio=asyncio,
         logger=logging.getLogger("operational-route-test"), os=os, json=json,
         _inflight_lock=threading.Lock(), _inflight_issues=set(),
+        _shared_claim_managers={}, _shared_claim_handles={},
         _persist_config_key=lambda *args: effect("persist"),
         _get_hub_agent_client=lambda: effect("client", N(stop=lambda: effect("stop"))),
         _start_hub_agent=lambda: effect("start"), time=N(sleep=lambda seconds: effect("pause")),
@@ -71,12 +72,15 @@ def _case(tmp_path, *, pause=None, error=None):
     )
     # Execute source, not a copied implementation or the application's startup.
     wanted = {
-        "fix_engine.py": {"_issue_claim_key", "_claim_issues", "_release_issues"},
+        "fix_engine.py": {"_issue_claim_key", "_claim_issues", "_release_issues", "_shared_claim_manager"},
         "routes.py": {"_issue_busy_response", "_run_issue_action",
                       "hub_agent_reregister", "_reregister_hub_agent", "hub_agent_status", "diagnostics"},
     }
     for filename, names in wanted.items():
         _load_source(ns, filename, names)
+    import issue_claims
+    manager = issue_claims.ClaimManager(os.path.realpath(str(tmp_path)))
+    ns["_shared_claim_manager"] = lambda: manager  # private root, not the real state root
     app = FastAPI()
     app.include_router(ns["router"])
     return N(app=app, ns=ns, events=events, failure=failure)

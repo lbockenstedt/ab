@@ -1,12 +1,11 @@
 """
-feature_drive.py — AppBuilder's feature auto-drive: intake + classify stage.
+feature_drive.py — AppBuilder's feature auto-drive: intake, classify and dispatch.
 
-Phase 1 of the plan at ~/.claude/plans/agile-snacking-lark.md. This module
-owns the SEPARATE intake query + the deterministic-then-LLM classifier that
-decides, for each LM-filed feature request, whether it is:
+This module owns the separate intake query and deterministic-then-LLM
+classifier for each LM-filed feature request. Under the issue claim, it:
 
-  - "build"    — a safe bolt-on. Phase 1 stops here (logs readiness only);
-                 Phase 2's feature_build.py picks these up and actually builds.
+  - "build"    — dispatches to feature_build.py, which builds and verifies a
+                 PR while reusing this issue claim.
   - "flag"     — crosses an operator-defined boundary (feature_boundary.py).
                  No code touched; labeled + commented for a human, stays queued.
   - "clarify"  — not risky, just under-specified. No code touched; the LLM's
@@ -34,6 +33,7 @@ admin approves it -> this pipeline picks it up automatically the next cycle.
 """
 # hashlib fingerprints comment text, re finds the feature marker, datetime stamps records.
 import hashlib
+import os
 import re
 from datetime import datetime
 
@@ -44,12 +44,15 @@ from main import (
     load_config,
     load_processed,
     update_processed,
+    ProcessedStoreError,
     get_monitored_repos,
     call_llm,
     state,
 )
 # Helpers reused from the fix engine, scheduler, boundary rules, skills and labels.
-from fix_engine import _loads_llm_json_object, _norm_confidence
+from fix_engine import (_loads_llm_json_object, _norm_confidence, read_github_issue_state,
+                        note_issue_state, IssueStopped, PublicationBlocked,
+                        guard_publication_evidence)
 from workers import _schedule_check
 import feature_boundary
 import skills_loader
@@ -145,6 +148,53 @@ _CLASSIFY_JSON_SCHEMA = {
     },
     "required": ["verdict", "reason", "confidence"],
 }
+
+
+def check_publication_evidence(issue_id):
+    """Stop (PublicationBlocked) when fresh authoritative history holds publication evidence for the issue.
+
+    Tests for the key itself, never the marker's truthiness. A store error propagates, so a
+    history that cannot be read is never treated as "no marker". Writes nothing. Point-in-time:
+    it is not a lock, and it does not cover another process or a push another pipeline starts later.
+    """
+    update_processed(lambda current: guard_publication_evidence(current, [issue_id]))
+
+
+def issue_admits_work(repo_name, issue_number, issue_id, config):
+    """Fresh GitHub check that an issue is still open before NEW feature work.
+
+    Returns (True, "") only when GitHub reports open (and clears any stale closed
+    marker). Returns (False, reason) when it is verified closed (marker noted on
+    the existing record only) or when the state cannot be verified (no token,
+    404/permission/timeout, odd state): unknown is never proof of closure, but it
+    fails closed for new work and leaves the record untouched. A history failure
+    from note_issue_state is NOT caught here: it propagates to the caller.
+    This is a check, not a lock; GitHub can change right after it returns.
+    """
+    # Before any GitHub call: a recorded push or PR must be reconciled by a person first.
+    try:
+        check_publication_evidence(issue_id)
+    except PublicationBlocked:
+        return False, (f"Refused: {issue_id} holds unreconciled publication evidence (a push or PR may have "
+                       "happened); no new work started. Check GitHub, then reconcile the record manually.")
+    token = config.get("GITHUB_TOKEN") or os.getenv("GITHUB_TOKEN")
+    if not token:
+        return False, "GitHub issue state could not be verified (no token); no new work started"
+    # Only the GitHub read is guarded here, so storage errors below stay visible.
+    try:
+        observed = read_github_issue_state(repo_name, issue_number, token)[3]
+    except IssueStopped as stop:
+        return False, f"GitHub issue state could not be verified; no new work started ({stop})"
+    except Exception as e:  # noqa: BLE001 - any unverified read is unknown, never closed
+        return False, f"GitHub issue state could not be verified ({type(e).__name__}); no new work started"
+    if observed not in ("open", "closed"):
+        # Do not trust the shared helper's validation alone: anything else is unknown.
+        return False, "GitHub issue state could not be verified (unexpected state); no new work started"
+    if observed == "closed":
+        note_issue_state(issue_id, "closed")
+        return False, "Issue is closed on GitHub; no new work started"
+    note_issue_state(issue_id, "open")
+    return True, ""
 
 
 def _is_feature_request(body):
@@ -411,12 +461,48 @@ def _clarify_issue(gh_repo, issue, result):
         logger.warning(f"feature_drive: could not comment on {issue.number}: {e}")
 
 
+class _StaleClassification(RuntimeError):
+    """The record changed while the classifier ran; its verdict must not be written."""
+
+
+def _require_unchanged(current, issue_id, prior):
+    """Inside a history transaction: raise unless the FRESH record still equals the one used to decide.
+
+    This is the compare-and-set for a record transition (not a point-in-time pre-check), so a
+    newer hold, terminal result or marker written meanwhile is never overwritten.
+    """
+    if (current.get(issue_id) or {}) != prior:
+        raise _StaleClassification(issue_id)
+
+
+def _claimed_issues(repo_name, issues):
+    """Yield each issue only while this process holds its issue claim, for the whole iteration.
+
+    The claim covers admission, classification, reconciliation, build and any nested fix
+    handoff, and is released when the loop moves on or stops (no release/reacquire gap).
+    Busy issues are skipped; a lock error is not "busy" and also skips (fail closed).
+    """
+    from fix_engine import _claim_issue, _release_issue
+    for issue in issues:
+        if issue.pull_request:
+            continue
+        key = f"{repo_name}:{issue.number}"
+        try:
+            claimed = _claim_issue(key)
+        except OSError as e:
+            logger.error(f"feature_drive: {key} skipped: claim store failed ({type(e).__name__}): {e}")
+            continue
+        if not claimed:
+            logger.info(f"feature_drive: {key} skipped: already being processed")
+            continue
+        try:
+            yield issue
+        finally:
+            _release_issue(key)
+
+
 def scan_feature_requests(gh, config):
-    """Feature auto-drive's intake worker — see module docstring. Classifies
-    up to feature_drive_max_per_cycle open, marker-gated requests per cycle;
-    flag/clarify are fully handled here (Phase 1). A "build" verdict is only
-    logged for now — feature_build.py (Phase 2) is what actually picks up and
-    builds those."""
+    """Classify marker-gated requests and dispatch safe builds under the same issue claim."""
     # Do nothing unless the feature is on, and not while paused or in a blackout.
     global state
     if not config.get("feature_drive_enabled", False):
@@ -452,7 +538,7 @@ def scan_feature_requests(gh, config):
         try:
             repo_obj = gh.get_repo(repo_name)
             # Open issues with the feature label.
-            for issue in repo_obj.get_issues(labels=[label], state="open"):
+            for issue in _claimed_issues(repo_name, repo_obj.get_issues(labels=[label], state="open")):
                 if handled >= max_per_cycle:
                     break
                 # Skip pull requests, dismissed issues, and (if required) issues without the marker.
@@ -465,23 +551,37 @@ def scan_feature_requests(gh, config):
                     continue
                 # This issue's prior record and whether it is a classifier-error retry.
                 issue_id = f"{repo_name}:{issue.number}"
+                # Under the claim: read the record fresh, not from the cycle-start snapshot.
+                processed = load_processed()
                 prior = processed.get(issue_id) or {}
+                # Finished issues are skipped unless retrying a classifier error. Decided on the
+                # stored record, before any GitHub check or write, so skipping costs nothing.
+                if prior.get("status") in _TERMINAL_STATUSES and not _is_classifier_error_record(prior):
+                    continue
+                # Fresh GitHub state before ANY mutation (title backfill included) and before any
+                # classify/build/resume; closed or unknown skips with the record left as saved.
+                admitted, why = issue_admits_work(repo_name, issue.number, issue_id, config)
+                if not admitted:
+                    logger.info(f"feature_drive: {issue_id} skipped: {why}")
+                    continue
                 if prior and not prior.get("title"):
                     # Backfill records written before titles were stored.
                     metadata = _meta(issue)
 
                     def backfill(current, issue_id=issue_id, metadata=metadata):
                         """Backfill only a still-existing record that lacks identity."""
+                        guard_publication_evidence(current, [issue_id])
                         rec = current.get(issue_id)
                         if rec and not rec.get("title"):
                             rec.update(metadata)
                         return rec or {}
 
-                    prior = update_processed(backfill)
+                    try:
+                        prior = update_processed(backfill)
+                    except PublicationBlocked as blocked:
+                        logger.warning(f"feature_drive: {issue_id} stopped: {blocked}")
+                        continue
                 retrying = _is_classifier_error_record(prior)
-                # Finished issues are skipped unless they are retrying a classifier error.
-                if prior.get("status") in _TERMINAL_STATUSES and not retrying:
-                    continue
 
                 # Reconcile deterministic remote branch and PR identity before classifier
                 # or build dispatch. If an earlier cycle published a branch or PR but hit
@@ -495,6 +595,15 @@ def scan_feature_requests(gh, config):
                         handled += 1
                         processed = load_processed()
                         continue
+                except PublicationBlocked as blocked:
+                    # Stop this issue: no classify, build or fallback while evidence is unreconciled.
+                    logger.warning(f"feature_drive: {issue_id} stopped: {blocked}")
+                    continue
+                except ProcessedStoreError as store_error:
+                    # The authoritative history could not be read: fail closed, never classify or build.
+                    logger.error(f"feature_drive: {issue_id} stopped: history unreadable during reconcile "
+                                 f"({store_error}); no classify, build or receipt access")
+                    continue
                 except Exception as e:
                     logger.warning(f"feature_drive: could not reconcile published feature for {issue_id}: {e}")
                 if prior.get("pipeline") == "feature_build" and prior.get("status") in (
@@ -523,7 +632,8 @@ def scan_feature_requests(gh, config):
                         handled += 1
                         try:
                             from fix_engine import process_single_issue
-                            process_single_issue(repo_name, issue.number)
+                            # This scan's claim stays held through the fix run (no handoff gap).
+                            process_single_issue(repo_name, issue.number, claim_held=True)
                         except Exception as e:
                             logger.exception(f"feature_drive: resume of {issue_id} failed: {e}")
                         processed = load_processed()
@@ -536,6 +646,20 @@ def scan_feature_requests(gh, config):
                 except Exception as e:
                     logger.error(f"feature_drive: classify raised for {issue_id} (not swallowed by "
                                 f"classify() itself — this is a bug): {e}")
+                    continue
+
+                # Classification can be slow: recheck before any record, label, comment or build.
+                admitted, why = issue_admits_work(repo_name, issue.number, issue_id, config)
+                if not admitted:
+                    logger.info(f"feature_drive: {issue_id} skipped after classification: {why}")
+                    continue
+                # Point-in-time stale check: another worker may have changed this record while classify ran
+                # (e.g. to awaiting_human or pending_verification). Compare with the record this scan used to
+                # decide eligibility; a read-only callback writes nothing. Not a lock: a later change is not seen.
+                # A store error propagates to the outer handler, so unreadable history is never "unchanged".
+                if update_processed(lambda current: (current.get(issue_id) or {}) != prior):
+                    logger.warning(f"feature_drive: {issue_id} skipped: history changed during classification; "
+                                   f"verdict is stale, nothing recorded or acted on")
                     continue
 
                 # Classifier failed: record a retry, or park for a human after too many attempts.
@@ -551,8 +675,10 @@ def scan_feature_requests(gh, config):
                         "max_attempts": max_attempts,
                         "timestamp": datetime.now().isoformat(),
                     }
-                    def classify_failure(current, issue_id=issue_id, rec=rec, max_attempts=max_attempts):
+                    def classify_failure(current, issue_id=issue_id, rec=rec, max_attempts=max_attempts, prior=prior):
                         """Charge the classifier attempt from the current retry record."""
+                        guard_publication_evidence(current, [issue_id])
+                        _require_unchanged(current, issue_id, prior)
                         fresh = current.get(issue_id) or {}
                         attempts = int(fresh.get("attempts") or 0) + 1 if _is_classifier_error_record(fresh) else 1
                         saved = {**rec, "attempts": attempts}
@@ -561,7 +687,14 @@ def scan_feature_requests(gh, config):
                         current[issue_id] = saved
                         return saved
 
-                    rec = update_processed(classify_failure)
+                    try:
+                        rec = update_processed(classify_failure)
+                    except PublicationBlocked as blocked:
+                        logger.warning(f"feature_drive: {issue_id} stopped: {blocked}")
+                        continue
+                    except _StaleClassification:
+                        logger.warning(f"feature_drive: {issue_id} skipped: record changed during classification")
+                        continue
                     processed[issue_id] = rec
                     attempts = rec["attempts"]
                     if rec["status"] == "feature_flagged":
@@ -584,6 +717,13 @@ def scan_feature_requests(gh, config):
                         logger.debug(f"feature_drive: could not clear needs-human on {issue_id}: {e}")
 
                 # Act on the verdict: flag, ask questions, or build.
+                if result["verdict"] in ("flag", "clarify"):
+                    # Fresh read before the label or comment; the write below re-checks in its transaction.
+                    try:
+                        check_publication_evidence(issue_id)
+                    except PublicationBlocked as blocked:
+                        logger.warning(f"feature_drive: {issue_id} stopped: {blocked}")
+                        continue
                 if result["verdict"] == "flag":
                     _flag_issue(repo_obj, issue, result, force_comment=retrying)
                     record = {
@@ -596,11 +736,20 @@ def scan_feature_requests(gh, config):
                         "confidence": result.get("confidence"),
                         "timestamp": datetime.now().isoformat(),
                     }
-                    def replace_flagged(current, issue_id=issue_id, record=record):
-                        """Intentionally replace this classification outcome."""
+                    def replace_flagged(current, issue_id=issue_id, record=record, prior=prior):
+                        """Replace this outcome only if the fresh record is still the one decided on."""
+                        guard_publication_evidence(current, [issue_id])
+                        _require_unchanged(current, issue_id, prior)
                         current[issue_id] = record
 
-                    update_processed(replace_flagged)
+                    try:
+                        update_processed(replace_flagged)
+                    except PublicationBlocked as blocked:
+                        logger.warning(f"feature_drive: {issue_id} not recorded: {blocked}")
+                        continue
+                    except _StaleClassification:
+                        logger.warning(f"feature_drive: {issue_id} flag not recorded: record changed meanwhile")
+                        continue
                     processed[issue_id] = record
                 elif result["verdict"] == "clarify":
                     _clarify_issue(repo_obj, issue, result)
@@ -610,11 +759,20 @@ def scan_feature_requests(gh, config):
                         "questions": result["questions"],
                         "timestamp": datetime.now().isoformat(),
                     }
-                    def replace_clarification(current, issue_id=issue_id, record=record):
-                        """Intentionally replace this request for more information."""
+                    def replace_clarification(current, issue_id=issue_id, record=record, prior=prior):
+                        """Replace this outcome only if the fresh record is still the one decided on."""
+                        guard_publication_evidence(current, [issue_id])
+                        _require_unchanged(current, issue_id, prior)
                         current[issue_id] = record
 
-                    update_processed(replace_clarification)
+                    try:
+                        update_processed(replace_clarification)
+                    except PublicationBlocked as blocked:
+                        logger.warning(f"feature_drive: {issue_id} not recorded: {blocked}")
+                        continue
+                    except _StaleClassification:
+                        logger.warning(f"feature_drive: {issue_id} clarification not recorded: record changed meanwhile")
+                        continue
                     processed[issue_id] = record
                 else:  # "build"
                     logger.info(
@@ -631,6 +789,12 @@ def scan_feature_requests(gh, config):
                             )
                         else:
                             build_feature(gh, repo_obj, issue, result, config)
+                    except PublicationBlocked as blocked:
+                        logger.warning(f"feature_drive: {issue_id} stopped before build: {blocked}")
+                    except ProcessedStoreError as store_error:
+                        # Reconcile could not read history, so build_feature was never dispatched.
+                        logger.error(f"feature_drive: {issue_id} stopped before build: history unreadable "
+                                     f"during reconcile ({store_error})")
                     except Exception as e:
                         # build_feature is itself best-effort/never-raises by
                         # contract (see its own docstring) — this except is

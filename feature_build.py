@@ -23,12 +23,14 @@ import os
 import json
 import tempfile
 import threading
+import uuid
 from datetime import datetime
 
 # GitPython drives the checkout; GithubException reports GitHub API errors.
 import git
 from github import GithubException
 import fix_update_guard
+from feature_drive import issue_admits_work, check_publication_evidence, _is_classifier_error_record
 
 # Shared logger, the processed-issue store and counters, and the LLM entry point from main.
 from main import (
@@ -44,9 +46,12 @@ from config_store import (
     clear_feature_publication,
 )
 # Fix-pipeline helpers reused for pushing, PR lookup, review, tests and cleanup.
-from fix_engine import (_authenticated_remote, push_or_raise, find_existing_pull_request, _loads_llm_json_object,
+from fix_engine import (_authenticated_remote, push_or_raise, _loads_llm_json_object,
                         process_single_issue, review_fix, prepare_environment, verify_fix,
-                        is_verification_infra_failure, _worktree_state, discard_verification_artifacts)
+                        is_verification_infra_failure, _worktree_state, discard_verification_artifacts,
+                        PublicationBlocked, guard_publication_evidence, PublicationUncertain,
+                        IssueStopped, PUBLICATION_EVIDENCE, _record_push_intent,
+                        _advance_publication_phase)
 # Agent tooling, LLM client and model selection, skills, boundaries, branches and labels.
 import repo_tools
 import llm_client
@@ -55,7 +60,8 @@ import skills_loader
 import fleet_checks
 import feature_boundary
 from branch_policy import auto_branch_name, integration_branch, may_force_push
-from github_ops import _ensure_label
+from github_ops import (_ensure_label, find_existing_pull_request, find_exact_open_pull_request,
+                        verify_publication_pull_request, PublicationLookupError)
 
 # Exactly one build at a time, globally — a mutating agentic build is
 # expensive (minutes, real tokens) and there is no reason to run two
@@ -354,6 +360,7 @@ def _mark_failed(issue_id, reason, extra=None):
 
     def replace(processed):
         """Carry identity from the current record, deliberately replace other fields."""
+        guard_publication_evidence(processed, [issue_id])
         prior = processed.get(issue_id) or {}
         processed[issue_id] = {**_identity(prior),
                                **({"feature_checkpoint": prior["feature_checkpoint"], "pipeline": "feature_build"}
@@ -372,9 +379,50 @@ def _mark_built(issue_id, pr_url, extra=None):
 
     def replace(processed):
         """Replace the outcome but take retained identity from fresh authority."""
+        guard_publication_evidence(processed, [issue_id])
         processed[issue_id] = {**_identity(processed.get(issue_id)), **record}
 
     update_processed(replace)
+
+
+# The status this build's own checkpoint writes. A run owns its record for publication only while
+# the status is this or the status it started from; anything else is a newer hold or result.
+_FEATURE_OWNED = ("feature_building",)
+
+
+def _finalize_feature_built(issue_id, run_id, op, pr_url, extra, owned_statuses):
+    """Atomically write the built result and remove only this run's pr_opened marker.
+
+    Returns False, changing nothing, when the marker is not this run's, the phase is not
+    pr_opened, or the record is no longer feature_building (a newer hold or result wins).
+    """
+    record = {**extra, "status": "feature_built", "pr_url": pr_url, "timestamp": datetime.now().isoformat()}
+    done = {}
+
+    def finalize(processed):
+        """Compare fresh authority and replace the record in the same transaction."""
+        rec = dict(processed.get(issue_id) or {})
+        marker = rec.get(PUBLICATION_EVIDENCE) or {}
+        owned = ((marker.get("run"), marker.get("op"), marker.get("phase")) == (run_id, op, "pr_opened")
+                 and rec.get("status") in owned_statuses)
+        done["ok"] = owned
+        if owned:
+            processed[issue_id] = {**_identity(rec), **record}
+
+    update_processed(finalize)
+    return done["ok"]
+
+
+def _park_feature_publication(issue_id, run_id, reason, owned_statuses):
+    """Move this run's still-owned record to awaiting_human; the marker and checkpoint stay."""
+    def park(processed):
+        """Change only a record this run owns; anything newer is left untouched."""
+        rec = dict(processed.get(issue_id) or {})
+        if (rec.get(PUBLICATION_EVIDENCE) or {}).get("run") == run_id and rec.get("status") in owned_statuses:
+            rec.update(status="awaiting_human", reason=reason, timestamp=datetime.now().isoformat())
+            processed[issue_id] = rec
+
+    update_processed(park)
 
 
 def _flag_incomplete(gh_repo, issue, reason, flag_kind="build_incomplete", extra=None):
@@ -384,6 +432,9 @@ def _flag_incomplete(gh_repo, issue, reason, flag_kind="build_incomplete", extra
     its own reason text. Kept local rather than imported from feature_drive
     to avoid a circular import (feature_drive will import feature_build to
     dispatch "build" verdicts once this module lands)."""
+    # Fresh evidence check before any label or comment; the write below re-checks in its transaction.
+    # Not atomic with GitHub: a marker written after this check can still meet the label or comment.
+    check_publication_evidence(f"{gh_repo.full_name}:{issue.number}")
     # Make sure the needs-human label exists, then add it to the issue.
     _ensure_label(gh_repo, "ab-needs-human")
     try:
@@ -409,12 +460,21 @@ def _flag_incomplete(gh_repo, issue, reason, flag_kind="build_incomplete", extra
 
     def replace(processed):
         """Intentionally replace the flagged outcome, not the global store."""
+        guard_publication_evidence(processed, [issue_id])
         prior = processed.get(issue_id) or {}
         retained = {"feature_checkpoint": prior["feature_checkpoint"],
                     "pipeline": "feature_build"} if prior.get("feature_checkpoint") else {}
         processed[issue_id] = {**_identity(prior), **retained, **record}
 
     update_processed(replace)
+
+
+class _HandoffRefused(RuntimeError):
+    """The record's current authority is not one the feature pipeline may hand off from."""
+
+
+# Statuses the feature pipeline itself owns; any other status is a newer hold or result.
+_HANDOFF_FROM = {"feature_building", "awaiting_local", "feature_needs_info", "processing"}
 
 
 def _handoff_to_fix_pipeline(repo_obj, issue, classify_result, why):
@@ -437,14 +497,29 @@ def _handoff_to_fix_pipeline(repo_obj, issue, classify_result, why):
         "timestamp": datetime.now().isoformat(),
     }
     def handoff(processed):
-        """Patch handoff markers without replaying a prior record."""
-        processed[issue_id] = {**(processed.get(issue_id) or {}), **fields}
+        """Compare fresh authority, then patch only handoff markers onto the current record.
 
-    update_processed(handoff)
+        A newer hold, terminal result or marker (any status outside the feature-owned set)
+        refuses the handoff. The checkpoint and every other field are kept (merge, not replace);
+        receipts live in the journal and are not touched.
+        """
+        guard_publication_evidence(processed, [issue_id])
+        current = processed.get(issue_id) or {}
+        if (current.get("status") is not None and current.get("status") not in _HANDOFF_FROM
+                and not _is_classifier_error_record(current)):
+            raise _HandoffRefused(f"record is now {current.get('status')!r}")
+        processed[issue_id] = {**current, **fields}
+
+    try:
+        update_processed(handoff)
+    except _HandoffRefused as refused:
+        logger.warning(f"feature_build: {issue_id} handoff refused: {refused}; newer state kept")
+        return False, f"Handoff refused: {refused}"
     logger.info(f"feature_build: {issue_id} — {why}; handing off to the standard fix pipeline")
     # Run the normal fix pipeline; any error marks the issue failed instead of raising.
     try:
-        return process_single_issue(repo_obj.full_name, issue.number)
+        # The feature scan's claim stays held through the whole fix run: no release/reacquire gap.
+        return process_single_issue(repo_obj.full_name, issue.number, claim_held=True)
     except ProcessedStoreError as e:
         logger.error(f"feature_build: hand-off history unavailable for {issue_id}: {e}")
         return False, f"History persistence failed: {e}"
@@ -469,6 +544,8 @@ def reconcile_published_feature(repo_obj, issue, config, processed=None):
     repo_name = getattr(repo_obj, "full_name", "") or getattr(repo_obj, "name", "owner/repo")
     issue_number = getattr(issue, "number", 0)
     issue_id = f"{repo_name}:{issue_number}"
+    # Before any GitHub lookup or journal write. A block propagates: it is neither a recovery nor "absent".
+    check_publication_evidence(issue_id)
     target_branch = auto_branch_name("feature", issue=issue)
     base_branch, _ = integration_branch(config, repo_obj)
 
@@ -492,6 +569,8 @@ def reconcile_published_feature(repo_obj, issue, config, processed=None):
         try:
             _mark_built(issue_id, pr_url, extra=extra)
             clear_feature_publication(issue_id)
+        except PublicationBlocked:
+            raise
         except ProcessedStoreError as e:
             logger.warning(f"reconcile_published_feature: recovered open PR {pr_url} for {issue_id}, "
                            f"but persistence failed: {e}")
@@ -519,6 +598,8 @@ def reconcile_published_feature(repo_obj, issue, config, processed=None):
                 try:
                     _mark_built(issue_id, pr_url, extra=extra)
                     clear_feature_publication(issue_id)
+                except PublicationBlocked:
+                    raise
                 except ProcessedStoreError:
                     pass
                 except Exception:
@@ -535,11 +616,15 @@ def reconcile_published_feature(repo_obj, issue, config, processed=None):
                 try:
                     _mark_failed(issue_id, f"PR {pr_url} was closed", extra=extra)
                     clear_feature_publication(issue_id)
+                except PublicationBlocked:
+                    raise
                 except ProcessedStoreError:
                     pass
                 except Exception:
                     pass
                 return True, {"status": "feature_failed", "pr_url": pr_url, **extra}
+    except PublicationBlocked:
+        raise
     except Exception as e:
         logger.warning(f"reconcile_published_feature: closed PR check failed for {target_branch}: {e}")
 
@@ -567,6 +652,8 @@ def reconcile_published_feature(repo_obj, issue, config, processed=None):
             try:
                 _mark_failed(issue_id, reason, extra=extra)
                 clear_feature_publication(issue_id)
+            except PublicationBlocked:
+                raise
             except ProcessedStoreError as e:
                 logger.warning(f"reconcile_published_feature: recovered branch-only publication for {issue_id}, "
                                f"but persistence failed: {e}")
@@ -577,10 +664,21 @@ def reconcile_published_feature(repo_obj, issue, config, processed=None):
     return False, None
 
 
+def _blocked_message(blocked):
+    """The explicit refusal for a record that holds unreconciled publication evidence."""
+    return (f"Stopped: {blocked}. No further work, record change or receipt retirement was made after the "
+            "block, and the publication evidence is preserved. Earlier external or local actions in this run "
+            "may already have happened, so check GitHub and the record before any manual reconciliation.")
+
+
 def build_feature(gh, repo_obj, issue, classify_result, config):
     """Keep persistence failures on every build exit within the tuple-return contract."""
     try:
         return _build_feature(gh, repo_obj, issue, classify_result, config)
+    except PublicationBlocked as blocked:
+        # Explicit stop: nothing was marked failed, cleared, retired or acknowledged by this path.
+        logger.warning(f"feature_build: stopped: {blocked}")
+        return False, _blocked_message(blocked)
     except ProcessedStoreError as e:
         logger.error(f"feature_build: history persistence failed: {e}")
         return False, f"History persistence failed (external build actions may have completed): {e}"
@@ -602,23 +700,66 @@ def _build_feature(gh, repo_obj, issue, classify_result, config):
     issue_id = local_requests.ReceiptScope(f"{repo_name}:{issue.number}")
     config = {**config, "_feature_issue_id": issue_id}
     from local_repo_agent import LocalAgentResponseError
+
+    # Set when the GitHub check closes or cannot verify the issue; the finally below then
+    # leaves completed receipts alone (a stop never retires anything).
+    halted = []
+    # Statuses this run may publish from: its own checkpoint status, or the one it started with
+    # (None when no record exists yet). A different status later is a newer hold or result.
+    owned_statuses = (*_FEATURE_OWNED, (load_processed().get(issue_id) or {}).get("status"))
+    # Set only after THIS invocation's own terminal write (_mark_failed, _mark_built or
+    # _flag_incomplete) returned. A stale status from an earlier attempt never sets it, and
+    # neither does an exception, so a failed write leaves this run's completed receipts intact.
+    terminal = False
+
+    def _stopped():
+        """Fresh GitHub check before NEW work; (False, why) when closed or unverifiable, else None.
+
+        Nothing is cleared or overwritten on a stop: receipts, checkpoints and patches stay as saved.
+        Storage errors from the closed-marker write propagate to build_feature. Not atomic with GitHub.
+        """
+        try:
+            admitted, why = issue_admits_work(repo_name, issue.number, issue_id, config)
+        except Exception as e:
+            # E.g. the closed marker could not be saved: still a stop, never a retirement,
+            # and the original error is re-raised unchanged (never swallowed).
+            halted.append(type(e).__name__)
+            raise
+        if not admitted:
+            halted.append(why)
+            return False, why
+        return None
+
+    def _flag_unless_stopped(result, reason, **kw):
+        """Flag for a human (GitHub label + comment) only if the issue is still verified open."""
+        nonlocal terminal
+        stopped = _stopped()
+        if stopped:
+            return stopped
+        _flag_incomplete(repo_obj, issue, reason, **kw)
+        terminal = True
+        return False, result
+
+    # Guard before any receipt reconciliation, fresh start or no-model handoff/flag.
+    stopped = _stopped()
+    if stopped:
+        return stopped
     if local_requests.pending(issue_id):
         outcome = local_requests.status(issue_id)
         if outcome in ("running", "unavailable"):
             return False, "Waiting for tracked local build inference (" + outcome + ")"
         if outcome != "done":
-            _flag_incomplete(repo_obj, issue, "Tracked local build dispatch outcome remains unknown",
-                             flag_kind="dispatch_outcome_unknown",
-                             extra={"feature_checkpoint": load_processed().get(issue_id, {}).get("feature_checkpoint")})
-            return False, "dispatch_outcome_unknown"
+            return _flag_unless_stopped(
+                "dispatch_outcome_unknown", "Tracked local build dispatch outcome remains unknown",
+                flag_kind="dispatch_outcome_unknown",
+                extra={"feature_checkpoint": load_processed().get(issue_id, {}).get("feature_checkpoint")})
     skill_name = classify_result.get("skill")
     if not skill_name:
         # A "build" verdict with no resolvable skill is exactly the
         # half-shipped outcome skills exist to prevent — refuse and flag
         # rather than let a recipe-less agent improvise.
-        _flag_incomplete(repo_obj, issue, "Classified as buildable, but no matching skill/recipe "
-                                          "was available to build it safely.")
-        return False, "no skill resolved"
+        return _flag_unless_stopped("no skill resolved", "Classified as buildable, but no matching "
+                                    "skill/recipe was available to build it safely.")
 
     # Fast-fail before the (expensive) clone+lock below if no model has the
     # mutating-agent capability configured at all -- same early-exit UX
@@ -626,13 +767,16 @@ def _build_feature(gh, repo_obj, issue, classify_result, config):
     # capability filter instead of a hardcoded provider name.
     mode = _build_mode(config)
     if mode is None:
+        stopped = _stopped()
+        if stopped:
+            return stopped
         if config.get("feature_build_fix_pipeline_fallback", True):
             return _handoff_to_fix_pipeline(
                 repo_obj, issue, classify_result,
                 "no build-capable model (claude_cli agent or tool-calling model) is configured")
-        _flag_incomplete(repo_obj, issue, "Feature building requires a claude_cli agent or a "
-                                          "tool-calling model in the LLM Vault, and none is set up.")
-        return False, "no build-capable model configured"
+        return _flag_unless_stopped("no build-capable model configured",
+                                    "Feature building requires a claude_cli agent or a "
+                                    "tool-calling model in the LLM Vault, and none is set up.")
     logger.info(f"feature_build: {issue_id} — build agent mode {mode}")
 
     # Only one build at a time; defer if another is running.
@@ -642,12 +786,12 @@ def _build_feature(gh, repo_obj, issue, classify_result, config):
 
     publication = {}
     build_state = None
+    run_id = uuid.uuid4().hex  # only this run may retire the marker it writes
     try:
         # Everything below runs while holding the build lock (released in finally).
         token = config.get("GITHUB_TOKEN") or os.getenv("GITHUB_TOKEN", "")
         if not token:
-            _flag_incomplete(repo_obj, issue, "No GitHub token configured.")
-            return False, "no GitHub token"
+            return _flag_unless_stopped("no GitHub token", "No GitHub token configured.")
 
         # Boundary rules for the prompt; a rendering error just means none are shown.
         boundaries_block = ""
@@ -659,9 +803,8 @@ def _build_feature(gh, repo_obj, issue, classify_result, config):
         # The skill's recipe text is required.
         skill_text = skills_loader.skill_instructions(skill_name)
         if not skill_text:
-            _flag_incomplete(repo_obj, issue, f"Skill \"{skill_name}\" was chosen but its recipe "
-                                              f"could not be loaded.")
-            return False, "skill text unavailable"
+            return _flag_unless_stopped("skill text unavailable", f"Skill \"{skill_name}\" was chosen "
+                                        f"but its recipe could not be loaded.")
 
         # Build timeout, and a fresh branch name for this feature.
         timeout_s = int(config.get("feature_build_timeout_s", 1800) or 1800)
@@ -669,6 +812,11 @@ def _build_feature(gh, repo_obj, issue, classify_result, config):
         # dev, never main -- features promote dev -> qa -> main like everything else.
         base_branch, base_why = integration_branch(config, repo_obj)
         logger.info(f"feature_build: targeting {base_branch} -- {base_why}")
+
+        # Fresh start: recheck right before the clone/branch work begins.
+        stopped = _stopped()
+        if stopped:
+            return stopped
 
         # Work in a temp directory removed automatically when done.
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -692,6 +840,7 @@ def _build_feature(gh, repo_obj, issue, classify_result, config):
             except Exception as e:
                 logger.error(f"feature_build: could not create branch {branch_name} for {issue_id}: {e}")
                 _mark_failed(issue_id, f"Could not create build branch: {e}")
+                terminal = True
                 return False, f"branch creation failed: {e}"
 
             if mode == "local_agent" or load_processed().get(issue_id, {}).get("feature_checkpoint"):
@@ -719,6 +868,9 @@ def _build_feature(gh, repo_obj, issue, classify_result, config):
                 if build_state and build_state.data["stage"] != "build":
                     raw = json.dumps(build_state.data["summary"])
                 else:
+                    stopped = _stopped()
+                    if stopped:
+                        return stopped
                     if build_state:
                         build_state.save(mode=mode)
                     raw = _run_build_agent(prompt, config, checkout_path, extra_add_dirs, timeout_s,
@@ -735,6 +887,7 @@ def _build_feature(gh, repo_obj, issue, classify_result, config):
             except Exception as e:
                 logger.error(f"feature_build: build agent call failed for {issue_id}: {e}")
                 _mark_failed(issue_id, f"Build agent call failed: {e}")
+                terminal = True
                 return False, f"build agent failed: {e}"
 
             # Parse the agent's JSON summary; anything unparseable becomes an empty summary.
@@ -753,6 +906,7 @@ def _build_feature(gh, repo_obj, issue, classify_result, config):
                     raise LocalAgentResponseError("Local build made no file changes")
                 logger.info(f"feature_build: agent made no changes for {issue_id}")
                 _mark_failed(issue_id, "The build agent ran but made no file changes.")
+                terminal = True
                 return False, "no changes made"
 
             # Deterministic docs-completeness gate — one corrective turn,
@@ -763,6 +917,10 @@ def _build_feature(gh, repo_obj, issue, classify_result, config):
                         and build_state.data.get("agent_state"))):
                 # Ask the agent once more to add docs, keeping its new summary if it returns one.
                 nudge = _DOCS_NUDGE_TMPL.format(files=", ".join(_non_doc_files(changed)))
+                # Checked outside the try below so a storage failure is never swallowed there.
+                stopped = _stopped()
+                if stopped:
+                    return stopped
                 try:
                     if build_state:
                         build_state.save("docs")
@@ -785,11 +943,10 @@ def _build_feature(gh, repo_obj, issue, classify_result, config):
                 repo_git.git.add(A=True)
                 changed = _changed_files(repo_git)
                 if not _docs_touched(changed):
-                    _flag_incomplete(repo_obj, issue,
-                                     "The build touched " + ", ".join(_non_doc_files(changed)) +
-                                     " but never updated any docs/*.md page, even after one "
-                                     "corrective attempt.")
-                    return False, "docs gate failed"
+                    return _flag_unless_stopped(
+                        "docs gate failed",
+                        "The build touched " + ", ".join(_non_doc_files(changed)) +
+                        " but never updated any docs/*.md page, even after one corrective attempt.")
 
             # Same guardrails a normal fix passes before its PR: syntax,
             # skeptical reviewer panel, repository tests. A correctable
@@ -803,6 +960,9 @@ def _build_feature(gh, repo_obj, issue, classify_result, config):
             # Each round runs the checks; on failure, record it and either give up or ask for a fix.
             for rnd in range(build_state.data.get("round", 0) if build_state else 0, rounds + 1):
                 if build_state and build_state.data["stage"] == "correct":
+                    stopped = _stopped()
+                    if stopped:
+                        return stopped
                     raw_fix = _run_build_agent(
                         prompt + "\n\n" + build_state.data["feedback"], config, checkout_path,
                         extra_add_dirs, timeout_s, mode=mode, used_model_out=used_model,
@@ -812,6 +972,9 @@ def _build_feature(gh, repo_obj, issue, classify_result, config):
                 if build_state:
                     build_state.save("guard", round=rnd, summary=agent_summary,
                                      used_model=used_model, guard_history=guard_history, agent_state=None)
+                stopped = _stopped()
+                if stopped:
+                    return stopped
                 ok, kind, detail, review_conf = _run_guardrails(
                     checkout_path, repo_git, repo_name, issue, issue_id, config, used_model.get("key"))
                 if kind not in ("awaiting_local", "dispatch_outcome_unknown"):
@@ -845,18 +1008,18 @@ def _build_feature(gh, repo_obj, issue, classify_result, config):
                           "feature_skill": skill_name}
                 # Checks could not run at all: flag for a human rather than retry.
                 if kind in ("review_unavailable", "sandbox_unavailable"):
-                    _flag_incomplete(repo_obj, issue,
-                                     f"The build could not be checked before opening a PR "
-                                     f"({kind.replace('_', ' ')}): {detail[:800]}",
-                                     flag_kind=kind, extra=record)
-                    return False, kind
+                    flagged = _flag_unless_stopped(
+                        kind, f"The build could not be checked before opening a PR "
+                              f"({kind.replace('_', ' ')}): {detail[:800]}",
+                        flag_kind=kind, extra=record)
+                    return flagged
                 # Out of correction rounds: flag for a human.
                 if rnd >= rounds:
-                    _flag_incomplete(repo_obj, issue,
-                                     f"The build still failed the {_GATE_LABELS.get(kind, kind)} "
-                                     f"after {rounds} correction round(s): {detail[:1500]}",
-                                     flag_kind="guardrails_failed", extra=record)
-                    return False, f"guardrails failed: {kind}"
+                    return _flag_unless_stopped(
+                        f"guardrails failed: {kind}",
+                        f"The build still failed the {_GATE_LABELS.get(kind, kind)} "
+                        f"after {rounds} correction round(s): {detail[:1500]}",
+                        flag_kind="guardrails_failed", extra=record)
                 # Send the failure back to the agent and let it fix things in place.
                 if build_state:
                     from fix_progress import FixProgress
@@ -876,6 +1039,10 @@ def _build_feature(gh, repo_obj, issue, classify_result, config):
                                      summary=agent_summary, used_model=used_model,
                                      guard_history=guard_history, progress=progress.data, mode=mode)
                     continue
+                # Checked outside the try below so a storage failure is never swallowed there.
+                stopped = _stopped()
+                if stopped:
+                    return stopped
                 try:
                     raw_fix = _run_build_agent(prompt + "\n\n" + feedback, config, checkout_path,
                                                extra_add_dirs, timeout_s, mode=mode,
@@ -893,6 +1060,11 @@ def _build_feature(gh, repo_obj, issue, classify_result, config):
             commit_msg = f"AI Feature #{issue.number}: {(issue.title or '')[:50]}"
             commit_hash = repo_git.index.commit(commit_msg).hexsha
 
+            # Last check before anything leaves this machine. Closed or unknown: nothing is pushed.
+            stopped = _stopped()
+            if stopped:
+                return stopped
+
             try:
                 # branch_name comes from auto_branch_name("feature", ...), so
                 # this normally force-pushes AppBuilder's own branch. The
@@ -904,18 +1076,42 @@ def _build_feature(gh, repo_obj, issue, classify_result, config):
                     repo_default_branch=getattr(repo_obj, "default_branch", None))
                 if not _force_ok:
                     logger.info(f"feature_build: pushing {branch_name} without --force — {_force_why}")
-                # Push using a temporary token-bearing remote URL.
-                with _authenticated_remote(repo_git.remotes.origin, repo_obj.clone_url, token):
-                    push_or_raise(repo_git.remotes.origin, branch_name, force=_force_ok)
-                    publication = {"branch": branch_name, "commit": commit_hash,
-                                   "commit_type": "Published feature branch"}
-                    record_feature_publication(issue_id, publication)
-            # A failed push marks the issue failed.
+                # Write-ahead: the intent is durable BEFORE the one push. If it cannot be
+                # recorded (a hold or marker owns the record) nothing is pushed.
+                try:
+                    op = _record_push_intent(
+                        issue_id, run_id, branch=branch_name, commit=commit_hash, refspec=branch_name,
+                        force=_force_ok, commit_type="Published feature branch",
+                        owned=owned_statuses, create_status="feature_building")
+                except IssueStopped as stop:
+                    halted.append("push intent not recorded")
+                    logger.warning(f"feature_build: {issue_id}: {stop}")
+                    return False, str(stop)
+                # Push using a temporary token-bearing remote URL, once; never retried.
+                try:
+                    with _authenticated_remote(repo_git.remotes.origin, repo_obj.clone_url, token):
+                        push_or_raise(repo_git.remotes.origin, branch_name, force=_force_ok)
+                except Exception as e:  # noqa: BLE001 - the remote may have accepted it
+                    raise PublicationUncertain(
+                        f"Push of {branch_name} at {commit_hash} raised {type(e).__name__}; the remote may "
+                        "have accepted it. The push marker (phase push_intent) is kept; nothing was retried "
+                        "or opened. Human reconciliation needed: check GitHub, then reconcile this record "
+                        "manually.", park=True) from None
+                _advance_publication_phase(
+                    issue_id, run_id, op, "push_intent", "pushed", {},
+                    f"Push of {branch_name} at {commit_hash} was acknowledged", owned=owned_statuses)
+                publication = {"branch": branch_name, "commit": commit_hash, "op": op,
+                               "commit_type": "Published feature branch"}
+                record_feature_publication(issue_id, {k: v for k, v in publication.items() if k != "op"})
+            except PublicationUncertain:
+                raise
+            # Any other failure before the push marker existed is a clean failure: nothing left the machine.
             except Exception as e:
                 if publication:
                     raise
-                logger.error(f"feature_build: push failed for {issue_id}: {e}")
+                logger.error(f"feature_build: pre-push step failed for {issue_id}: {e}")
                 _mark_failed(issue_id, f"Push failed: {e}")
+                terminal = True
                 return False, f"push failed: {e}"
 
             # PR title and the hidden marker linking the PR to the issue.
@@ -966,23 +1162,62 @@ def _build_feature(gh, repo_obj, issue, classify_result, config):
                     f"{marker}"
                 )
 
-            # Reuse an open PR for this branch, or create one.
+            # Closed (or unverifiable) after the push: keep the published branch and its journal
+            # entry exactly as recorded, but open no PR and add no labels.
+            stopped = _stopped()
+            if stopped:
+                return False, (f"{stopped[1]}; feature branch {branch_name} at {commit_hash} "
+                               f"stays published, no PR opened")
+
+            # Reuse the exact open PR for this branch and commit, or create one. Every
+            # uncertainty keeps the marker and creates nothing more.
             _ensure_label(repo_obj, "ab-feature-drive")
-            existing_pr = find_existing_pull_request(repo_obj, branch_name, base_branch)
-            if existing_pr:
-                pr = existing_pr
+            try:
+                pr = find_exact_open_pull_request(
+                    repo_obj, head_repo=repo_name, head_ref=branch_name, base_repo=repo_name,
+                    base_ref=base_branch, commit_sha=commit_hash)
+            except PublicationLookupError as e:
+                raise PublicationUncertain(
+                    f"Pushed {branch_name} at {commit_hash}, but the open PR lookup could not be proven "
+                    f"({e}); the marker (phase pushed) is kept; no PR was created. Human reconciliation "
+                    "needed: check GitHub, then reconcile this record manually.", park=True) from e
+            if pr is not None:
+                _advance_publication_phase(
+                    issue_id, run_id, op, "pushed", "pr_opened",
+                    {"pr_url": pr.html_url, "commit_type": "Pull Request"},
+                    f"Pushed {branch_name} at {commit_hash}; an existing PR {pr.html_url} was found",
+                    owned=owned_statuses)
             else:
+                # Intent first: any create error (422 or timeout included) leaves it, with no
+                # lookup afterwards and no second create, because the PR may already exist.
+                _advance_publication_phase(
+                    issue_id, run_id, op, "pushed", "pr_intent",
+                    {"head": branch_name, "base": base_branch},
+                    f"Pushed {branch_name} at {commit_hash}; about to create a PR", owned=owned_statuses)
                 try:
                     pr = repo_obj.create_pull(title=pr_title, body=pr_body, head=branch_name, base=base_branch)
-                # 422 means a PR already exists (e.g. created concurrently); reuse it.
-                except GithubException as ge:
-                    if ge.status == 422:
-                        existing_pr = find_existing_pull_request(repo_obj, branch_name, base_branch)
-                        if not existing_pr:
-                            raise
-                        pr = existing_pr
-                    else:
-                        raise
+                except Exception as ce:  # noqa: BLE001 - the PR may or may not exist now
+                    raise PublicationUncertain(
+                        f"Pushed {branch_name} at {commit_hash}, but PR creation raised {type(ce).__name__}; "
+                        "a PR may or may not exist. The marker (phase pr_intent) is kept; no lookup, second "
+                        "create or retry was made. Human reconciliation needed: check GitHub, then reconcile "
+                        "this record manually.", park=True) from None
+                try:
+                    pr = verify_publication_pull_request(
+                        pr, head_repo=repo_name, head_ref=branch_name, base_repo=repo_name,
+                        base_ref=base_branch, commit_sha=commit_hash)
+                    created_url = pr.html_url
+                except Exception as ve:  # noqa: BLE001 - it exists, but its identity is unproven
+                    detail = ve if isinstance(ve, PublicationLookupError) else type(ve).__name__
+                    raise PublicationUncertain(
+                        f"Pushed {branch_name} at {commit_hash}, but the created PR could not be verified "
+                        f"({detail}); the marker (phase pr_intent) is kept; no second create or lookup was "
+                        "made. Human reconciliation needed: check GitHub, then reconcile this record "
+                        "manually.", park=True) from ve
+                _advance_publication_phase(
+                    issue_id, run_id, op, "pr_intent", "pr_opened",
+                    {"pr_url": created_url, "commit_type": "Pull Request"},
+                    f"Pushed {branch_name} at {commit_hash}; PR created at {created_url}", owned=owned_statuses)
             # Label the PR as a feature-drive build; a labelling error is only logged.
             try:
                 pr.add_to_labels("ab-feature-drive")
@@ -993,13 +1228,19 @@ def _build_feature(gh, repo_obj, issue, classify_result, config):
             pr_url = pr.html_url
             publication.update(pr_url=pr_url, commit_type="Pull Request")
             extra_details = {
-                **publication,
+                **{k: v for k, v in publication.items() if k != "op"},
                 "build_mode": mode, "build_model": used_model.get("model"),
                 "guardrail_rounds": guard_history, "review_confidence": review_conf,
                 "feature_skill": skill_name}
             record_feature_publication(issue_id, extra_details)
             try:
-                _mark_built(issue_id, pr_url, extra=extra_details)
+                # One transaction: confirmed result written and only this run's marker removed.
+                if not _finalize_feature_built(issue_id, run_id, op, pr_url, extra_details, owned_statuses):
+                    halted.append("a newer record owns this issue")
+                    return False, (f"Built feature PR {pr_url} ({branch_name} at {commit_hash}), but the "
+                                   "record changed concurrently; its newer state and the publication marker "
+                                   "are kept for reconciliation")
+                terminal = True
                 clear_feature_publication(issue_id)
             except ProcessedStoreError as e:
                 message = (f"Built feature PR {pr_url} ({branch_name} at {commit_hash}); "
@@ -1037,6 +1278,21 @@ def _build_feature(gh, repo_obj, issue, classify_result, config):
             build_state.pause(str(e))
         local_requests.consume(issue_id, build_state.data["consumed_requests"])
         return False, str(e)
+    except PublicationUncertain as uncertain:
+        # Never success, failure or retryable: keep the marker and receipts, park once if owned.
+        halted.append("publication uncertain")
+        logger.error(f"feature_build: {issue_id}: {uncertain}")
+        if uncertain.park:
+            try:
+                _park_feature_publication(issue_id, run_id, str(uncertain), owned_statuses)
+            except Exception as park_error:  # noqa: BLE001 - the marker alone still blocks everything
+                logger.error(f"feature_build: {issue_id}: could not park after uncertain publication: {park_error}")
+        return False, str(uncertain)
+    except PublicationBlocked as blocked:
+        # Evidence appeared: stop without mark_failed, journal clearing, retirement or acknowledgement.
+        halted.append("publication evidence")
+        logger.warning(f"feature_build: {issue_id} stopped: {blocked}")
+        return False, _blocked_message(blocked)
     except ProcessedStoreError:
         raise
     except Exception as e:
@@ -1050,7 +1306,12 @@ def _build_feature(gh, repo_obj, issue, classify_result, config):
         logger.exception(f"feature_build: {issue_id}: {message}")
         try:
             _mark_failed(issue_id, message, extra=publication)
+            terminal = True
             clear_feature_publication(issue_id)
+        except PublicationBlocked as blocked:
+            halted.append("publication evidence")
+            logger.warning(f"feature_build: {issue_id} failure not recorded: {blocked}")
+            return False, f"{message}; {_blocked_message(blocked)}"
         except ProcessedStoreError as store_error:
             logger.error(f"feature_build: could not persist build failure for {issue_id}: {store_error}")
             return False, f"{message}; History persistence failed: {store_error}"
@@ -1061,8 +1322,17 @@ def _build_feature(gh, repo_obj, issue, classify_result, config):
     # Always release the build lock.
     finally:
         try:
-            if load_processed().get(issue_id, {}).get("status") in (
+            # Consume receipts only after this run's own terminal write, never after a stop, and
+            # never while any publication marker key exists (fresh read; an unreadable history
+            # also skips consumption). A stale status from an earlier attempt is not enough.
+            if terminal and not halted and load_processed().get(issue_id, {}).get("status") in (
                     "feature_built", "feature_failed", "feature_flagged"):
-                local_requests.retire_completed(issue_id)
+                try:
+                    check_publication_evidence(issue_id)
+                except (PublicationBlocked, ProcessedStoreError):
+                    pass
+                else:
+                    # Only receipts delivered to this run's ReceiptScope are removed.
+                    local_requests.consume(issue_id)
         finally:
             _BUILD_LOCK.release()

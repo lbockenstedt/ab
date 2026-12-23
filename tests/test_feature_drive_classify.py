@@ -19,6 +19,7 @@ matching logic a second time in this test.
 import ast
 from _history import bind_history, patch_history
 import sys
+from types import SimpleNamespace
 
 import feature_boundary
 
@@ -34,8 +35,10 @@ def _load_ns():
         "classify", "_flag_issue", "_clarify_issue", "_clarify_marker",
         "_already_commented", "_is_feature_request", "scan_feature_requests",
         "_model_label", "_is_classifier_error_record", "_flag_classifier_exhausted",
-        "_meta",
+        "_meta", "_claimed_issues", "_require_unchanged", "issue_admits_work",
+        "check_publication_evidence",
     }
+    want_classes = {"_StaleClassification"}
     want_assigns = {
         "_TERMINAL_STATUSES", "_FEATURE_MARKER_RE", "_BOUNDARY_FLAG_MARKER",
         "_CLASSIFY_SYSTEM", "_CLASSIFY_PROMPT_TMPL", "_CLASSIFY_JSON_SCHEMA",
@@ -44,6 +47,8 @@ def _load_ns():
     }
     for node in fd_tree.body:
         if isinstance(node, ast.FunctionDef) and node.name in want_funcs:
+            segs.append(ast.get_source_segment(fd_src, node))
+        if isinstance(node, ast.ClassDef) and node.name in want_classes:
             segs.append(ast.get_source_segment(fd_src, node))
         if isinstance(node, ast.Assign):
             for t in node.targets:
@@ -54,11 +59,16 @@ def _load_ns():
     # constant) out of fix_engine.py by source too — real logic, no reimplementation,
     # no import of fix_engine itself (same app-boot trap as main.py).
     for node in fe_tree.body:
-        if isinstance(node, ast.FunctionDef) and node.name in ("_robust_json_loads", "_loads_llm_json_object", "_norm_confidence"):
+        if isinstance(node, ast.FunctionDef) and node.name in ("_robust_json_loads", "_loads_llm_json_object", "_norm_confidence",
+                                                               "guard_publication_evidence"):
+            segs.append(ast.get_source_segment(fe_src, node))
+        # The real publication exception: check_publication_evidence and issue_admits_work
+        # reference it by name, so a missing class would be a NameError inside the scan.
+        if isinstance(node, ast.ClassDef) and node.name == "PublicationBlocked":
             segs.append(ast.get_source_segment(fe_src, node))
         if isinstance(node, ast.Assign):
             for t in node.targets:
-                if getattr(t, "id", "") in ("_JSON_BAD_ESCAPE_RE", "_JSON_FENCE_RE"):
+                if getattr(t, "id", "") in ("_JSON_BAD_ESCAPE_RE", "_JSON_FENCE_RE", "PUBLICATION_EVIDENCE"):
                     segs.append(ast.get_source_segment(fe_src, node))
 
     class _NoLog:
@@ -123,6 +133,23 @@ def _load_ns():
 
     state = {"paused": False, "blackout": False}
 
+    # GitHub gate doubles: observed states are consumed in order (last repeats).
+    class IssueStopped(RuntimeError):
+        pass
+
+    _gh_state = {"observed": ["open"], "notes": [], "reads": 0}
+
+    def read_github_issue_state(repo_name, number, token):
+        _gh_state["reads"] += 1
+        obs = _gh_state["observed"]
+        val = obs.pop(0) if len(obs) > 1 else obs[0]
+        if val == "unknown":
+            raise IssueStopped("lookup failed")
+        return None, None, None, val
+
+    def note_issue_state(issue_id, st):
+        _gh_state["notes"].append((str(issue_id), st))
+
     ns = {
         "logger": _NoLog(), "state": state,
         "load_config": load_config,
@@ -133,13 +160,35 @@ def _load_ns():
         "json": __import__("json"),  # needed by the extracted _robust_json_loads
         "datetime": __import__("datetime").datetime,
         "_fix_context_block": lambda body: "",  # stubbed — see module docstring
+        "read_github_issue_state": read_github_issue_state,
+        "note_issue_state": note_issue_state, "IssueStopped": IssueStopped,
     }
+    claimed = set()
+
+    def claim_issue(issue_id):
+        """Stand in for the shared claim during this isolated classifier self-test."""
+        if issue_id in claimed:
+            return False
+        claimed.add(issue_id)
+        return True
+
+    def release_issue(issue_id):
+        """Release only the fake claim acquired by this self-test."""
+        claimed.discard(issue_id)
+
+    # Keep scanner dependencies isolated from the machine's /etc/ab state directory.
+    sys.modules["fix_engine"] = SimpleNamespace(_claim_issue=claim_issue, _release_issue=release_issue)
+    sys.modules["feature_build"] = SimpleNamespace(
+        reconcile_published_feature=lambda *a, **k: (False, None),
+        build_feature=lambda *a, **k: (False, "not part of this self-test"),
+    )
     exec("\n\n".join(segs), ns)
     bind_history(ns)
     ns["_config_holder"] = _config_holder
     ns["_llm_holder"] = _llm_holder
     ns["_FakeIssue"] = _FakeIssue
     ns["_FakeRepo"] = _FakeRepo
+    ns["_gh_state"] = _gh_state
     return ns
 
 
@@ -315,7 +364,8 @@ def main():
         ns["_store"].clear()
         ns["_store"].update(store)
         cfg = {"feature_drive_enabled": True, "feature_drive_require_marker": False,
-               "feature_drive_repos": ["owner/repo"], "feature_boundaries": []}
+               "feature_drive_repos": ["owner/repo"], "feature_boundaries": [],
+               "GITHUB_TOKEN": "tok"}
         ns["_config_holder"]["config"] = cfg
         return gh, cfg
 
@@ -341,6 +391,61 @@ def main():
     ns["scan_feature_requests"](gh, cfg)
     ok &= _check("an exhausted classifier_error record is terminal (not re-classified)",
                 ns["_store"]["owner/repo:184"]["status"] == "feature_flagged")
+
+    # ── scan: closed / unknown GitHub state stops new work (fail closed) ────
+    def _gated(observed, store=None, verdict_calls=None):
+        ns["_gh_state"].update(observed=list(observed), notes=[], reads=0)
+        issue = ns["_FakeIssue"](190, title="x", body="y", labels=["enhancement"])
+        gh, cfg = _scan_env(issue, store or {})
+        calls = []
+        ns["_llm_holder"]["fn"] = lambda *a, **k: (calls.append(1) or
+            '{"verdict": "clarify", "questions": ["Q?"], "reason": "r", "confidence": 0.5}')
+        return issue, gh, cfg, calls
+
+    saved_record = {"status": "feature_needs_info", "title": "x", "questions": ["old?"]}
+    for label, obs in (("closed", ["closed"]), ("unknown", ["unknown"])):
+        issue, gh, cfg, calls = _gated(obs, {"owner/repo:190": dict(saved_record)})
+        ns["scan_feature_requests"](gh, cfg)
+        ok &= _check(f"{label} before classification: no LLM call, comment, label or record change",
+                    not calls and not issue.comments_posted and not issue.added_labels
+                    and ns["_store"]["owner/repo:190"] == saved_record)
+        ok &= _check(f"{label}: closed is noted via note_issue_state, unknown is not",
+                    (ns["_gh_state"]["notes"] == [("owner/repo:190", "closed")]) == (label == "closed")
+                    and ("owner/repo:190", "open") not in ns["_gh_state"]["notes"])
+    # Title-less existing record: no backfill (or any change) unless the state is verified open;
+    # a verified-closed observation only adds the marker via note_issue_state (stubbed here).
+    titleless = {"status": "feature_needs_info", "questions": ["old?"]}
+    for label, obs in (("closed", ["closed"]), ("unknown", ["unknown"]), ("bogus", ["weird"])):
+        issue, gh, cfg, calls = _gated(obs, {"owner/repo:190": dict(titleless)})
+        ns["scan_feature_requests"](gh, cfg)
+        ok &= _check(f"{label}: title-less record is not backfilled or changed",
+                    ns["_store"]["owner/repo:190"] == titleless and not calls)
+        ok &= _check(f"{label}: only a verified closed marker may be written",
+                    ns["_gh_state"]["notes"] == ([("owner/repo:190", "closed")] if label == "closed" else []))
+    issue, gh, cfg, calls = _gated(["open"], {"owner/repo:190": dict(titleless)})
+    ns["scan_feature_requests"](gh, cfg)
+    ok &= _check("open: title-less record is backfilled as before",
+                ns["_store"]["owner/repo:190"].get("title") == "x")
+    # Terminal records are skipped from stored state alone, with no GitHub read at all.
+    issue, gh, cfg, calls = _gated(["open"], {"owner/repo:190": {"status": "feature_built"}})
+    ns["scan_feature_requests"](gh, cfg)
+    ok &= _check("terminal record: skipped with no GitHub read or change",
+                ns["_gh_state"]["reads"] == 0 and ns["_store"]["owner/repo:190"] == {"status": "feature_built"})
+    # Closure observed only AFTER the classifier ran: still no GitHub side effect or record.
+    for label, obs in (("closed", ["open", "closed"]), ("unknown", ["open", "unknown"])):
+        issue, gh, cfg, calls = _gated(obs, {})
+        ns["scan_feature_requests"](gh, cfg)
+        ok &= _check(f"{label} after classification: classifier ran but nothing was posted or saved",
+                    len(calls) == 1 and not issue.comments_posted and not issue.added_labels
+                    and "owner/repo:190" not in ns["_store"])
+    # Verified open: runs as before and clears any stale closed marker.
+    issue, gh, cfg, calls = _gated(["open"], {})
+    ns["scan_feature_requests"](gh, cfg)
+    ok &= _check("open path still classifies and posts the clarify comment",
+                len(calls) == 1 and len(issue.comments_posted) == 1
+                and ns["_store"]["owner/repo:190"]["status"] == "feature_needs_info"
+                and ("owner/repo:190", "open") in ns["_gh_state"]["notes"])
+    ns["_gh_state"]["observed"] = ["open"]
 
     # ── scan: legacy stuck record (pre-retry) is un-stuck ──────────────────
     legacy = {"owner/repo:184": {

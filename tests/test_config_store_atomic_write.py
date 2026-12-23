@@ -34,6 +34,7 @@ import shutil
 import tempfile
 import threading
 
+import pytest
 
 def _load_ns():
     src_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config_store.py")
@@ -48,14 +49,18 @@ def _load_ns():
         "ConfigUnreadableError", "ConfigConflictError",
         "save_processed", "load_processed",
         "_read_processed_file", "_validate_processed", "_read_processed_authority",
-        "_write_processed", "ProcessedStoreError", "ProcessedUnreadableError",
+        "_write_processed", "ProcessedStoreError", "AtomicDurabilityUncertain",
+        "ProcessedUnreadableError", "ProcessedFallbackUncoordinated", "_state_root",
+        "shared_store_transaction", "_release_shared", "_fallback_coordinated",
         "save_pr_reviews", "load_pr_reviews",
         "save_update_state", "load_update_state",
     }
     segs = []
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in want_funcs:
-            segs.append(ast.get_source_segment(src, node))
+            # Include decorators (e.g. @contextlib.contextmanager), which the segment omits.
+            first = min([node.lineno] + [d.lineno for d in node.decorator_list])
+            segs.append("\n".join(src.splitlines()[first - 1:node.end_lineno]))
         if isinstance(node, ast.Assign):
             for t in node.targets:
                 name = getattr(t, "id", "")
@@ -76,7 +81,10 @@ def _load_ns():
         def warning(self, *a, **k): pass
         def error(self, msg, *a, **k): self.errors.append(msg)
 
-    ns = {"os": os, "json": json, "copy": copy, "threading": threading, "logger": _FakeLogger()}
+    import contextlib
+    import state_lock
+    ns = {"os": os, "json": json, "copy": copy, "threading": threading, "logger": _FakeLogger(),
+          "contextlib": contextlib, "state_lock": state_lock}
     exec(compile(module_src, "config_store_extract", "exec"), ns)
     return ns
 
@@ -90,7 +98,8 @@ def main():
     print("Running config_store atomic-write self-test...")
     ok = True
 
-    tmpdir = tempfile.mkdtemp(prefix="bf_config_store_test_")
+    # Canonical path: the shared state lock refuses a symlinked root (macOS temp dirs are).
+    tmpdir = os.path.realpath(tempfile.mkdtemp(prefix="bf_config_store_test_"))
     orig_cwd = os.getcwd()
     try:
         os.chdir(tmpdir)
@@ -191,13 +200,16 @@ def main():
         ns["PR_REVIEWS_FILE"] = os.path.join(missing_dir, "pr_reviews.json")
         ns["UPDATE_STATE_FILE"] = os.path.join(missing_dir, "update_state.json")
 
-        ns["save_processed"]({"o/r:7": {}})
-        ok &= _check("save_processed creates missing dir (no ENOENT)",
-                      os.path.exists(ns["STATE_FILE"]))
-        ok &= _check("save_processed round-trips into created dir",
-                      ns["load_processed"]() == {"o/r:7": {}})
-        ok &= _check("save_processed did NOT fall back to cwd",
-                      not os.path.exists(os.path.join(tmpdir, "processed_issues.json")))
+        # The history's directory is also the shared lock root, so it must already exist:
+        # a missing root fails closed (no lock, no fallback, nothing created).
+        try:
+            ns["save_processed"]({"o/r:7": {}})
+            ok &= _check("save_processed fails closed on a missing lock root", False)
+        except ns["ProcessedStoreError"]:
+            ok &= _check("save_processed fails closed on a missing lock root", True)
+        ok &= _check("save_processed did not create the missing root or fall back to cwd",
+                      not os.path.exists(missing_dir)
+                      and not os.path.exists(os.path.join(tmpdir, "processed_issues.json")))
 
         ns["save_pr_reviews"]({"o/r#2": {"status": "denied"}})
         ok &= _check("save_pr_reviews creates missing dir (no ENOENT)",
@@ -522,6 +534,89 @@ def test_empty_or_missing_config_can_still_be_saved(tmp_path, monkeypatch):
     open(ns["CONFIG_FILE"], "w").close()
     ns["save_config"]({"monitored_repos": ["x/y"]})
     assert ns["load_config"]()["monitored_repos"] == ["x/y"]
+
+
+def _trace_sync(monkeypatch):
+    """Record fsync (file vs directory) and replace calls in order, running the real ones."""
+    import stat
+    events = []
+    real_fsync, real_replace = os.fsync, os.replace
+
+    def fsync(fd):
+        """Label each fsync by what the descriptor refers to."""
+        events.append("fsync-dir" if stat.S_ISDIR(os.fstat(fd).st_mode) else "fsync-file")
+        return real_fsync(fd)
+
+    def replace(src, dst):
+        """Record the rename."""
+        events.append("replace")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    monkeypatch.setattr(os, "replace", replace)
+    return events
+
+
+def test_durable_write_orders_file_fsync_replace_dir_fsync(tmp_path, monkeypatch):
+    """Data is synced before the rename and the directory entry after it."""
+    aw = _load_ns()["_atomic_write_json"]
+    events = _trace_sync(monkeypatch)
+    target = tmp_path / "x.json"
+    aw(str(target), {"a": 1}, durable=True)
+    assert events == ["fsync-file", "replace", "fsync-dir"]
+    assert json.loads(target.read_text()) == {"a": 1}
+    events.clear()
+    aw(str(target), {"a": 2}, chmod=0o600, durable=True)
+    assert events == ["fsync-file", "fsync-file", "replace", "fsync-dir"]
+    assert (target.stat().st_mode & 0o777) == 0o600
+
+
+def test_non_durable_write_does_not_fsync(tmp_path, monkeypatch):
+    """The default mode keeps its old behavior: no fsync at all."""
+    aw = _load_ns()["_atomic_write_json"]
+    events = _trace_sync(monkeypatch)
+    aw(str(tmp_path / "x.json"), {"a": 1})
+    assert events == ["replace"]
+
+
+def test_durable_pre_replace_failure_keeps_old_data(tmp_path, monkeypatch):
+    """A failed file fsync raises, leaves the old file and removes the temp."""
+    aw = _load_ns()["_atomic_write_json"]
+    target = tmp_path / "x.json"
+    aw(str(target), {"old": True})
+
+    def bad_fsync(fd):
+        """Fail the data sync."""
+        raise OSError("fsync failed")
+
+    monkeypatch.setattr(os, "fsync", bad_fsync)
+    with pytest.raises(OSError):
+        aw(str(target), {"new": True}, durable=True)
+    assert json.loads(target.read_text()) == {"old": True}
+    assert list(tmp_path.iterdir()) == [target]
+
+
+def test_durable_parent_fsync_failure_is_uncertain_and_not_rolled_back(tmp_path, monkeypatch):
+    """A post-rename directory failure is reported distinctly; the new file stays visible."""
+    ns = _load_ns()
+    aw, uncertain = ns["_atomic_write_json"], ns["AtomicDurabilityUncertain"]
+    import stat
+    real = os.fsync
+
+    def fsync(fd):
+        """Fail only the directory sync."""
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError("dir fsync failed")
+        return real(fd)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    target = tmp_path / "x.json"
+    with pytest.raises(uncertain) as info:
+        aw(str(target), {"new": True}, durable=True)
+    assert isinstance(info.value.__cause__, OSError)
+    assert issubclass(uncertain, ns["ProcessedStoreError"])
+    assert json.loads(target.read_text()) == {"new": True}
+    assert list(tmp_path.iterdir()) == [target]
 
 
 if __name__ == "__main__":

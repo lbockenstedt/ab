@@ -105,8 +105,14 @@ def main():
           body.index("_issue_is_deleted(e)") < body.index('logger.error(f"Reopen failed for'))
     check("the local record is dropped so the row cannot be clicked again",
           "current.pop(issue_id, None)" in body)
-    check("counters are recomputed after dropping the record",
-          "update_processed(lambda current: current.pop(issue_id, None))" in body)
+    # The drop runs as a nested, guarded callback. update_processed commits it and recomputes
+    # the badge counters, so the check requires the callback to be passed there, with the
+    # evidence guard ahead of the removal.
+    check("counters are recomputed after dropping the record (drop passed to update_processed)",
+          "update_processed(drop)" in body)
+    check("the drop callback is guarded by publication evidence before it removes the record",
+          "guard_publication_evidence(current, [issue_id])" in body
+          and body.index("guard_publication_evidence(current, [issue_id])") < body.index("current.pop(issue_id, None)"))
     check("failed local removal is not falsely reported as successful",
           "Local removal failed." in body and "_history_failure(e2" in body)
     check("the response is 410, not 500", "status_code=410" in body)

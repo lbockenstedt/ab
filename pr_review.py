@@ -2430,9 +2430,14 @@ def _review_one(gh, repo, pr, config, force=False):
                                 or (_retry_exhausted
                                     and all(entry.get("identity") == _review_identity
                                             for entry in _prior_review["panel_receipts"].values())))
-                           # Pending journal rows may be cached only when all are terminal.
+                           # Settled orphan rows remain preserved, but cannot invalidate a
+                           # finalized result whose exact review identity is already current.
                            and (_receipt_rows == []
                                 or (_retry_exhausted
+                                    and _receipt_rows is not None
+                                    and all(local_requests.settled(row) for row in _receipt_rows))
+                                or (_prior_review.get("panel_verdict")
+                                    and _prior_review.get("panel2_verdict")
                                     and _receipt_rows is not None
                                     and all(local_requests.settled(row) for row in _receipt_rows))))
         if (not force) and existing and not _prior_queued and not already_current \

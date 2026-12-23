@@ -18,6 +18,7 @@ those siblings are imported after workers, workers references them lazily as
 app_state is re-exported into main before workers.
 """
 # Standard and third-party modules for git, JSON, files, HTTP, processes, threads and time.
+import copy
 import git
 import json
 import os
@@ -31,6 +32,7 @@ import threading
 import time
 import fix_update_guard
 import local_requests
+from config_store import ProcessedStoreError, shared_store_transaction
 # Thread pool, timestamps, .env loading and the GitHub API.
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
@@ -1181,6 +1183,11 @@ _GITHUB_SYNC_STATUSES = (
     "non-actionable",
     "ops-alert",
     "awaiting_human",
+    "awaiting_local",
+    "awaiting_review",
+    "awaiting_spend_gate",
+    "processing",
+    "feature_building",
     "triaged",
     "feature_flagged",
     "feature_classify_retry",
@@ -1189,23 +1196,50 @@ _GITHUB_SYNC_STATUSES = (
     "feature_failed",
     "fixed",
 )
+# Statuses whose work or hold belongs to a running stage or a person. A GitHub-closed
+# observation marks them (github_issue_state) but never changes their status.
+_GITHUB_HELD_STATUSES = (
+    "processing", "feature_building", "awaiting_local", "awaiting_review",
+    "awaiting_spend_gate", "awaiting_human",
+)
+
+
+def _receipt_scopes():
+    """Set of scopes with a local receipt (any row, completed or not), from one journal read,
+    or None when the journal cannot be read (callers treat None as "every id has a receipt").
+    Callers hold local_requests._LOCK, so no receipt can be written before their commit.
+    Call it outside any store callback: it does file I/O."""
+    try:
+        return {str(row.get("scope")) for row in local_requests._read().values()}
+    except Exception as e:  # noqa: BLE001 - unprovable receipt state fails closed
+        logger.warning(f"Receipt journal unreadable ({type(e).__name__}); treating every record as having a receipt")
+        return None
+
+
+def _receipt_snapshot(issue_ids):
+    """Map each id to whether it has a local receipt, from one journal read (see _receipt_scopes).
+    An unreadable journal holds every id (fail closed)."""
+    scopes = _receipt_scopes()
+    return {i: scopes is None or i in scopes for i in issue_ids}
 GITHUB_SYNC_PER_CYCLE = 100
 
 
 def _github_issue_status(gh_current, issue_id, repos):
-    """"closed", "ops-alert" or "open" for a "owner/repo:number" id. A 404
-    (deleted, or the number is a PR the token cannot see) counts as closed."""
+    """"closed", "ops-alert" or "open" for a "owner/repo:number" id. Only an
+    explicit state "closed" counts as closed, and only an explicit "open" can be
+    open or ops-alert. Any other state (None, unknown) raises a sanitized error
+    and is an unsuccessful lookup, so it never clears a marker or closes a
+    record. Any GitHub error (404, 403, 500, ...) propagates the same way."""
     repo_name, _, number = issue_id.rpartition(":")
-    try:
-        if repo_name not in repos:
-            repos[repo_name] = gh_current.get_repo(repo_name)
-        issue = repos[repo_name].get_issue(int(number))
-    except GithubException as e:
-        if e.status == 404:
-            return "closed"
-        raise
-    if issue.state == "closed":
+    if repo_name not in repos:
+        repos[repo_name] = gh_current.get_repo(repo_name)
+    issue = repos[repo_name].get_issue(int(number))
+    state = issue.state
+    if state == "closed":
         return "closed"
+    if state != "open":
+        # The value itself is not logged: it comes from GitHub and may be anything.
+        raise RuntimeError("GitHub reported an unrecognised issue state")
     if any(lbl.name == "ops-alert" for lbl in issue.labels):
         return "ops-alert"
     return "open"
@@ -1213,43 +1247,79 @@ def _github_issue_status(gh_current, issue_id, repos):
 
 def sync_github_issue_state(gh_current, limit=GITHUB_SYNC_PER_CYCLE, shared=None):
     """Check up to ``limit`` waiting records against GitHub, least recently
-    checked first. Closed or gone -> "closed"; open with the ops-alert label ->
-    "ops-alert", which takes it out of the Failed/Non-Actionable buckets.
-    ``shared`` is the cycle's in-memory store; it gets the same updates, so a
-    later save of it does not undo them."""
+    attempted first. Only an explicitly closed issue counts as closed: a 404,
+    403, 500 or any other error is never a closed observation. An explicit
+    closed state sets ``github_issue_state="closed"``; a record that is not
+    held, claimed or holding a local receipt is also terminalized to "closed".
+    An open observation clears that marker and leaves the held status alone;
+    open with the ops-alert label -> "ops-alert" for a non-held record.
+    Every attempt, successful or not, sets ``github_attempted_at`` so an
+    inaccessible issue rotates to the back of the queue instead of blocking it.
+    Only a successful lookup sets ``github_checked_at``. A failed lookup
+    changes nothing else. ``shared`` is the cycle's in-memory store; it gets
+    the same updates, so a later save of it does not undo them."""
+    # Imported here: fix_engine imports main, which imports this module.
+    from fix_engine import _inflight_issues, _inflight_lock, _issue_claim_key
     processed = load_processed()
     waiting = [k for k, v in processed.items() if v.get("status") in _GITHUB_SYNC_STATUSES]
-    waiting.sort(key=lambda k: processed[k].get("github_checked_at") or processed[k].get("timestamp") or "")
+    # Oldest attempt first: the latest of the last attempt, last check and creation time.
+    waiting.sort(key=lambda k: max(processed[k].get(f) or "" for f in
+                                   ("github_attempted_at", "github_checked_at", "timestamp")))
     if not waiting:
         return []
     repos = {}
     found = {}
-    for issue_id in waiting[:limit]:
+    attempted = waiting[:limit]
+    # Whole record as read; the write below applies only if the store still holds exactly this.
+    before = {k: copy.deepcopy(processed[k]) for k in attempted}
+    for issue_id in attempted:
         try:
             found[issue_id] = _github_issue_status(gh_current, issue_id, repos)
         except Exception as e:  # noqa: BLE001 - one bad record must not stop the sync
-            logger.debug(f"GitHub state sync skipped {issue_id}: {e}")
+            logger.warning(f"GitHub state sync lookup failed for {issue_id}: {type(e).__name__}")
 
     now = datetime.now().isoformat()
 
+    # The callback reads only the snapshot taken under the locks below.
+    def held(issue_id, rec):
+        """True when closing or ops-alerting now would cut off work: a held status, a live claim, or a receipt (unknown counts as held)."""
+        return (rec.get("status") in _GITHUB_HELD_STATUSES
+                or _issue_claim_key(issue_id) in _inflight_issues
+                or receipts.get(issue_id, True))
+
     def apply_observations(current):
-        """Apply observations only to still-waiting records, never old snapshots."""
+        """Apply results only to records unchanged since the lookup began."""
         changed, applied = [], {}
-        for issue_id, gh_status in found.items():
+        for issue_id in attempted:
             rec = current.get(issue_id)
-            if not rec or rec.get("status") not in _GITHUB_SYNC_STATUSES:
+            # Skip unless the whole record is unchanged: a same-status edit or a marker written
+            # meanwhile is newer work, and a stale observation must never overwrite it.
+            if rec != before[issue_id]:
                 continue
-            rec["github_checked_at"] = now
-            if gh_status == "closed":
-                rec.update(status_before_close=rec["status"], status="closed", closed_at=now)
-                changed.append(issue_id)
-            elif gh_status == "ops-alert" and rec["status"] != "ops-alert":
-                rec.update(status_before_ops_alert=rec["status"], status="ops-alert")
-                changed.append(issue_id)
+            rec["github_attempted_at"] = now
+            if issue_id in found:
+                gh_status = found[issue_id]
+                rec["github_checked_at"] = now
+                if gh_status == "closed":
+                    rec["github_issue_state"] = "closed"
+                    if not held(issue_id, rec):
+                        rec.update(status_before_close=rec["status"], status="closed", closed_at=now)
+                        changed.append(issue_id)
+                else:
+                    rec.pop("github_issue_state", None)
+                    if gh_status == "ops-alert" and rec["status"] != "ops-alert" and not held(issue_id, rec):
+                        rec.update(status_before_ops_alert=rec["status"], status="ops-alert")
+                        changed.append(issue_id)
             applied[issue_id] = dict(rec)
         return changed, applied
 
-    changed, applied = update_processed(apply_observations)
+    # Lock order: shared store -> claim -> journal -> processed. The shared (cross-process),
+    # claim and journal locks stay held from the receipt snapshot through the store commit, so
+    # no dispatch in any process can claim or write a receipt in between. No network call
+    # happens here.
+    with shared_store_transaction(local_requests.PATH), _inflight_lock, local_requests._LOCK:
+        receipts = _receipt_snapshot([i for i in attempted if found.get(i) in ("closed", "ops-alert")])
+        changed, applied = update_processed(apply_observations)
     if shared is not None:
         shared.update(applied)
     if changed:
@@ -1355,6 +1425,8 @@ def requeue_stale_holds(processed, any_llm_online, config, limit=3):
     if int(float(config.get("failed_retry_max", 2) or 0)) <= 0:
         return []  # retries off: a failed record would never be retried, so keep the hold visible
     done = []
+    # Imported here: fix_engine imports main, which imports this module.
+    from fix_engine import PUBLICATION_EVIDENCE
 
     def requeue(current):
         """Convert up to ``limit`` eligible held records, keeping their other fields."""
@@ -1363,6 +1435,11 @@ def requeue_stale_holds(processed, any_llm_online, config, limit=3):
                 break
             if rec.get("status") != "awaiting_human" or rec.get("reason") != HELD_NO_MODEL_REASON:
                 continue
+            # Unknown receipts (or an unreadable journal) and publication evidence keep the hold.
+            if scopes is None or issue_id in scopes or PUBLICATION_EVIDENCE in rec:
+                continue
+            if rec.get("github_issue_state") == "closed":
+                continue  # closed on GitHub: never retry or relabel it; an open observation clears this
             if rec.get("needs_human_at"):
                 continue  # already escalated to a human; keep that handoff
             try:
@@ -1374,7 +1451,13 @@ def requeue_stale_holds(processed, any_llm_online, config, limit=3):
             done.append(issue_id)
         return {i: dict(current[i]) for i in done}
 
-    for issue_id, rec in update_processed(requeue).items():
+    # Lock order: shared store -> journal -> processed. One journal snapshot is read here,
+    # outside the store callback (which may only do local dictionary work), and the shared
+    # and journal locks are held until the store commit, so no receipt is written in between.
+    with local_requests._guard():
+        scopes = _receipt_scopes()
+        requeued = update_processed(requeue)
+    for issue_id, rec in requeued.items():
         processed[issue_id] = rec
         logger.info(f"{issue_id}: held with no usable model and an LLM is online now; requeued for retry.")
     return done
@@ -1449,8 +1532,28 @@ def _update_record(issue_id, processed, **fields):
 def _retry_failed_issue(issue, issue_id, processed, config):
     """True when a failed/non-actionable issue is due a re-run this cycle (see
     failed_retry_decision). The retry is only counted when it is dispatched
-    (_count_retry), so a gate that drops it this cycle costs nothing."""
-    rec = load_processed().get(issue_id) or {}
+    (_count_retry), so a gate that drops it this cycle costs nothing. An issue
+    closed on GitHub (fresh marker) is neither retried nor handed to a human. An issue with
+    a local receipt or any publication evidence key is never retried or handed off, and
+    unreadable history or receipts fail closed. The guard is point-in-time, read before any
+    GitHub call; no lock is held over the network and it is not atomic across processes."""
+    # Imported here: fix_engine imports main, which imports this module.
+    from fix_engine import PUBLICATION_EVIDENCE
+    def read(current):
+        """Detached copy of the fresh record; changes nothing, so nothing is written."""
+        return copy.deepcopy(current.get(issue_id) or {})
+
+    try:
+        with local_requests._guard():
+            receipts = _receipt_snapshot([issue_id])
+            rec = update_processed(read)
+    except ProcessedStoreError as e:  # a corrupt primary is never replaced by a fallback or {}
+        logger.error(f"{issue_id}: retry skipped, history unreadable: {e}")
+        return False
+    if receipts[issue_id] or PUBLICATION_EVIDENCE in rec:
+        return False
+    if rec.get("github_issue_state") == "closed":
+        return False
     decision = failed_retry_decision(rec, config)
     if decision == "needs_human" and _hand_to_human(issue, rec):
         _update_record(issue_id, processed, needs_human_at=datetime.now().isoformat())
@@ -1458,19 +1561,34 @@ def _retry_failed_issue(issue, issue_id, processed, config):
 
 
 def _count_retry(issue_id, processed, config):
-    """Charge one automatic retry to an issue that is being dispatched."""
+    """Charge one automatic retry to an issue that is being dispatched. A fresh closed
+    marker, a receipt for the issue, an unreadable receipt journal, or any publication
+    evidence key also returns False with no charge; the caller's cached record is left as it is."""
+    # Imported here: fix_engine imports main, which imports this module.
+    from fix_engine import PUBLICATION_EVIDENCE
+    removed = []
+
     def charge(current):
-        """Increment from fresh authority, and skip removed or completed records."""
+        """Increment from fresh authority; skip closed-on-GitHub and removed or completed records."""
         rec = current.get(issue_id)
-        if not rec or rec.get("status") not in FAILED_RETRY_STATUSES:
+        if rec and rec.get("github_issue_state") == "closed":
             return None
+        if not rec or rec.get("status") not in FAILED_RETRY_STATUSES:
+            removed.append(issue_id)
+            return None
+        if receipts[issue_id] or PUBLICATION_EVIDENCE in rec:
+            return None  # unknown dispatch or publication evidence: no charge, no change
         rec["auto_retries"] = int(rec.get("auto_retries") or 0) + 1
         rec["_auto_retry_in_flight"] = True
         return dict(rec)
 
-    rec = update_processed(charge)
+    # Lock order: shared store -> journal -> processed; the receipt snapshot holds until the charge commits.
+    with local_requests._guard():
+        receipts = _receipt_snapshot([issue_id])
+        rec = update_processed(charge)
     if rec is None:
-        processed.pop(issue_id, None)
+        if removed:
+            processed.pop(issue_id, None)
         return False
     processed[issue_id] = rec
     n = rec["auto_retries"]
@@ -2703,6 +2821,8 @@ def _retry_lane_due(processed, now=None, threshold_s=3600):
     for issue_id, rec in (processed or {}).items():
         if not isinstance(rec, dict) or rec.get("status") != "awaiting_review":
             continue
+        if rec.get("github_issue_state") == "closed":
+            continue  # closed on GitHub: never resume it; an open observation clears this
         repo_name, _, num = issue_id.rpartition(":")
         if not repo_name or not num.isdigit():
             continue

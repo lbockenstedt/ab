@@ -71,10 +71,11 @@ class Saves:
         self.fail = False
         self.saved = []
 
-    def __call__(self, reviews):
+    def __call__(self, reviews, durable=False):
         """Record the on-disk image, or fail like a full disk."""
         if self.fail:
             raise OSError("disk full")
+        self.durable = getattr(self, "durable", []) + [durable]
         self.saved.append(copy.deepcopy(reviews))
 
 
@@ -230,7 +231,9 @@ def test_crash_after_owner_save_before_consume_reuses_the_aggregate(store, journ
     review = pp.run_panel(REPO, NUM, 1, ident, _skeptical(pr))
     assert review == VERDICT
     assert len(calls) == 1
-    assert journal.pending(pp.panel_scope(REPO, NUM, 1)) == {}
+    # Only the delivered row of this invocation goes; the older input's settled row stays.
+    remaining = journal.pending(pp.panel_scope(REPO, NUM, 1))
+    assert len(remaining) == 1 and all("result" in r for r in remaining.values())
 
 
 def test_cached_terminal_response_is_served_with_the_hub_gone(store, journal, panel_review, monkeypatch):
@@ -686,7 +689,7 @@ def test_review_one_unresolved_request_is_not_bypassed_by_force_head_or_body(har
 
 @pytest.mark.parametrize("change", ["head", "body"])
 def test_review_one_done_status_resumes_even_after_a_head_or_body_edit(harness, change):
-    """A terminal result found by status lets the review finish; the stale row of the old input is retired."""
+    """A terminal result found by status lets the review finish; the stale row of the old input is preserved."""
     h, hub, pr, calls = harness
     hub.lose = True
     h.scan(pr)
@@ -700,11 +703,12 @@ def test_review_one_done_status_resumes_even_after_a_head_or_body_edit(harness, 
         pr.body = "A different description."
     h.scan(pr, force=True)
     assert not _rec().get("local_hold") and _rec()["panel_verdict"] == "Approve"
-    assert journal_empty()
-    # A further unforced scan is a cache hit: nothing is left pending in the journal.
-    sent = hub.dispatches
+    # The stale-input row was never delivered to this invocation, so it is preserved (not broad-retired).
+    assert all("result" in r for r in pp.pending_rows(REPO, NUM))
+    dispatches = hub.dispatches
     h.scan(pr)
-    assert hub.dispatches == sent
+    assert hub.dispatches == dispatches
+    assert all("result" in r for r in pp.pending_rows(REPO, NUM))
 
 
 @pytest.mark.parametrize("field", ["ref", "sha"])
@@ -1054,7 +1058,7 @@ def test_strict_rollback_happens_inside_the_lock_and_never_erases_another_pr(sto
             seen.append(dict(reviews.get(KEY) or {}))
             reviews["o/r#8"] = {"repo": REPO, "number": 8, "approved": True}
 
-    def failing_save(current):
+    def failing_save(current, durable=False):
         """The disk write fails; the other writer is armed to run as soon as the lock is released."""
         lock.after_release = other_writer
         raise OSError("disk full")
@@ -1316,3 +1320,37 @@ def test_review_one_does_not_count_an_unknown_cached_row_as_settled(harness, mon
     monkeypatch.setattr(pp, "preflight", lambda *a, **k: False)
     h.scan(pr)
     assert hub.dispatches == 1 and len(calls) == 1
+
+
+def test_run_panel_retires_only_delivered_ids_and_saves_durably(store, journal):
+    """An undelivered settled row survives run_panel, and the checkpoint is saved with fsync first."""
+    scope = pp.panel_scope(REPO, NUM, 1)
+    _put(scope, _rid(1), result={"x": 1})
+    stray = _put(scope, _rid(2), result={"x": 2})
+
+    def runner(sc):
+        """Deliver only request 1 to this invocation."""
+        sc.delivered.add(_rid(1))
+        return dict(VERDICT)
+
+    assert pp.run_panel(REPO, NUM, 1, "ident", runner) == VERDICT
+    assert store.durable[-1] is True
+    ids = {row["request_id"] for row in local_requests.pending(scope).values()}
+    assert ids == {_rid(2)}, "the settled row not delivered here must stay"
+    assert stray
+
+
+def test_run_panel_keeps_receipts_when_the_checkpoint_save_fails(store, journal):
+    """No receipt is consumed when the durable checkpoint could not be written."""
+    scope = pp.panel_scope(REPO, NUM, 1)
+    _put(scope, _rid(1), result={"x": 1})
+
+    def runner(sc):
+        """Deliver request 1, then the disk fills."""
+        sc.delivered.add(_rid(1))
+        store.fail = True
+        return dict(VERDICT)
+
+    with pytest.raises(pp.ReviewPersistenceError):
+        pp.run_panel(REPO, NUM, 1, "ident", runner)
+    assert len(local_requests.pending(scope)) == 1

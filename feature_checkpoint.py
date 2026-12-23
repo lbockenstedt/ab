@@ -67,8 +67,13 @@ class FeatureCheckpoint:
 
     def _record(self, status, reason):
         """Merge into fresh history; persistence errors stop dispatch, never look successful."""
+        # Imported here: fix_engine imports the feature stack, so a module-level import would cycle.
+        from fix_engine import guard_publication_evidence
+
         def edit(current):
-            """Retain identity and retry bookkeeping from the authoritative record."""
+            """Refuse before any write if publication evidence exists; else retain identity and retry bookkeeping."""
+            # Raising here aborts the transaction, so a marker written by another run is never overwritten.
+            guard_publication_evidence(current, [self.issue_id])
             current[self.issue_id] = {
                 **current.get(self.issue_id, {}), "pipeline": "feature_build",
                 "status": status, "reason": reason, "feature_checkpoint": self.data,

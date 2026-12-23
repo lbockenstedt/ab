@@ -12,7 +12,8 @@ from app_state import (ReviewPersistenceError, activity_feed_items, approve_pr_o
                        mark_pr_approved, pr_approval_snapshot, pr_override_snapshot, update_pr_review)
 from pr_actions import approve_pr, merge_pr
 from branch_policy import parse_names as parse_branch_names
-from fix_engine import _claim_issues, _release_issues
+from fix_engine import (_claim_issues, _release_issues, unreconciled_publication, _publication_refusal,
+                        PUBLICATION_EVIDENCE, PublicationBlocked, guard_publication_evidence)
 from config_store import set_autonomous_paused
 import ai_spend
 import fix_outcomes
@@ -4728,10 +4729,6 @@ async def clear_history():
     return await asyncio.to_thread(_clear_issue_history, False)
 
 
-class _IssueActionBusy(RuntimeError):
-    """Abort a history mutation before writing when one of its issues is claimed."""
-
-
 def _issue_busy_response(issue_ids, *, message=None):
     """Report refused operator work without pretending it was queued or applied."""
     if message is None:
@@ -4751,26 +4748,67 @@ def _run_issue_action(issue_id, operation, *args, busy_message=None):
         _release_issues([issue_id])
 
 
+def _publication_blocked_response(blocked):
+    """409 for an operator action refused before any change: the evidence records stay untouched."""
+    logger.warning(f"Operator action refused; unreconciled publication evidence on: {blocked.issue_ids}")
+    return JSONResponse(status_code=409, content={
+        "status": "error", "publication_blocked": blocked.issue_ids,
+        "message": "Refused, nothing was changed: unreconciled publication evidence is recorded for "
+                   + ", ".join(blocked.issue_ids) + ". Check GitHub and reconcile those records manually first."})
+
+
+class _HistoryChanged(RuntimeError):
+    """The history no longer matches the identities this operation claimed; nothing was cleared."""
+
+
+def _history_changed_response():
+    """409 with an actionable next step: a concurrent change blocked the clear, so nothing moved."""
+    logger.info("History clear refused: rows changed between the snapshot and the clear.")
+    return JSONResponse(status_code=409, content={
+        "status": "error",
+        "message": "History changed while clearing (an issue was added or changed by another "
+                   "operation). Nothing was cleared and nothing was closed on GitHub. Retry the clear."})
+
+
 def _clear_issue_history(close_on_github):
-    """Reserve committed-current rows through clearing and any background dismissals."""
-    claimed = []
+    """Clear all local history for exactly the identities claimed beforehand; refuse if anything moved.
+
+    Lock order is claim -> processed lock, the same order workers.sync_github_issue_state uses
+    (its claim, then receipt lock, then processed lock). Claims are taken and released outside
+    every history callback. The callback only compares the current identities with the claimed
+    set, refuses publication evidence, and clears.
+    """
+    # Fresh authoritative read with no mutation: refuse on evidence or any store failure first.
+    try:
+        snapshot = update_processed(lambda current: dict(current))
+    except ProcessedStoreError as e:
+        return _history_failure(e)
+    try:
+        guard_publication_evidence(snapshot, list(snapshot))
+    except PublicationBlocked as blocked:
+        return _publication_blocked_response(blocked)
+    issue_ids = list(snapshot)
+    acquired, busy = _claim_issues(issue_ids)
+    if not acquired:
+        return _issue_busy_response(busy)
+    claimed = issue_ids
     transferred = False
 
     def clear(current):
-        """Reserve all current identities or abort without a local write."""
-        issue_ids = list(current)
-        acquired, busy = _claim_issues(issue_ids)
-        if not acquired:
-            raise _IssueActionBusy(busy)
-        claimed.extend(issue_ids)
+        """Clear only if the rows are still exactly the claimed set and none holds evidence; writes nothing on refusal."""
+        if set(current) != set(issue_ids):
+            raise _HistoryChanged("history changed while clearing")
+        guard_publication_evidence(current, issue_ids)
         current.clear()
         return issue_ids
 
     try:
         try:
             removed = update_processed(clear)
-        except _IssueActionBusy as conflict:
-            return _issue_busy_response(conflict.args[0])
+        except _HistoryChanged:
+            return _history_changed_response()
+        except PublicationBlocked as blocked:
+            return _publication_blocked_response(blocked)
         except ProcessedStoreError as e:
             return _history_failure(e)
         if not close_on_github:
@@ -4933,13 +4971,16 @@ def _delete_issue_and_close(issue_id):
     transferred = False
     try:
         def remove(current):
-            """Return whether the committed-current history contained the dismissed row."""
+            """Refuse before removing any row that holds publication evidence; else return whether it existed."""
+            guard_publication_evidence(current, [issue_id])
             was_present = issue_id in current
             current.pop(issue_id, None)
             return was_present
 
         try:
             was_in_history = update_processed(remove)
+        except PublicationBlocked as blocked:
+            return _publication_blocked_response(blocked)
         except ProcessedStoreError as e:
             return _history_failure(e)
         state["dismiss_jobs"][issue_id] = {"status": "pending", "message": ""}
@@ -4994,6 +5035,7 @@ async def reevaluate_feature(request: Request):
 
     def requeue(current):
         """Check eligibility and intentionally replace the parked record together."""
+        guard_publication_evidence(current, [issue_id])
         rec = current.get(issue_id)
         handed_off = bool(rec) and rec.get("pipeline") == "fix_engine" and rec.get("status") not in (
             "processing", "awaiting_review")
@@ -5010,6 +5052,8 @@ async def reevaluate_feature(request: Request):
 
     try:
         queued, previous = await asyncio.to_thread(update_processed, requeue)
+    except PublicationBlocked as blocked:
+        return _publication_blocked_response(blocked)
     except ProcessedStoreError as e:
         return _history_failure(e)
     if not queued:
@@ -5067,6 +5111,14 @@ def _resolve_issue_claimed(issue_id):
     except ValueError:
         return JSONResponse(status_code=400, content={"status": "error", "message": "Invalid issue number"})
 
+    # Refuse before any GitHub close while a publication is unreconciled; fresh authority, fail closed.
+    try:
+        present, evidence = unreconciled_publication(issue_id)
+    except ProcessedStoreError as e:
+        return _history_failure(e, "Resolve refused: the processed history could not be read. ")
+    if present:
+        return JSONResponse(status_code=409, content={"status": "error", "publication": evidence,
+                                                      "message": _publication_refusal(evidence)})
     # Close the issue on GitHub first. We only update the local status to fixed
     # if this succeeds (including the already-closed case); on failure we leave
     # the local state untouched so the UI and history don't claim a fix that
@@ -5267,11 +5319,18 @@ async def retry_issue(request: Request):
 
 
 def _retry_issue_when_idle(issue_id, local_stopped_confirmed=False):
-    """Reject an active retry explicitly, then queue only after releasing admission."""
+    """Keep the issue claim from retry admission through the background worker."""
     def reconcile_retry():
         """An explicit stopped acknowledgement is required before discarding an unknown dispatch."""
+        # Refuse before any local-request status, acknowledgement or thread: fresh authority, fail closed.
+        try:
+            present, evidence = unreconciled_publication(issue_id)
+        except ProcessedStoreError as e:
+            return _history_failure(e, "Retry refused: the processed history could not be read. ")
+        if present:
+            return JSONResponse(status_code=409, content={"status": "error", "publication": evidence,
+                                                          "message": _publication_refusal(evidence)})
         import local_requests
-        # Status is read-only; only an explicit operator acknowledgement may discard unknown work.
         if not local_requests.pending(issue_id):
             return None
         outcome = local_requests.status(issue_id)
@@ -5292,34 +5351,56 @@ def _retry_issue_when_idle(issue_id, local_stopped_confirmed=False):
             update_processed(acknowledge)
             logger.warning("Operator acknowledged previous local dispatch stopped for %s", issue_id)
 
-    result = _run_issue_action(issue_id, reconcile_retry)
-    if isinstance(result, JSONResponse):
-        return result
-    # Split it.
-    repo_name, issue_num = issue_id.split(":")
+    claimed, busy = _claim_issues([issue_id])
+    if not claimed:
+        return _issue_busy_response(busy)
+    transferred = False
+    try:
+        result = reconcile_retry()
+        if isinstance(result, JSONResponse):
+            return result
+        # Split it.
+        repo_name, issue_num = issue_id.split(":")
 
-    logger.info(f"Manual retry: {issue_id}")
+        logger.info(f"Manual retry: {issue_id}")
 
-    def run_fix():
-        """Fix the issue and log the result."""
-        record = load_processed().get(issue_id, {})
-        saved = record.get("feature_checkpoint") or {}
-        if record.get("pipeline") == "feature_build" and saved.get("classify_result"):
-            from feature_build import build_feature
-            config = load_config()
-            gh = Github(config.get("GITHUB_TOKEN") or os.getenv("GITHUB_TOKEN"))
-            repo = gh.get_repo(repo_name)
-            success, msg = build_feature(gh, repo, repo.get_issue(int(issue_num)), saved["classify_result"], config)
-        else:
-            success, msg = process_single_issue(repo_name, int(issue_num))
-        if success:
-            logger.info(f"Manual retry successful for {issue_id}")
-        else:
-            logger.error(f"Manual retry failed for {issue_id}: {msg}")
+        def run_fix():
+            """Fix the issue while retaining the admission claim."""
+            try:
+                # Read only after acquiring the claim so a newer hold/checkpoint cannot go stale
+                # in the route-to-worker gap.
+                record = load_processed().get(issue_id, {})
+                saved = record.get("feature_checkpoint") or {}
+                if record.get("pipeline") == "feature_build" and saved.get("classify_result"):
+                    from feature_build import build_feature
+                    # The background worker owns the same claim through any nested fix handoff.
+                    config = load_config()
+                    gh = Github(config.get("GITHUB_TOKEN") or os.getenv("GITHUB_TOKEN"))
+                    repo = gh.get_repo(repo_name)
+                    success, msg = build_feature(gh, repo, repo.get_issue(int(issue_num)),
+                                                 saved["classify_result"], config)
+                else:
+                    success, msg = process_single_issue(repo_name, int(issue_num), claim_held=True)
+                if success:
+                    logger.info(f"Manual retry successful for {issue_id}")
+                else:
+                    logger.error(f"Manual retry failed for {issue_id}: {msg}")
+            except Exception:
+                logger.exception(f"Manual retry worker failed for {issue_id}")
+            finally:
+                try:
+                    _release_issues([issue_id])
+                except Exception:
+                    logger.exception(f"Manual retry claim release failed for {issue_id}")
 
-    # Run it in the background.
-    threading.Thread(target=run_fix, daemon=True).start()
-    return {"status": "triggered", "message": f"Retry started for {issue_id}"}
+        # Run it in the background. The claim transfers only after start succeeds.
+        worker = threading.Thread(target=run_fix, daemon=True)
+        worker.start()
+        transferred = True
+        return {"status": "triggered", "message": f"Retry started for {issue_id}"}
+    finally:
+        if not transferred:
+            _release_issues([issue_id])
 
 
 def _issue_is_deleted(exc):
@@ -5386,6 +5467,15 @@ def _reopen_issue_claimed(issue_id):
         issue_num = int(issue_num_str)
     except ValueError:
         return JSONResponse(status_code=400, content={"message": "Invalid issue number"})
+    # A recorded, unreconciled publication blocks reopen before any GitHub mutation. Fresh
+    # authority only: a store failure is reported, never treated as "no evidence".
+    try:
+        present, evidence = unreconciled_publication(issue_id)
+    except ProcessedStoreError as e:
+        return _history_failure(e, "Reopen refused: the processed history could not be read. ")
+    if present:
+        return JSONResponse(status_code=409, content={"message": _publication_refusal(evidence),
+                                                      "publication": evidence})
     # Need a GitHub token.
     config = load_config()
     token = config.get("GITHUB_TOKEN") or os.getenv("GITHUB_TOKEN", "")
@@ -5425,7 +5515,13 @@ def _reopen_issue_claimed(issue_id):
             logger.warning(f"Reopen skipped for {issue_id}: the issue was deleted on GitHub — "
                            f"removing it from AppBuilder's records")
             try:
-                update_processed(lambda current: current.pop(issue_id, None))
+                def drop(current):
+                    """Remove the deleted issue's record only when it holds no unreconciled publication."""
+                    guard_publication_evidence(current, [issue_id])
+                    current.pop(issue_id, None)
+                update_processed(drop)
+            except PublicationBlocked as blocked:
+                return _publication_blocked_response(blocked)
             except ProcessedStoreError as e2:
                 return _history_failure(e2, f"{issue_id} was deleted on GitHub. Local removal failed. ")
             return JSONResponse(status_code=410, content={
@@ -5448,6 +5544,7 @@ def _reopen_issue_claimed(issue_id):
             prior = current.get(issue_id, {})
             current[issue_id] = {
                 "status": "reopened", "reopened": True,
+                **({PUBLICATION_EVIDENCE: prior[PUBLICATION_EVIDENCE]} if PUBLICATION_EVIDENCE in prior else {}),
                 "original_body": prior.get("original_body", ""),
                 "prior_fix_commit": prior.get("commit"),
                 "prior_fix_files": prior.get("files"),
@@ -5467,12 +5564,24 @@ async def retry_all_failed(request: Request):
     data = await request.json()
     llm_pref = data.get("llm_preference")
 
-    # Failed and non-actionable issues.
-    processed = load_processed()
+    # Authoritative snapshot: a degraded read must never decide what is retried.
+    try:
+        processed = update_processed(lambda current: dict(current))
+    except ProcessedStoreError as e:
+        return _history_failure(e)
+    # Records holding unreconciled publication evidence are never retried; they are reported instead.
+    held = sorted(issue_id for issue_id, info in processed.items() if PUBLICATION_EVIDENCE in info)
     to_retry = [issue_id for issue_id, info in processed.items()
-                if info.get("status") in ["failed", "non-actionable"]]
+                if info.get("status") in ["failed", "non-actionable"] and issue_id not in held]
+    if held:
+        logger.warning(f"Bulk retry skipped unreconciled publication evidence on: {held}")
 
     if not to_retry:
+        if held:
+            return JSONResponse(status_code=409, content={
+                "status": "error", "publication_blocked": held,
+                "message": "Nothing was retried: unreconciled publication evidence is recorded for "
+                           + ", ".join(held) + ". Check GitHub and reconcile those records manually first."})
         return {"status": "no_issues", "message": "No failed or non-actionable issues found to retry."}
 
     logger.info(f"Bulk retry triggered for {len(to_retry)} issues with preference {llm_pref}: {to_retry}")

@@ -3,6 +3,7 @@ import ast
 import asyncio
 import builtins
 import copy
+import types
 import contextlib
 import json
 import subprocess
@@ -29,7 +30,9 @@ import workers
 def history(tmp_path, monkeypatch):
     """Use the imported production store and publisher, never an in-memory saver."""
     monkeypatch.chdir(tmp_path)
+    (tmp_path / "persistent").mkdir()
     monkeypatch.setattr(storage, "STATE_FILE", str(tmp_path / "persistent" / "processed_issues.json"))
+    monkeypatch.setattr(workers.local_requests, "PATH", str(tmp_path / "persistent" / "local_requests.json"))
     monkeypatch.setattr(app, "state", {})
     storage.save_processed({})
     app.recompute_issue_counters()
@@ -156,22 +159,28 @@ def test_unreadable_primary_is_not_treated_as_missing(history, monkeypatch):
     assert not Path("processed_issues.json").exists()
 
 
-def test_cwd_authority_is_preserved_when_primary_fails_then_migrates(history, monkeypatch):
+def test_uncoordinated_cwd_authority_fails_closed_without_touching_either_file(history):
+    """With the primary absent, a cwd file outside the lock root is never used or replaced."""
     history.unlink()
-    Path("processed_issues.json").write_text('{"old": {"note": "keep"}}')
-    original = storage._atomic_write_json
-    def cwd_only(path, data, **kwargs):
-        if path == str(history):
-            raise PermissionError("primary unavailable")
-        return original(path, data, **kwargs)
-    monkeypatch.setattr(storage, "_atomic_write_json", cwd_only)
+    cwd = Path("processed_issues.json")
+    cwd.write_text('{"old": {"note": "keep"}}')
+    calls = []
+    with pytest.raises(storage.ProcessedFallbackUncoordinated):
+        app.update_processed(lambda c: calls.append(True) or c.update({"new": {}}))
+    with pytest.raises(storage.ProcessedFallbackUncoordinated):
+        storage.save_processed({})
+    with pytest.raises(storage.ProcessedFallbackUncoordinated):
+        app.recompute_issue_counters()
+    assert not calls and not history.exists()
+    assert cwd.read_text() == '{"old": {"note": "keep"}}'
+
+
+def test_cwd_in_the_lock_root_keeps_the_absent_primary_path(history, monkeypatch):
+    """Where cwd IS the lock root the fallback file is the primary: coordinated, so it works."""
+    history.unlink()
+    monkeypatch.chdir(history.parent)
     app.update_processed(lambda c: c.update({"new": {}}))
-    assert not history.exists()
-    assert json.loads(Path("processed_issues.json").read_text()) == {"old": {"note": "keep"}, "new": {}}
-    monkeypatch.setattr(storage, "_atomic_write_json", original)
-    app.update_processed(lambda c: c["old"].update(note="updated"))
-    assert json.loads(history.read_text()) == {"old": {"note": "updated"}, "new": {}}
-    assert_view()
+    assert json.loads(history.read_text()) == {"new": {}}
 
 
 def test_existing_primary_failure_never_writes_ignored_fallback(history, monkeypatch):
@@ -188,7 +197,72 @@ def test_existing_primary_failure_never_writes_ignored_fallback(history, monkeyp
     assert history.read_bytes() == before and app.state == view
 
 
-def test_both_missing_and_both_write_failures_propagate(history, monkeypatch):
+def test_primary_parent_fsync_uncertainty_never_creates_cwd_fallback(history, monkeypatch):
+    """A rename whose directory sync fails is surfaced; the absent-primary fallback never runs."""
+    import os
+    import stat
+    history.unlink()
+    real = os.fsync
+
+    def fsync(fd):
+        """Fail only the primary's directory sync, after its rename."""
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError("dir fsync failed")
+        return real(fd)
+
+    monkeypatch.setattr(storage.os, "fsync", fsync)
+    with pytest.raises(storage.AtomicDurabilityUncertain) as info:
+        app.update_processed(lambda c: c.update({"new": {"status": "fixed"}}))
+    assert isinstance(info.value, storage.ProcessedStoreError)
+    assert json.loads(history.read_text()) == {"new": {"status": "fixed"}}  # may be visible
+    assert not Path("processed_issues.json").exists()
+
+
+@pytest.mark.parametrize("renamed", [True, False])
+def test_replace_error_fails_closed_without_cwd_fallback(history, monkeypatch, renamed):
+    """An os.replace error is uncertain whether or not the file moved; no fallback either way."""
+    import os
+    history.unlink()
+    real_replace = os.replace
+
+    def replace(src, dst):
+        """Optionally complete the real rename, then report failure."""
+        if renamed:
+            real_replace(src, dst)
+        raise OSError("replace reported failure")
+
+    monkeypatch.setattr(storage.os, "replace", replace)
+    with pytest.raises(storage.AtomicDurabilityUncertain) as info:
+        app.update_processed(lambda c: c.update({"new": {"status": "fixed"}}))
+    assert isinstance(info.value, storage.ProcessedStoreError)
+    assert history.exists() == renamed  # the primary may be visible
+    if renamed:
+        assert json.loads(history.read_text()) == {"new": {"status": "fixed"}}
+    assert not Path("processed_issues.json").exists()
+    assert not list(history.parent.glob("*.tmp"))
+
+
+def test_processed_writes_are_durable_and_never_fall_back_to_an_uncoordinated_cwd(history, monkeypatch):
+    """Primary writes request durability; a pre-rename failure never creates a cwd file."""
+    history.unlink()
+    original = storage._atomic_write_json
+    calls = []
+
+    def spy(path, data, **kwargs):
+        """Record destinations and the durable flag; fail the primary before any rename."""
+        calls.append((path, kwargs.get("durable")))
+        if path == str(history):
+            raise PermissionError("primary unavailable")
+        return original(path, data, **kwargs)
+
+    monkeypatch.setattr(storage, "_atomic_write_json", spy)
+    with pytest.raises(storage.ProcessedStoreError):
+        app.update_processed(lambda c: c.update({"new": {}}))
+    assert calls == [(str(history), True)]
+    assert not Path("processed_issues.json").exists()
+
+
+def test_both_missing_and_primary_write_failure_propagate(history, monkeypatch):
     history.unlink()
     writes = []
     def fail(path, data, **kwargs):
@@ -197,7 +271,7 @@ def test_both_missing_and_both_write_failures_propagate(history, monkeypatch):
     monkeypatch.setattr(storage, "_atomic_write_json", fail)
     with pytest.raises(storage.ProcessedStoreError):
         app.update_processed(lambda c: c.update({"new": {}}))
-    assert writes == [str(history), "processed_issues.json"]
+    assert writes == [str(history)]
 
 
 def test_callback_serialization_replace_failures_leave_disk_and_view(history, monkeypatch):
@@ -356,9 +430,12 @@ def test_external_success_then_local_failure_is_truthful_and_does_not_dispatch(h
     monkeypatch.setattr(fix_engine, "_notify_bug_fixed", lambda *args: None)
     monkeypatch.setattr(routes, "threading", N(Thread=lambda **kw: pytest.fail("must not dispatch")))
     response = asyncio.run(getattr(routes, route)(request("o/r:1")))
-    assert edits and response.status_code == 500
-    assert b"History persistence failed" in response.body
-    assert b"GitHub" in response.body
+    assert response.status_code == 500 and b"History persistence failed" in response.body
+    if route in ("reopen_issue", "resolve_issue"):
+        # These refuse on authority before GitHub is touched, so nothing is edited on GitHub.
+        assert not edits
+    else:
+        assert edits and b"GitHub" in response.body
     assert fix_engine._claim_issue("o/r:1")
     fix_engine._release_issue("o/r:1")
 
@@ -758,7 +835,7 @@ def test_bulk_clear_background_ids_are_the_committed_removed_set(history, monkey
 
 def test_pipeline_nonactionable_keeps_fresh_budget_and_handoff(history, monkeypatch):
     seed({"o/r:1": {"auto_retries": 1, "pipeline": "fix_engine"}})
-    issue = N(title="title", body="body", create_comment=lambda text: None)
+    issue = N(title="title", body="body", state="open", create_comment=lambda text: None)
     monkeypatch.setattr(fix_engine, "load_config", lambda: {"GITHUB_TOKEN": "test"})
     monkeypatch.setattr(fix_engine, "Github", lambda token: N(get_repo=lambda name: N(get_issue=lambda n: issue)))
     def analyze(value):
@@ -776,7 +853,7 @@ def test_pipeline_nonactionable_keeps_fresh_budget_and_handoff(history, monkeypa
 def test_pipeline_storage_failure_is_not_rewritten_or_sent_to_another_model(history, monkeypatch):
     seed({"o/r:1": {"status": "resolved", "keep": True}})
     before = history.read_bytes()
-    issue = N(title="title", body="body")
+    issue = N(title="title", body="body", state="open")
     monkeypatch.setattr(fix_engine, "load_config", lambda: {"GITHUB_TOKEN": "test"})
     monkeypatch.setattr(fix_engine, "Github", lambda token: N(get_repo=lambda name: N(get_issue=lambda n: issue)))
     monkeypatch.setattr(fix_engine, "analyze_issue", lambda issue: pytest.fail("must stop before triage"))
@@ -834,15 +911,20 @@ def test_feature_early_storage_failures_keep_tuple_contract_and_stop_dispatch(hi
               get_comments=list, get_labels=list, add_to_labels=lambda *a: None,
               create_comment=lambda body: comments.append(body))
     repo = N(full_name="o/r")
+    monkeypatch.setattr(fix_engine, "Github", lambda token: N(get_repo=lambda name: N(get_issue=lambda number: N(state="open"))))
+    # These cases target later storage failures, so the intake gate is held open here.
+    monkeypatch.setattr(feature_build, "issue_admits_work", lambda *a: (True, ""))
     monkeypatch.setattr(feature_build, "_ensure_label", lambda *a: True)
     monkeypatch.setattr(feature_build, "_build_mode", lambda config: None)
     monkeypatch.setattr(feature_build, "process_single_issue", lambda *a: pytest.fail("no dispatch after failure"))
-    result = feature_build.build_feature(
-        None, repo, issue, {} if path == "missing_skill" else {"skill": "skill"}, {})
+    config = {"GITHUB_TOKEN": "test"} if path == "missing_skill" else {"skill": "skill", "GITHUB_TOKEN": "test"}
+    result = feature_build.build_feature(None, repo, issue, config, {})
     assert result[0] is False and "History persistence failed" in result[1]
     assert history.read_text() == "{"
     if path == "missing_skill":
-        assert comments  # The response must allow for this external partial outcome.
+        # The fresh evidence check runs before the label and comment, so an unreadable history
+        # now stops the flag before any external action (it used to comment, then fail to save).
+        assert comments == []
 
 
 def test_already_fixed_external_close_then_storage_failure_returns_false(history):
@@ -859,10 +941,12 @@ def test_already_fixed_external_close_then_storage_failure_returns_false(history
 
 def test_real_build_error_and_failed_failure_recording_are_both_reported(history, monkeypatch):
     history.write_text("{")
+    monkeypatch.setattr(feature_build, "issue_admits_work", lambda *a: (True, ""))
     monkeypatch.setattr(feature_build, "_build_mode", lambda config: "agent")
     def unavailable(skill):
         raise RuntimeError("recipe lookup unavailable")
     monkeypatch.setattr(feature_build.skills_loader, "skill_instructions", unavailable)
+    monkeypatch.setattr(fix_engine, "Github", lambda token: N(get_repo=lambda name: N(get_issue=lambda number: N(state="open"))))
     result = feature_build.build_feature(
         None, N(full_name="o/r"), N(number=1), {"skill": "skill"}, {"GITHUB_TOKEN": "test"})
     assert result[0] is False and "recipe lookup unavailable" in result[1]
@@ -879,7 +963,7 @@ def test_full_feature_path_reports_known_pr_when_final_disk_commit_fails(history
         location.chdir(Path(feature_build.__file__).parent)
         ns = harness._load_ns()
     ns.update(update_processed=app.update_processed, ProcessedStoreError=storage.ProcessedStoreError,
-              logger=feature_build.logger)
+              load_processed=storage.load_processed, logger=feature_build.logger)
     seed({"owner/repo:7": {"status": "feature_flagged", "title": "keep"},
           "other": {"status": "resolved"}})
     before, view = history.read_bytes(), copy.deepcopy(app.state)
@@ -900,6 +984,11 @@ def test_full_feature_path_reports_known_pr_when_final_disk_commit_fails(history
     repo = harness._FakeGhRepo()
     def create_pull(**kwargs):
         repo.created_prs.append(kwargs)
+        # Strict create-response verification needs the identity a real PR carries.
+        repo_side = types.SimpleNamespace(full_name=repo.full_name)
+        pr.head = types.SimpleNamespace(repo=repo_side, ref=kwargs["head"], sha="0123456789abcdef0123456789abcdef01234567")
+        pr.base = types.SimpleNamespace(repo=repo_side, ref=kwargs["base"])
+        pr.state = "open"
         return pr
     repo.create_pull = create_pull
     ns["_pr_holder"]["existing"] = pr if existing else None
@@ -921,9 +1010,28 @@ def test_full_feature_path_reports_known_pr_when_final_disk_commit_fails(history
     def trace_write(path, data, **kwargs):
         writes.append(copy.deepcopy(data))
         return atomic_write(path, data, **kwargs)
+    # The write-ahead marker writes (intent, ack, pr_intent) land first; the disk fails only
+    # once the PR is known, which is the case this test covers.
+    pushed = []
+    real_create, real_find = repo.create_pull, ns["find_exact_open_pull_request"]
+    def create_then_fail(**kwargs):
+        """Create the PR, then let every later history write fail."""
+        result = real_create(**kwargs)
+        pushed.append(True)
+        return result
+    def find_then_fail(*args, **kwargs):
+        """An exact existing PR is known as soon as it is found."""
+        result = real_find(*args, **kwargs)
+        pushed.append(bool(result))
+        return result
+    repo.create_pull = create_then_fail
+    ns["find_exact_open_pull_request"] = find_then_fail
     def fail_replace(source, destination):
         assert destination == str(history)
+        if not any(pushed):
+            return os_replace(source, destination)
         raise OSError("history disk full")
+    os_replace = storage.os.replace
     monkeypatch.setattr(storage, "_atomic_write_json", trace_write)
     monkeypatch.setattr(storage.os, "replace", fail_replace)
     result = ns["build_feature"](
@@ -931,12 +1039,15 @@ def test_full_feature_path_reports_known_pr_when_final_disk_commit_fails(history
         {"GITHUB_TOKEN": "test", "feature_require_docs": True})
     assert result[0] is False and url in result[1]
     assert "History persistence failed" in result[1] and url in caplog.text
-    assert url_reads and len(writes) == 1
-    assert writes[0]["owner/repo:7"]["status"] == "feature_built"
+    # Only write-ahead marker writes were attempted; the success record never replaced the marker.
+    assert url_reads and writes
+    assert all(w["owner/repo:7"]["status"] != "feature_built" for w in writes)
+    assert "publication_evidence" in storage.load_processed()["owner/repo:7"]
     assert len(ns["_llm_holder"]["calls"]) == 1
     assert len(git_repo.commits) == len(git_repo.remotes.origin.pushed) == 1
     assert len(repo.created_prs) == (0 if existing else 1)
-    assert history.read_bytes() == before and app.state == view
+    # The pre-PR marker writes are durable; the failed write left no success record behind.
+    assert storage.load_processed()["other"] == {"status": "resolved"}
 
 
 @pytest.mark.parametrize("kind", ["Direct Commit", "Commit to dev", "Pull Request"])
@@ -955,7 +1066,7 @@ def test_actual_fix_publication_tail_preserves_known_outcome_on_disk_failure(his
             assert not storage._processed_lock._is_owned()
             return url
 
-    issue = N(number=1, title="Fix", body="body",
+    issue = N(number=1, title="Fix", body="body", state="open",
               create_comment=lambda body: external.append("comment"),
               edit=lambda **kwargs: external.append("closed"))
     repo = N(clone_url="https://github.com/o/r.git", default_branch="main",
@@ -978,8 +1089,8 @@ def test_actual_fix_publication_tail_preserves_known_outcome_on_disk_failure(his
     def forbidden(*args, **kwargs):
         pytest.fail("publication failure must not retry a model")
 
-    ns = dict(vars(fix_engine), state=app.state, issue=issue, issue_id="o/r:1",
-              repo_name="o/r", issue_num=1, repo_obj=repo, repo_git=git_repo, config={},
+    ns = dict(vars(fix_engine), state=app.state, issue=issue, issue_id="o/r:1", run_id="run-test",
+              repo_name="o/r", issue_num=1, repo_obj=repo, repo_git=git_repo, config={}, claim_held=False,
               path="unused-no-filesystem", can_direct_push=kind == "Direct Commit",
               final_confidence=.91 if kind == "Commit to dev" else .99,
               confidence_threshold=.95, final_verdict="Approve", boundary_forced_pr=False,
@@ -1001,6 +1112,7 @@ def test_actual_fix_publication_tail_preserves_known_outcome_on_disk_failure(his
               push_or_raise=lambda *args, **kwargs: external.append("pushed"),
               find_existing_pull_request=lambda *args: None,
               call_llm=forbidden, apply_ai_fix=forbidden,
+              ensure_issue_open=lambda *args: (None, repo, issue),
               _release_issue=lambda issue_id: None)
     tree = ast.parse(Path(fix_engine.__file__).read_text())
     pipeline = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
@@ -1024,20 +1136,25 @@ def test_actual_fix_publication_tail_preserves_known_outcome_on_disk_failure(his
     fn.body[-1] = tail
     helpers = [node for node in tree.body if isinstance(node, ast.FunctionDef)
                and node.name in ("_push_fix_with_evidence", "_record_fix_publication",
-                                 "_fix_publication_outcome")]
+                                 "_fix_publication_outcome", "_publication_fields",
+                                 "_record_push_intent", "_advance_publication_phase", "_publication_reason",
+                                 "_park_after_publication", "_record_owned_by_run",
+                                 "_ensure_run_owns_record", "_record_completion_failure",
+                                 "_ensure_finalized_record_intact")]
     exec(compile(ast.fix_missing_locations(ast.Module(body=helpers + [fn], type_ignores=[])),
                  "actual_fix_publication", "exec"), ns)
     result = ns["publish"]()
-    assert result[0] is False and commit in result[1] and kind in result[1]
-    assert "History persistence failed" in result[1] and commit in caplog.text
-    if kind == "Pull Request":
-        assert url in result[1] and url in caplog.text
-        assert writes[0]["o/r:1"]["pr_url"] == url
-    else:
-        assert "https://" not in result[1] and "pr_url" not in writes[0]["o/r:1"]
-    assert callbacks == ["fixed"] and len(writes) == 1
-    assert writes[0]["o/r:1"]["commit"] == commit
-    assert writes[0]["o/r:1"]["commit_type"] == kind
+    # The first durable write is the push intent: its failure means nothing was pushed or opened.
+    pushed_type = "Published branch (PR unconfirmed)" if kind == "Pull Request" else kind
+    branch = "ai-fix/1" if kind == "Pull Request" else "dev"
+    assert result[0] is False and commit in result[1] and branch in result[1]
+    assert "could not record the push intent" in result[1] and "nothing was pushed" in result[1]
+    assert "Published" not in result[1] and "https://" not in result[1] and url not in caplog.text
+    assert callbacks == ["write"] and len(writes) == 1
+    evidence = writes[0]["o/r:1"]["publication_evidence"]
+    assert evidence["commit"] == commit and evidence["commit_type"] == pushed_type
+    assert evidence["phase"] == "push_intent" and "pr_url" not in evidence
+    assert "pushed" not in external
     assert not {"closed", "notified", "update requested"}.intersection(external)
     assert ended == [{"task_id": "o/r:1", "action": "end"}]
     assert history.read_bytes() == before and app.state == view

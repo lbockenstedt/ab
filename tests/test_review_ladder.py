@@ -412,7 +412,7 @@ def test_issue_retry_remembers_frontier_builder(monkeypatch, provider, expected)
     import fix_engine
     import llm_client
 
-    issue = types.SimpleNamespace(title="bug", body="bug", create_comment=lambda *_: None,
+    issue = types.SimpleNamespace(title="bug", body="bug", state="open", create_comment=lambda *_: None,
                                   add_to_labels=lambda *_: None)
     repo = types.SimpleNamespace(clone_url="https://example.invalid/repo",
                                  get_issue=lambda _: issue)
@@ -697,7 +697,7 @@ def test_issue_capacity_wait_preserves_fix_and_resumes_review(monkeypatch):
     import main  # noqa: F401
     import fix_engine
 
-    issue = types.SimpleNamespace(title="bug", body="bug", create_comment=lambda *_: None)
+    issue = types.SimpleNamespace(title="bug", body="bug", state="open", create_comment=lambda *_: None)
     repo = types.SimpleNamespace(clone_url="https://example.invalid/repo", get_issue=lambda _: issue)
     fake_git = types.SimpleNamespace(reset=lambda *a: None, clean=lambda *a: None)
     cloned = types.SimpleNamespace(
@@ -784,7 +784,7 @@ def test_issue_triage_local_signal_is_persisted_without_a_fix_attempt(monkeypatc
     import fix_engine
     import llm_client
 
-    issue = types.SimpleNamespace(title="bug", body="bug")
+    issue = types.SimpleNamespace(title="bug", body="bug", state="open")
     repo = types.SimpleNamespace(get_issue=lambda _: issue)
     records = {"o/r:1": {"status": "failed", "auto_retries": 1, "_auto_retry_in_flight": True}}
     monkeypatch.setattr(fix_engine, "_claim_issue", lambda *_: True)
@@ -811,7 +811,7 @@ def test_interrupted_issue_run_is_held_without_redispatch(monkeypatch):
     import main  # noqa: F401
     import fix_engine
 
-    issue = types.SimpleNamespace(title="bug", body="bug")
+    issue = types.SimpleNamespace(title="bug", body="bug", state="open")
     repo = types.SimpleNamespace(get_issue=lambda _: issue)
     records = {"o/r:1": {"status": "processing", "_processing_unfinished": True}}
     monkeypatch.setattr(fix_engine, "_claim_issue", lambda *_: True)
@@ -845,7 +845,7 @@ def _hold_issue(**overrides):
     """A fake GitHub issue that records labels and comments."""
     posted = {"labels": [], "comments": []}
     issue = types.SimpleNamespace(
-        title="bug", body="bug", posted=posted,
+        title="bug", body="bug", state="open", posted=posted,
         create_comment=lambda text: posted["comments"].append(text),
         add_to_labels=lambda name: posted["labels"].append(name))
     for key, value in overrides.items():
@@ -1330,7 +1330,7 @@ def test_landed_fix_precheck_signal_holds_without_fix_generation(monkeypatch, tm
     import llm_client
 
     (tmp_path / "module.py").write_text("x = 1\n")
-    issue = types.SimpleNamespace(title="bug", body="bug", create_comment=lambda *_: None,
+    issue = types.SimpleNamespace(title="bug", body="bug", state="open", create_comment=lambda *_: None,
                                   add_to_labels=lambda *_: None, get_comments=lambda: [])
     repo = types.SimpleNamespace(clone_url="https://example.invalid/repo", get_issue=lambda _: issue)
     cloned = types.SimpleNamespace(

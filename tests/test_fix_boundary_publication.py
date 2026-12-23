@@ -9,6 +9,11 @@ import pytest
 import git
 
 import feature_boundary
+import main  # noqa: F401 -- preserve production import order
+import fix_engine
+
+class PublicationUncertain(RuntimeError):
+    """Stand in for the engine's uncertain-publication stop; the real one is covered elsewhere."""
 
 
 @pytest.mark.parametrize("final_check", ["hit", "error", "clear"])
@@ -72,6 +77,13 @@ def test_final_staged_tree_is_checked_after_publication_mutations(tmp_path, fina
         "bump_repo_version": bump, "issue": SimpleNamespace(number=1, title="fix", body="body"),
         "_opened_at": lambda issue: None, "fixes": {"report.py": "value = 2"},
         "publication": {},
+        "ensure_issue_open": lambda *args: (None, None, None),
+        "issue_num": 1, "issue_id": "owner/repo:1", "run_id": "run-test",
+        "_record_push_intent": lambda *args, **kwargs: "op", "_advance_publication_phase": lambda *args: None,
+        "PublicationUncertain": PublicationUncertain, "_park_after_publication": lambda *args: None,
+        "_publication_reason": lambda *args: "reason", "_record_fix_publication": lambda *args, **kwargs: True,
+        "_ensure_run_owns_record": lambda *args: None, "_record_completion_failure": lambda *args: "final",
+        "_ensure_finalized_record_intact": lambda *args: None,
         "_authenticated_remote": lambda *args: RemoteContext(),
         "push_or_raise": lambda remote, branch, **kwargs: pushes.append(branch),
     }
@@ -111,9 +123,12 @@ def _publish(confidence, can_direct_push, boundary_result, existing=False, check
         return "auth.py" if boundary_result == "hit" else "report.py"
 
     def create_pull(**kwargs):
-        """Capture a PR without contacting GitHub."""
+        """Capture a PR without contacting GitHub; GitHub reports back the requested identity."""
         created.append(kwargs)
-        return SimpleNamespace(html_url="https://example.test/pr/new")
+        identity = SimpleNamespace(repo=SimpleNamespace(full_name="owner/repo"))
+        return SimpleNamespace(html_url="https://example.test/pr/new", state="open",
+                               head=SimpleNamespace(repo=identity.repo, ref=kwargs["head"], sha="a" * 40),
+                               base=SimpleNamespace(repo=identity.repo, ref=kwargs["base"]))
 
     class RemoteContext:
         """Stand in for authenticated remote configuration without credentials."""
@@ -134,10 +149,10 @@ def _publish(confidence, can_direct_push, boundary_result, existing=False, check
         "logger": logging.getLogger(__name__), "repo_name": "owner/repo",
         "repo_git": SimpleNamespace(
             git=SimpleNamespace(diff=diff, checkout=checkout or (lambda *args: None)),
-            head=SimpleNamespace(commit=SimpleNamespace(hexsha="synthetic-fix-sha")),
+            head=SimpleNamespace(commit=SimpleNamespace(hexsha="a" * 40)),
             remotes=SimpleNamespace(origin=object())),
         "repo_obj": SimpleNamespace(
-            clone_url="https://example.test/repo", default_branch="production",
+            clone_url="https://example.test/repo", default_branch="production", full_name="owner/repo",
             create_pull=create_pull),
         "issue": SimpleNamespace(number=1), "token": "synthetic",
         "auto_branch_name": lambda *args, **kwargs: "bug/1-fix",
@@ -145,9 +160,18 @@ def _publish(confidence, can_direct_push, boundary_result, existing=False, check
         "_authenticated_remote": lambda *args: RemoteContext(),
         "push_or_raise": lambda remote, branch, **kwargs: pushed.append(branch),
         "integration_branch": lambda *args: ("integration", None),
-        "find_existing_pull_request": lambda *args: prior if existing else None,
+        "find_exact_open_pull_request": lambda *args, **kwargs: prior if existing else None,
+        "verify_publication_pull_request": fix_engine.verify_publication_pull_request,
+        "PublicationLookupError": fix_engine.PublicationLookupError,
         "_fix_pr_body": lambda *args: "test intent",
         "publication": {},
+        "ensure_issue_open": lambda *args: (None, None, None),
+        "issue_num": 1, "issue_id": "owner/repo:1", "run_id": "run-test",
+        "_record_push_intent": lambda *args, **kwargs: "op", "_advance_publication_phase": lambda *args: None,
+        "PublicationUncertain": PublicationUncertain, "_park_after_publication": lambda *args: None,
+        "_publication_reason": lambda *args: "reason", "_record_fix_publication": lambda *args, **kwargs: True,
+        "_ensure_run_owns_record": lambda *args: None, "_record_completion_failure": lambda *args: "final",
+        "_ensure_finalized_record_intact": lambda *args: None,
     }
     helpers = [node for node in ast.parse(source).body
                if isinstance(node, ast.FunctionDef)

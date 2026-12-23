@@ -7,10 +7,12 @@ measured ~12-14h late (lm:2463/2477 sat idle overnight). retry_lane_worker
 checks the processed store every retry_lane_poll_s and resumes what is due,
 bypassing the batch cap; the per-issue claim guard keeps it from racing the
 main cycle for the same issue."""
+import copy
 from datetime import datetime, timedelta
 
 import main  # noqa: F401 - loads workers in import order
 import workers
+from _history import patch_history
 
 # Anchored to the real clock: retry_lane_pass defaults to datetime.now(), so
 # record timestamps must be relative to it for the pass tests to be due.
@@ -92,3 +94,22 @@ def test_empty_and_missing_stores_are_quiet():
     assert workers._retry_lane_due({}, NOW) == []
     assert workers._retry_lane_due(None, NOW) == []
     assert workers.retry_lane_pass({}) == 0
+
+
+def test_closed_marker_keeps_a_review_record_out_of_the_lane():
+    processed = {
+        "lbockenstedt/lm:2463": {**_rec(5400), "github_issue_state": "closed"},  # closed on GitHub
+        "lbockenstedt/lm:2477": _rec(5400),
+    }
+    assert [i for i, _ in workers._retry_lane_due(processed, NOW)] == ["lbockenstedt/lm:2477"]
+
+
+def test_closed_marker_blocks_hold_requeue(monkeypatch):
+    held = {"status": "awaiting_human", "reason": workers.HELD_NO_MODEL_REASON,
+            "timestamp": "2020-01-01T00:00:00"}
+    store = {"lbockenstedt/lm:2463": {**held, "github_issue_state": "closed"},
+             "lbockenstedt/lm:2477": dict(held)}
+    patch_history(monkeypatch, workers, copy.deepcopy(store))
+    processed = copy.deepcopy(store)
+    assert workers.requeue_stale_holds(processed, True, {}) == ["lbockenstedt/lm:2477"]
+    assert processed["lbockenstedt/lm:2463"]["status"] == "awaiting_human"

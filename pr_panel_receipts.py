@@ -236,7 +236,8 @@ def _save_checkpoint(repo, number, panel, ident, review, scope):
         receipts[str(panel)] = entry
         rec["panel_receipts"] = receipts
         try:
-            app_state.save_pr_reviews(reviews)
+            # fsync: the receipts are retired next, so the result must survive a crash first.
+            app_state.save_pr_reviews(reviews, durable=True)
         except Exception as e:
             if previous is None:
                 rec.pop("panel_receipts", None)
@@ -263,15 +264,13 @@ def run_panel(repo, number, panel, ident, runner, force=False):
     entry = _checkpoint(repo, number, panel, ident)
     if entry is not None:
         local_requests.consume(scope, entry.get("request_ids") or [])
-        local_requests.retire_completed(scope)
         return entry.get("result")
     review = runner(scope)
     if isinstance(review, dict) and "verdict" in review and not review.get("status"):
         ids = _save_checkpoint(repo, number, panel, ident, review, scope)
-        # Only now, after the owner boundary is durable, may the exact receipts go. Completed
-        # rows of an older input (a changed head or body) can never be reused, so they go too.
+        # Only now, after the owner boundary is durable, may the exact delivered receipts go.
+        # Other settled-but-undelivered rows stay: broad retirement could drop unseen results.
         local_requests.consume(scope, ids)
-        local_requests.retire_completed(scope)
     return review
 
 

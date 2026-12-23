@@ -51,6 +51,7 @@ def test_missing_claude_provider_does_not_mark_processing_or_notify_hub(prior, s
 
     ns = {
         "state": state, "threading": threading, "datetime": datetime, "os": os,
+        "uuid": __import__("uuid"),
         "logger": logging.getLogger("preflight-test"),
         "_inflight_lock": threading.Lock(), "_inflight_issues": set(),
         "load_config": lambda: {"GITHUB_TOKEN": "test-token", "slots": slots},

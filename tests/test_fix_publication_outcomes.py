@@ -30,7 +30,7 @@ def _run_publication(kind="direct", failure=None, store_failure=False, after_sto
 
     class Issue:
         """Raise on real completion paths without network or OS effects."""
-        number, title = 1, "Fix the problem"
+        number, title, state = 1, "Fix the problem", "open"
 
         @property
         def body(self):
@@ -76,16 +76,20 @@ def _run_publication(kind="direct", failure=None, store_failure=False, after_sto
     repo_git = N(head=N(commit=N(hexsha=SHA)), index=N(commit=commit),
                  git=Git(), remotes=N(origin=Remote()))
     issue = Issue()
-    pr = N(number=123, html_url=PR_URL)
+    def pr_for(sha):
+        """A PR whose identity GitHub reports for the publication: o/r, ai-fix/1 into dev at sha, open."""
+        return N(number=123, html_url=PR_URL, state="open",
+                 head=N(repo=N(full_name="o/r"), ref="ai-fix/1", sha=sha),
+                 base=N(repo=N(full_name="o/r"), ref="dev"))
 
-    def find_pr(*args):
+    def find_pr(*args, **kwargs):
         """Distinguish a known existing PR from an unsuccessful/uncertain lookup."""
         events.append(("lookup",))
         if failure == "lookup":
             raise OSError("PR lookup failed")
         if failure == "422_reused" and sum(event[0] == "lookup" for event in events) == 2:
-            return pr
-        return pr if kind == "existing_pr" else None
+            return pr_for(repo_git.head.commit.hexsha)
+        return pr_for(repo_git.head.commit.hexsha) if kind == "existing_pr" else None
 
     def create_pr(**kwargs):
         """A creation error cannot prove that the remote PR does not exist."""
@@ -96,9 +100,9 @@ def _run_publication(kind="direct", failure=None, store_failure=False, after_sto
             events.append(("remote_created", PR_URL))
         if failure in ("create", "created_but_unacknowledged"):
             raise OSError("PR creation response lost")
-        return pr
+        return pr_for(repo_git.head.commit.hexsha)
 
-    repo = N(clone_url="https://github.com/o/r.git", default_branch="main",
+    repo = N(clone_url="https://github.com/o/r.git", default_branch="main", full_name="o/r",
              create_pull=create_pr)
 
     def push(remote, refspec, **kwargs):
@@ -148,8 +152,8 @@ def _run_publication(kind="direct", failure=None, store_failure=False, after_sto
                 raise OSError(name + " failed")
         return step
 
-    ns = dict(vars(fix_engine), state={}, issue=issue, issue_id="o/r:1",
-              repo_name="o/r", issue_num=1, repo_obj=repo, repo_git=repo_git, config={},
+    ns = dict(vars(fix_engine), state={}, issue=issue, issue_id="o/r:1", run_id="run-test",
+              repo_name="o/r", issue_num=1, repo_obj=repo, repo_git=repo_git, config={}, claim_held=False,
               path="unused-no-filesystem", can_direct_push=kind == "direct",
               final_confidence=.91 if kind == "integration" else .99,
               confidence_threshold=.95, final_verdict="Approve", boundary_forced_pr=False,
@@ -171,7 +175,8 @@ def _run_publication(kind="direct", failure=None, store_failure=False, after_sto
               bump_repo_version=lambda path: None,
               _publication_boundary_requirement=lambda *args: (False, ""),
               _fix_pr_body=lambda *args: "Reviewed fix",
-              find_existing_pull_request=find_pr)
+              find_exact_open_pull_request=find_pr,
+              ensure_issue_open=lambda *args: (None, repo, issue))
     tree = ast.parse(Path(fix_engine.__file__).read_text())
     pipeline = next(node for node in tree.body
                     if isinstance(node, ast.FunctionDef) and node.name == "process_single_issue")
@@ -197,7 +202,12 @@ def _run_publication(kind="direct", failure=None, store_failure=False, after_sto
     function.body[-1] = tail
     helpers = [node for node in tree.body if isinstance(node, ast.FunctionDef)
                and node.name in ("_push_fix_with_evidence", "_record_fix_publication",
-                                 "_fix_publication_outcome", "_report_fix_publication")]
+                                 "_fix_publication_outcome", "_report_fix_publication",
+                                 "_publication_fields", "_record_push_intent",
+                                 "_advance_publication_phase",
+                                 "_publication_reason", "_park_after_publication",
+                                 "_record_owned_by_run", "_ensure_run_owns_record",
+                                 "_record_completion_failure", "_ensure_finalized_record_intact")]
     exec(compile(ast.fix_missing_locations(ast.Module(body=helpers + [function], type_ignores=[])),
                  str(fix_engine.__file__), "exec"), ns)
     result = ns["publish"]()
@@ -218,50 +228,59 @@ def test_outcome_is_durable_before_the_issue_is_closed(kind):
 
 @pytest.mark.parametrize("kind", ["direct", "integration", "topic"])
 def test_acknowledged_push_cleanup_does_not_repeat_or_lose_the_publication(kind):
-    """A failed remote cleanup is not an unacknowledged push rejection."""
+    """A failed remote cleanup is uncertain: the push is acknowledged, the record parks, and nothing repeats."""
     case = _run_publication(kind, "cleanup")
-    assert case.result[0] is False and case.record["status"] == "pending_verification"
+    ev = case.record["publication_evidence"]
+    assert case.result[0] is False and case.record["status"] == "awaiting_human"
     assert len(case.pushes) == 1 and not any(event[0] == "pull" for event in case.events)
-    assert case.record["commit"] == SHA and SHA in case.result[1]
-    assert "cleanup" in case.record["error"]
+    assert ev["commit"] == SHA and SHA in case.result[1] and "cleanup" in case.record["reason"]
     if kind == "direct":
-        assert case.record["commit_type"] == "Direct Commit"
+        assert ev["commit_type"] == "Direct Commit"
     elif kind == "integration":
-        assert case.record["commit_type"] == "Commit to dev"
+        assert ev["commit_type"] == "Commit to dev"
         assert not any(event[0] in ("lookup", "create_pr") for event in case.events)
     else:
-        assert "PR unconfirmed" in case.record["commit_type"] and not case.record.get("pr_url")
+        assert "PR unconfirmed" in ev["commit_type"] and not ev.get("pr_url")
 
 
-def test_rebased_acknowledgement_retains_the_actual_new_sha_without_fallback():
-    """The failed initial push is distinct from a confirmed rebased push."""
+def test_direct_push_exception_leaves_intent_and_never_rebases_or_repushes():
+    """A push that raises may have been accepted: one push, intent kept, no rebase/fallback/PR."""
     case = _run_publication("direct", "rebased_cleanup")
-    assert len(case.pushes) == 2 and case.record["commit"] == REBASED_SHA
-    assert case.record["status"] == "pending_verification"
-    assert case.record["commit_type"] == "Direct Commit"
-    assert not any(event[0] in ("lookup", "create_pr", "checkout") for event in case.events)
+    ev = case.record["publication_evidence"]
+    assert len(case.pushes) == 1 and ev["commit"] == SHA and ev["phase"] == "push_intent"
+    assert case.record["status"] == "awaiting_human" and case.count == 0
+    assert SHA in case.result[1] and "push_intent" in case.result[1] and "Human reconciliation" in case.result[1]
+    assert "Published" not in case.result[1] and not case.record.get("commit")
+    assert not any(event[0] in ("pull", "rebase", "lookup", "create_pr", "checkout", "comment", "close",
+                                "spokes") for event in case.events)
 
 
 @pytest.mark.parametrize("failure", ["lookup", "create", "created_but_unacknowledged", "422_missing"])
 def test_published_topic_branch_does_not_claim_a_pr_or_become_retryable(failure):
-    """An uncertain PR result is not proof of no PR, nor an excuse to regenerate."""
+    """An uncertain PR result is not proof of no PR, nor an excuse to regenerate; the record parks."""
     case = _run_publication("topic", failure)
-    assert case.result[0] is False and case.record["status"] == "pending_verification"
-    assert case.record["commit"] == SHA and not case.record.get("pr_url")
-    assert "PR unconfirmed" in case.record["commit_type"]
+    ev = case.record["publication_evidence"]
+    assert case.result[0] is False and case.record["status"] == "awaiting_human"
+    assert ev["commit"] == SHA and not ev.get("pr_url")
+    assert "PR unconfirmed" in ev["commit_type"]
     assert "PR" in case.result[1] and SHA in case.result[1]
     assert "no PR" not in case.result[1]
 
 
 @pytest.mark.parametrize("failure", ["progress", "spokes", "wait_spokes", "close", "notify", "label", "task_end"])
 def test_later_completion_failure_retains_nonretryable_publication_evidence(failure):
-    """Every actual post-acknowledgement failure path retains the known phase."""
+    """Uncertain failures park with the evidence; failures after the durable final record keep it final."""
     case = _run_publication("direct", failure)
-    assert case.result[0] is False and case.record["status"] == "pending_verification"
-    assert case.record["commit"] == SHA and case.record["branch"] == "dev"
-    assert failure in case.record["error"] and SHA in case.result[1]
-    assert len(case.pushes) == 1
-    assert case.count == 1
+    assert case.result[0] is False and SHA in case.result[1] and failure in case.result[1]
+    # A parked (unfinalized) failure never counts; a durably finalized one counts exactly once.
+    assert len(case.pushes) == 1 and case.count == (0 if failure == "progress" else 1)
+    if failure == "progress":
+        assert case.record["status"] == "awaiting_human" and "progress" in case.record["reason"]
+        assert case.record["publication_evidence"]["commit"] == SHA
+    else:
+        assert case.record["status"] == "pending_verification"
+        assert case.record["commit"] == SHA and case.record["branch"] == "dev"
+        assert failure in case.record["error"]
 
 
 @pytest.mark.parametrize("kind,failure", [
@@ -270,15 +289,20 @@ def test_later_completion_failure_retains_nonretryable_publication_evidence(fail
     # A PR publication never closes, notifies or labels the issue (see below).
     if kind == "integration" or failure == "progress"])
 def test_non_direct_completion_errors_preserve_the_exact_published_phase(kind, failure):
-    """PR and shared-branch outcomes must not collapse into an unknown topic phase."""
+    """PR and shared-branch outcomes keep their exact phase: parked when uncertain, final when durable."""
     case = _run_publication(kind, failure)
-    assert case.result[0] is False and case.record["status"] == "pending_verification"
-    assert case.record["commit"] == SHA and failure in case.record["error"]
-    assert case.count == 1
-    if kind == "integration":
-        assert case.record["commit_type"] == "Commit to dev" and not case.record.get("pr_url")
+    assert case.result[0] is False and case.count == (0 if failure == "progress" else 1)
+    if failure == "progress":
+        assert case.record["status"] == "awaiting_human" and failure in case.record["reason"]
+        target = case.record["publication_evidence"]
     else:
-        assert case.record["commit_type"] == "Pull Request" and case.record["pr_url"] == PR_URL
+        assert case.record["status"] == "pending_verification" and failure in case.record["error"]
+        target = case.record
+    assert target["commit"] == SHA
+    if kind == "integration":
+        assert target["commit_type"] == "Commit to dev" and not target.get("pr_url")
+    else:
+        assert target["commit_type"] == "Pull Request" and target["pr_url"] == PR_URL
 
 
 @pytest.mark.parametrize("kind", ["direct", "integration", "topic", "existing_pr"])
@@ -292,15 +316,23 @@ def test_workspace_cleanup_after_completion_preserves_the_published_outcome(kind
         assert case.record["pr_url"] == PR_URL
 
 
-@pytest.mark.parametrize("failure", ["422_reused", "direct_rejections"])
-def test_unconfirmed_direct_rejections_and_422_recovery_keep_existing_success_behavior(failure):
-    """Only acknowledged cleanup errors stop fallback; actual rejections still recover."""
-    kind = "direct" if failure == "direct_rejections" else "topic"
-    case = _run_publication(kind, failure)
-    assert case.result[0] is True and case.record["commit_type"] == "Pull Request"
-    assert case.record["pr_url"] == PR_URL
-    assert len(case.pushes) == (3 if kind == "direct" else 1)
-    assert case.record["commit"] == (REBASED_SHA if kind == "direct" else SHA)
+def test_direct_push_rejection_is_not_retried_or_turned_into_a_pr():
+    """A rejection looks the same as an unknown outcome: one push, intent kept, no PR fallback."""
+    case = _run_publication("direct", "direct_rejections")
+    assert case.result[0] is False and len(case.pushes) == 1
+    assert case.record["publication_evidence"]["phase"] == "push_intent"
+    assert not any(event[0] in ("pull", "rebase", "lookup", "create_pr", "checkout") for event in case.events)
+
+
+def test_pr_creation_422_keeps_pr_intent_without_lookup_or_second_create():
+    """Even 422 ("already exists") is not proof: no lookup after the error, no retry, intent kept."""
+    case = _run_publication("topic", "422_reused")
+    ev = case.record["publication_evidence"]
+    assert case.result[0] is False and case.record["status"] == "awaiting_human" and case.count == 0
+    assert ev["phase"] == "pr_intent" and ev["commit"] == SHA and ev["head"] == "ai-fix/1" and ev["base"] == "dev"
+    assert not ev.get("pr_url") and "pr_intent" in case.result[1] and SHA in case.result[1]
+    names = [event[0] for event in case.events]
+    assert names.count("create_pr") == 1 and names.count("lookup") == 1 and len(case.pushes) == 1
 
 
 def test_lazy_metadata_is_snapshotted_before_publication():
@@ -311,20 +343,22 @@ def test_lazy_metadata_is_snapshotted_before_publication():
 
 
 @pytest.mark.parametrize("failure", [None, "progress"])
-def test_required_store_failure_reports_known_evidence_without_failed_rewrite(failure):
-    """The documented durability limit is explicit, never a success-shaped fallback."""
+def test_failed_first_intent_write_pushes_nothing_and_claims_nothing(failure):
+    """If the write-ahead intent cannot be stored there is zero push and no later write."""
     case = _run_publication("direct", failure, store_failure=True)
-    assert case.result[0] is False and SHA in case.result[1]
-    assert "History persistence failed" in case.result[1]
-    assert len(case.writes) == 1 and case.record["status"] == "processing"
-    assert not any(event[0] == "close" for event in case.events)
+    assert case.result[0] is False and SHA in case.result[1] and "nothing was pushed" in case.result[1]
+    assert "could not record the push intent" in case.result[1] and "Published" not in case.result[1]
+    assert case.pushes == [] and len(case.writes) == 1 and case.record["status"] == "processing"
+    assert "publication_evidence" not in case.record
+    assert not any(event[0] in ("close", "comment", "pull", "spokes", "lookup", "create_pr") for event in case.events)
     assert case.count == 0
 
 
-def test_unacknowledged_push_remains_a_real_failure_not_a_published_phase():
-    """Do not invent publication evidence for a rejected push."""
+def test_unacknowledged_push_keeps_intent_and_is_never_a_published_phase():
+    """A rejected-or-lost push may still have landed: parked with intent, never reported published."""
     case = _run_publication("direct", "unconfirmed")
-    assert case.result[0] is False and case.record["status"] == "failed"
+    assert case.result[0] is False and case.record["status"] == "awaiting_human"
+    assert case.record["publication_evidence"]["phase"] == "push_intent"
     assert not case.record.get("commit") and not case.record.get("pr_url")
     assert case.count == 0
 

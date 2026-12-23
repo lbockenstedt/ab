@@ -33,7 +33,7 @@ def _load_funcs():
     tree = ast.parse(src)
     want = {"_safe_repo_target", "_issue_identifiers", "_targeted_file_context",
             "parse_and_apply", "_claim_issue", "_release_issue", "_issue_claim_key",
-            "_claim_issues", "_release_issues",
+            "_claim_issues", "_release_issues", "_shared_claim_manager",
             "_robust_json_loads", "_sanitize_json_string_newlines",
             "_relax_json_fix_strings", "_repair_missing_object_keys",
             "_json_string_spans", "_looks_truncated_json", "_close_truncated_json",
@@ -43,6 +43,7 @@ def _load_funcs():
             "_is_synced_target", "_fleet_synced_path", "_is_fleet_checkout",
             "_function_edit_span", "_apply_function_edit"}
     want_assign = {"_ISSUE_STOP_TOKENS", "_inflight_lock", "_inflight_issues",
+                    "_shared_claim_managers", "_shared_claim_handles",
                     "_JSON_BAD_ESCAPE_RE", "_JS_ONLY_TOKENS_RE", "_PY_ONLY_TOKENS_RE",
                     "_JS_EXTS", "_PY_EXTS", "_EDIT_OBJECT_KEYS",
                     "_FIX_JSON_KEYS", "_JSON_NEXT_MEMBER_RE", "_FIX_CODE_KEY_RE"}
@@ -68,6 +69,10 @@ def _load_funcs():
           "base64": base64, "hashlib": hashlib, "logger": _L()}
     exec("\n\n".join(segs), ns)
     ns["_captured_errors"] = captured_errors
+    # Claims use one private temp root instead of the real state root.
+    import issue_claims
+    manager = issue_claims.ClaimManager(os.path.realpath(tempfile.mkdtemp()))
+    ns["_shared_claim_manager"] = lambda: manager
     return ns
 
 

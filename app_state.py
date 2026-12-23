@@ -20,7 +20,8 @@ import copy
 import hashlib
 import json
 from datetime import datetime
-from config_store import _processed_lock, _update_processed, _read_processed_authority
+from config_store import (_processed_lock, _update_processed, _read_processed_authority,
+                          shared_store_transaction)
 from config_store import read_autonomous_paused_at_startup
 
 # Persistence helpers, version lookup and circuit-breaker snapshots, all re-exported by
@@ -1139,8 +1140,10 @@ state["pr_merge_totals"] = pr_merge_totals()
 
 
 def update_processed(mutator):
-    """Commit history and publish its detached feed/counters in transaction order."""
-    with _processed_lock:
+    """Commit history and publish its detached feed/counters in transaction order.
+
+    Lock order: shared-store transaction (cross-process) -> processed RLock."""
+    with shared_store_transaction(), _processed_lock:
         committed, result = _update_processed(mutator)
         recompute_issue_counters(committed)
         return result
@@ -1152,9 +1155,12 @@ def recompute_issue_counters(processed=None):
     (close, reopen, dismiss, delete) so the dashboard totals always match reality
     instead of drifting from running +=/-= increments. Reopened issues fold into the
     base buckets — recurrence is tracked via the pending-verification workflow."""
-    with _processed_lock:
-        if processed is None:
+    if processed is None:
+        # An authoritative re-read takes the shared lock first, then the process lock.
+        with shared_store_transaction(), _processed_lock:
             processed, _ = _read_processed_authority()
+            return _publish_issue_counters(copy.deepcopy(processed))
+    with _processed_lock:
         return _publish_issue_counters(copy.deepcopy(processed))
 
 

@@ -898,6 +898,125 @@ def find_existing_pull_request(repo_obj, target_branch, base_branch):
     return existing_pr
 
 
+# Strict publication lookup used by feature_build before it creates or finalizes a PR.
+_PUBLICATION_SHA_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+_PUBLICATION_REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+
+
+class PublicationLookupError(RuntimeError):
+    """Raised when a publication pull request cannot be proven to be the exact expected one.
+    An unknown, malformed, missing or ambiguous result is an error, never absence or success."""
+
+
+def _validate_publication_identity(head_repo, head_ref, base_repo, base_ref, commit_sha):
+    """Checks the expected publication identity before any GitHub call and returns the head owner.
+    Raises PublicationLookupError on any malformed argument."""
+    # Repos must be 'owner/name'; refs must be non-empty git-safe strings with no padding.
+    for label, value in (("head_repo", head_repo), ("base_repo", base_repo)):
+        if not isinstance(value, str) or not _PUBLICATION_REPO_RE.fullmatch(value):
+            raise PublicationLookupError(f"{label} must be 'owner/name'")
+    for label, value in (("head_ref", head_ref), ("base_ref", base_ref)):
+        if (not isinstance(value, str) or not value or value != value.strip()
+                or any(c.isspace() for c in value) or ":" in value):
+            raise PublicationLookupError(f"{label} must be a non-empty ref without whitespace or ':'")
+    # The SHA must be the full lowercase hex commit id; it is compared exactly, never case-folded.
+    if not isinstance(commit_sha, str) or not _PUBLICATION_SHA_RE.fullmatch(commit_sha):
+        raise PublicationLookupError("commit_sha must be 40 or 64 lowercase hex characters")
+    return head_repo.split("/", 1)[0]
+
+
+def _publication_identity_mismatch(pr, head_repo, head_ref, base_repo, base_ref, commit_sha):
+    """Returns the name of the first identity field of pr that differs from the expected values,
+    or None when all of them match. Repo names compare case-insensitively; refs and the SHA exactly.
+    The state must be exactly 'open': a closed, missing or malformed state proves nothing open."""
+    # Read the identity fields; a missing head or base repo (None) has no full_name, so it is missing.
+    # Any other exception from a lazy property read is sanitized and chained, never swallowed.
+    try:
+        observed = [
+            ("head repository", pr.head.repo.full_name, head_repo, True),
+            ("head ref", pr.head.ref, head_ref, False),
+            ("head commit SHA", pr.head.sha, commit_sha, False),
+            ("base repository", pr.base.repo.full_name, base_repo, True),
+            ("base ref", pr.base.ref, base_ref, False),
+            ("state", pr.state, "open", False),
+        ]
+    except AttributeError as e:
+        raise PublicationLookupError("pull request identity is missing") from e
+    except Exception as e:
+        raise PublicationLookupError("pull request identity could not be read") from e
+    # Compare each field; a non-string value is malformed, not a match.
+    for label, got, want, is_repo in observed:
+        if not isinstance(got, str):
+            raise PublicationLookupError(f"pull request {label} is malformed")
+        same = got.casefold() == want.casefold() if is_repo else got == want
+        if not same:
+            return label
+    return None
+
+
+def find_exact_open_pull_request(repo_obj, *, head_repo, head_ref, base_repo, base_ref, commit_sha):
+    """Returns the single open PR whose head and base identity exactly match the expected values,
+    or None only after a successful, complete query that found no PR at all.
+    Any query failure, lazy-iteration failure, extra or mismatched candidate, or multiple
+    candidates raises PublicationLookupError."""
+    # Validate every argument before the first API call.
+    head_owner = _validate_publication_identity(head_repo, head_ref, base_repo, base_ref, commit_sha)
+
+    # The queried repo must be the requested base repo; an empty query against a wrong repo proves nothing.
+    try:
+        repo_name = repo_obj.full_name
+    except AttributeError as e:
+        raise PublicationLookupError("repository object has no full_name") from e
+    except Exception as e:
+        raise PublicationLookupError("repository full_name could not be read") from e
+    if not isinstance(repo_name, str) or not _PUBLICATION_REPO_RE.fullmatch(repo_name):
+        raise PublicationLookupError("repository full_name is malformed")
+    if repo_name.casefold() != base_repo.casefold():
+        raise PublicationLookupError("repository object is not the requested base repository")
+
+    get_pulls = getattr(repo_obj, "get_pulls", None)
+    if not callable(get_pulls):
+        raise PublicationLookupError("repository object has no get_pulls")
+
+    # Query open PRs filtered by head 'owner:ref' and base; collect candidates while iterating.
+    # Any ordinary exception from the query or lazy iteration is sanitized and chained (never BaseException).
+    candidates = []
+    try:
+        for pr in get_pulls(state="open", head=f"{head_owner}:{head_ref}", base=base_ref):
+            candidates.append(pr)
+            # A second candidate already makes the result ambiguous; stop reading.
+            if len(candidates) > 1:
+                break
+    except Exception as e:
+        raise PublicationLookupError("open pull request query failed") from e
+
+    # Zero candidates after a complete query is verified absence.
+    if not candidates:
+        return None
+    if len(candidates) > 1:
+        raise PublicationLookupError("multiple open pull requests match the publication identity")
+
+    # The one candidate must match every identity field, or the lookup is not confirmed.
+    mismatch = _publication_identity_mismatch(candidates[0], head_repo, head_ref, base_repo, base_ref, commit_sha)
+    if mismatch:
+        raise PublicationLookupError(f"open pull request {mismatch} does not match the publication identity")
+    return candidates[0]
+
+
+def verify_publication_pull_request(pr, *, head_repo, head_ref, base_repo, base_ref, commit_sha):
+    """Returns pr only when it is present and its head and base identity exactly match the
+    expected values, as checked for a pull request returned by create_pull. Otherwise raises
+    PublicationLookupError."""
+    # Validate the expected values before touching any property of pr.
+    _validate_publication_identity(head_repo, head_ref, base_repo, base_ref, commit_sha)
+    if pr is None:
+        raise PublicationLookupError("create response has no pull request")
+    mismatch = _publication_identity_mismatch(pr, head_repo, head_ref, base_repo, base_ref, commit_sha)
+    if mismatch:
+        raise PublicationLookupError(f"created pull request {mismatch} does not match the publication identity")
+    return pr
+
+
 def _ensure_ab_closed_label(repo):
     """Ensure the `ab-closed` label exists in repo (create if missing). Best-effort.
     Mirrors the ab-dismissed ensure-pattern used in delete_issue."""

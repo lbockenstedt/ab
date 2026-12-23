@@ -52,9 +52,11 @@ class _FakePR:
         head = MagicMock()
         head.ref = head_ref
         head.sha = head_sha
+        head.repo.full_name = "owner/repo"
         self.head = head
         base = MagicMock()
         base.ref = base_ref
+        base.repo.full_name = "owner/repo"
         self.base = base
 
     def add_to_labels(self, label):
@@ -119,6 +121,13 @@ class _FakeRepo:
         return pr
 
 
+@pytest.fixture(autouse=True)
+def _issue_open(monkeypatch):
+    """Hold the closed-issue intake gate open; these cases cover publication recovery."""
+    monkeypatch.setattr(feature_drive, "issue_admits_work", lambda *a: (True, ""))
+    monkeypatch.setattr(feature_build, "issue_admits_work", lambda *a: (True, ""))
+
+
 def test_two_cycle_recovery_of_published_feature_pr(monkeypatch, tmp_path):
     """Cycle 1 builds and publishes PR, but _mark_built hits ProcessedStoreError.
     Cycle 2 runs scan_feature_requests and recovers the published PR without
@@ -137,9 +146,12 @@ def test_two_cycle_recovery_of_published_feature_pr(monkeypatch, tmp_path):
         mutator(store)
         return store, None
 
+    import fix_engine
     monkeypatch.setattr(feature_build, "update_processed", fake_update)
+    monkeypatch.setattr(fix_engine, "update_processed", fake_update)  # write-ahead marker helpers
     monkeypatch.setattr(feature_drive, "update_processed", fake_update)
     monkeypatch.setattr(feature_drive, "load_processed", lambda: dict(store))
+    monkeypatch.setattr(feature_build, "load_processed", lambda: dict(store))
 
     repo = _FakeRepo("owner/repo")
     issue = _FakeIssue(42, "Add clear dongles button", "Please add a clear dongles button <!-- ab-feature -->")
@@ -202,11 +214,10 @@ def test_two_cycle_recovery_of_published_feature_pr(monkeypatch, tmp_path):
     }
 
     # --- CYCLE 1: Build succeeds, but history persistence fails with ProcessedStoreError ---
-    # We want build to proceed, publish branch and PR, and then fail on _mark_built.
-    original_mark_built = feature_build._mark_built
-    def failing_mark_built(*a, **k):
+    # We want build to proceed, publish branch and PR, and then fail on the final record write.
+    def failing_finalize(*a, **k):
         raise ProcessedStoreError("transient disk full")
-    monkeypatch.setattr(feature_build, "_mark_built", failing_mark_built)
+    monkeypatch.setattr(feature_build, "_finalize_feature_built", failing_finalize)
 
     ok, msg = feature_build.build_feature(None, repo, issue, {"skill": "skill"}, config)
     assert ok is False
@@ -222,35 +233,23 @@ def test_two_cycle_recovery_of_published_feature_pr(monkeypatch, tmp_path):
     # In cycle 1, store never recorded feature_built because of disk failure
     assert store.get("owner/repo:42", {}).get("status") != "feature_built"
 
-    # --- CYCLE 2: Storage is now healthy, scan_feature_requests runs ---
-    monkeypatch.setattr(feature_build, "_mark_built", original_mark_built)
+    # The write-ahead marker is the durable fact: PR confirmed, final record not written.
+    marker = store["owner/repo:42"]["publication_evidence"]
+    assert marker["phase"] == "pr_opened" and marker["pr_url"] == published_pr.html_url
 
+    # --- CYCLE 2: Storage is healthy again, but the marker still needs a person ---
     class _FakeGh:
         def get_repo(self, name):
             return repo
 
     gh = _FakeGh()
     repo.get_issues = lambda **kw: [issue]
-
-    # Run Cycle 2 scan
     feature_drive.scan_feature_requests(gh, config)
 
-    # Critical assertions:
-    # 1. Agent was NOT called again (still 1)
-    assert len(agent_calls) == 1
-    # 2. Remote was NOT pushed again (still 1)
-    assert len(pushed_refs) == 1
-    # 3. No new PR was created
-    assert len(repo.created_prs) == 1
-    # 4. History store was recovered with feature_built and exact commit / PR URL
-    rec = store.get("owner/repo:42")
-    assert rec is not None
-    assert rec["status"] == "feature_built"
-    assert rec["commit"] == COMMIT_SHA_1
-    assert rec["pr_url"] == published_pr.html_url
-    assert rec["branch"] == branch_name
-    assert rec.get("recovered") is True
-    assert rec.get("review_confidence") == 0.95
+    # Nothing is rebuilt, re-pushed, re-created, recovered or converted to a result automatically.
+    assert len(agent_calls) == 1 and len(pushed_refs) == 1 and len(repo.created_prs) == 1
+    rec = store["owner/repo:42"]
+    assert rec["status"] != "feature_built" and rec["publication_evidence"] == marker
 
 
 def test_two_cycle_recovery_of_branch_only_publication(monkeypatch, tmp_path):

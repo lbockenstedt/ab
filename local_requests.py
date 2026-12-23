@@ -1,4 +1,5 @@
 """Persist local request identities so a lost AB process never implies permission to replay."""
+import contextlib
 import hashlib
 import inspect
 import json
@@ -10,10 +11,21 @@ import time
 import uuid
 
 import worker_activity
-from config_store import CONFIG_DIR, ProcessedStoreError, _atomic_write_json
+from config_store import (CONFIG_DIR, ProcessedStoreError, _atomic_write_json,
+                          shared_store_transaction)
 
 PATH = os.path.join(CONFIG_DIR, "local_requests.json")
 _LOCK = threading.RLock()
+
+
+@contextlib.contextmanager
+def _guard():
+    """Journal transaction: shared-store lock, then the journal RLock (global lock order).
+
+    The shared lock root is the history's directory and PATH must be in it, else a
+    ProcessedStoreError is raised before any journal read or write. Reentrant."""
+    with shared_store_transaction(PATH), _LOCK:
+        yield
 
 
 def inconclusive(result):
@@ -61,7 +73,7 @@ class ReceiptScope(str):
 def _read():
     """Unreadable receipts fail closed; they are not an empty queue."""
     try:
-        with open(PATH, encoding="utf-8") as handle:
+        with _guard(), open(PATH, encoding="utf-8") as handle:
             data = json.load(handle)
     except FileNotFoundError:
         return {}
@@ -87,16 +99,16 @@ def _read():
 
 
 def _change(edit, *, observe_key=None):
-    """Serialize strict atomic updates independently of mutable issue history.
+    """Serialize durable journal updates across threads and processes.
 
     After a successful write, still under the lock, worker activity observes what was committed.
     Observation can never change this edit's result or raise into the caller."""
-    with _LOCK:
+    with _guard():
         rows = _read()
         before = {key: (row["scope"], row["request_id"]) for key, row in rows.items()}
         result = edit(rows)
         try:
-            _atomic_write_json(PATH, rows)
+            _atomic_write_json(PATH, rows, durable=True)
         except OSError as exc:
             raise ProcessedStoreError("Could not persist local request identity") from exc
         _observe(before, rows, observe_key)
@@ -124,7 +136,7 @@ def _observe(before, rows, observe_key):
 
 def pending(scope):
     """Return only this operation's unresolved requests; never infer completion from age."""
-    with _LOCK:
+    with _guard():
         return {key: row for key, row in _read().items() if row.get("scope") == str(scope)}
 
 
@@ -137,7 +149,7 @@ def evidence(scope):
 def consume(scope, request_ids=None):
     """Remove only results delivered to this owner stage, after its safe host boundary."""
     # Hold the lock from selecting exact IDs through the durable removal.
-    with _LOCK:
+    with _guard():
         ids = set(evidence(scope) if request_ids is None else request_ids)
         if not ids:
             return
@@ -161,7 +173,7 @@ def consume(scope, request_ids=None):
 
 def retire_completed(scope):
     """Retire an owner's completed phase; its durable host marker must still protect restart."""
-    with _LOCK:
+    with _guard():
         consume(scope, [row["request_id"] for row in pending(scope).values() if "result" in row])
 
 
@@ -266,7 +278,7 @@ def complete(client, payload, scope, timeout, *, on_progress=None, max_total_tim
                 else:
                     rows[key]["result"] = reply
         _change(cache)
-        with _LOCK:
+        with _guard():
             if isinstance(scope, ReceiptScope) and key in pending(scope):
                 scope.delivered.add(row["request_id"])
     return reply
@@ -321,7 +333,7 @@ def unresolved_fix_status():
     between this snapshot and the update. Ordinary PR-review receipts are not
     fixes. Cache a confirmed result, as reconcile does, for the next check.
     """
-    with _LOCK:
+    with _guard():
         rows = _read()
     unresolved = [(key, row) for key, row in rows.items()
                   if "result" not in row and (
@@ -368,7 +380,7 @@ def acknowledge_stopped(scope, request_ids=None):
                 continue
             del rows[key]
             removed.append(key)
-    with _LOCK:
+    with _guard():
         if pending(scope):
             _change(remove)
     return len(removed)

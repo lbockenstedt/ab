@@ -1,6 +1,6 @@
 """AI fix pipeline: issue analysis, sandboxed fix generation/application, verification, and per-issue orchestration (extracted from main.py)."""
 # Standard library and third-party modules used across the pipeline (git = GitPython).
-import base64, contextlib, dataclasses, fnmatch, git, json, os, posixpath, re, requests, shutil, tempfile, threading, time, traceback
+import base64, contextlib, dataclasses, fnmatch, git, json, os, posixpath, re, requests, shutil, tempfile, threading, time, traceback, uuid
 from datetime import datetime, timedelta
 # PyGithub client and its API error type.
 from github import Github, GithubException
@@ -10,6 +10,7 @@ import ai_spend
 import feature_boundary
 import fix_update_guard
 import github_ops
+from github_ops import PublicationLookupError, find_exact_open_pull_request, verify_publication_pull_request
 import llm_client
 from branch_policy import auto_branch_name, integration_branch, may_direct_push, may_force_push
 
@@ -27,7 +28,6 @@ from main import (
     _wait_for_spokes_online,
     bump_repo_version,
     call_llm,
-    find_existing_pull_request,
     is_llm_cooldown_error,
     is_llm_auth_error,
     load_config,
@@ -7074,13 +7074,64 @@ def _issue_claim_key(issue_id):
     return f"{repo.strip().casefold()}:{number}"
 
 
+# Process-shared layer under the in-process set: one flock per claimed key in the
+# state root, so a second AB process cannot run the same issue. Per-key handles
+# (not one batch handle) let a batch be released from any thread. Guarded by
+# _inflight_lock; the flock attempt is non-blocking, so nothing waits under it.
+_shared_claim_managers = {}  # canonical state root -> ClaimManager
+_shared_claim_handles = {}  # in-process claim key -> ClaimHandle
+
+
+def _shared_claim_manager():
+    """Return the ClaimManager for the one canonical state root (caller holds _inflight_lock).
+
+    The root is the directory of the authoritative history, the same root as the
+    shared store lock. Any problem raises; there is no fallback root.
+    """
+    import config_store
+    import issue_claims
+    root = os.path.realpath(config_store._state_root())
+    manager = _shared_claim_managers.get(root)
+    if manager is None:
+        manager = _shared_claim_managers[root] = issue_claims.ClaimManager(root)
+    return manager
+
+
 def _claim_issues(issue_ids):
-    """Claim every identity or none, returning the conflicting identities on failure."""
+    """Claim every identity or none, returning the conflicting identities on failure.
+
+    Busy (this process or another holds a key) returns (False, busy). A lock
+    error is NOT busy: it raises, after rolling back, so callers fail closed.
+    """
     keys = {_issue_claim_key(issue_id) for issue_id in issue_ids}
     with _inflight_lock:
         busy = sorted(keys & _inflight_issues)
         if busy:
             return False, busy
+        manager = _shared_claim_manager()
+        for key in keys:
+            # A handle with no in-process claim is a leftover (the set is this
+            # process's authority); free its flock before claiming again.
+            stale = _shared_claim_handles.pop(key, None)
+            if stale is not None:
+                stale.close()
+        taken = {}
+        try:
+            for key in sorted(keys):
+                handle, held = manager.acquire([key])
+                if handle is None:
+                    for done in taken.values():
+                        done.close()
+                    return False, sorted(held)
+                taken[key] = handle
+        except BaseException:
+            for done in taken.values():
+                try:
+                    done.close()
+                except OSError:
+                    pass  # the manager is already fatal; the original error wins
+            raise
+        _shared_claim_handles.update(taken)
         _inflight_issues.update(keys)
         return True, []
 
@@ -7092,10 +7143,18 @@ def _claim_issue(issue_id):
 
 
 def _release_issues(issue_ids):
-    """Release one owned batch atomically, including duplicate identity aliases."""
+    """Release one owned batch atomically, including duplicate identity aliases.
+
+    A failed shared release is raised and keeps that key claimed (fail closed).
+    """
     keys = {_issue_claim_key(issue_id) for issue_id in issue_ids}
     with _inflight_lock:
-        _inflight_issues.difference_update(keys)
+        for key in sorted(keys):
+            handle = _shared_claim_handles.get(key)
+            if handle is not None:
+                handle.close()  # raises ClaimFatalError; the key then stays claimed
+                del _shared_claim_handles[key]
+            _inflight_issues.discard(key)
 
 
 def _release_issue(issue_id):
@@ -7103,11 +7162,48 @@ def _release_issue(issue_id):
     _release_issues([issue_id])
 
 
-def _push_fix_with_evidence(repo_git, refspec, publication, *, branch, commit_type, force=False):
-    """Capture the exact pre-push HEAD and retain only an acknowledged publication."""
+class PublicationUncertain(RuntimeError):
+    """A push or PR may have reached GitHub but this run cannot prove it: stop and keep the marker.
+
+    park is True when the run should move its own still-owned record to awaiting_human (the
+    store was fine, only GitHub's answer is unknown); it is False when a store write failed or
+    ownership changed, so nothing more is written.
+    """
+
+    def __init__(self, message, *, park=False):
+        """Keep the full human-facing message and whether one park write is allowed."""
+        self.park = park
+        super().__init__(message)
+
+
+class _PhaseConflict(RuntimeError):
+    """The marker is not this run's expected phase, or another status owns the record."""
+
+
+def _push_fix_with_evidence(repo_git, refspec, publication, *, branch, commit_type, force=False,
+                            issue_id, run_id):
+    """Write the push intent, push once, then record the acknowledged phase.
+
+    The intent is durable before the push (refused with IssueStopped otherwise, and nothing is
+    pushed). Any push exception leaves the intent: the remote may have accepted the push, so
+    nothing is retried. Only an acknowledged push that also reached phase 'pushed' fills
+    publication, the confirmed-publication record.
+    """
     commit_hash = repo_git.head.commit.hexsha
-    push_or_raise(repo_git.remotes.origin, refspec, force=force)
-    publication.update(commit=commit_hash, branch=branch, commit_type=commit_type)
+    op = _record_push_intent(issue_id, run_id, branch=branch, commit=commit_hash, refspec=refspec,
+                             force=force, commit_type=commit_type)
+    try:
+        push_or_raise(repo_git.remotes.origin, refspec, force=force)
+    except Exception as e:  # noqa: BLE001 - any failure may still mean the remote accepted it
+        logger.error(f"{issue_id}: push of {branch} at {commit_hash} raised {type(e).__name__}; intent kept")
+        raise PublicationUncertain(
+            f"Push of {branch} (refspec {refspec}) at {commit_hash} raised {type(e).__name__}; the remote may "
+            "have accepted it. The push marker (phase push_intent) is kept; nothing was retried, rebased, "
+            "opened or announced. Human reconciliation needed: check GitHub, then reconcile this record "
+            "manually.", park=True) from None
+    _advance_publication_phase(issue_id, run_id, op, "push_intent", "pushed", {},
+                               f"Push of {branch} at {commit_hash} was acknowledged")
+    publication.update(commit=commit_hash, branch=branch, commit_type=commit_type, op=op)
 
 
 def _fix_publication_outcome(publication):
@@ -7119,24 +7215,269 @@ def _fix_publication_outcome(publication):
     return outcome
 
 
-def _record_fix_publication(issue_id, publication, context, was_reopened, error=None):
-    """Commit a known published phase without reading lazy external metadata."""
-    record = {
-        **context, **publication, "status": "pending_verification",
-        "timestamp": datetime.now().isoformat(),
-    }
+# Durable marker of a push or PR. Intent is written BEFORE a push (phase push_intent) and advances by
+# compare-and-set: push_intent -> pushed -> (pr_intent -> pr_opened). It is removed only by the run
+# that wrote it, in the same transaction as that run's final record. It is never replaced, retried or
+# acknowledged automatically: a recorded, unreconciled marker fails closed for a person. The shared-store
+# transaction fences other local processes, and the atomic write is durable on the supported local filesystem.
+PUBLICATION_EVIDENCE = "publication_evidence"
+
+
+def unreconciled_publication(issue_id):
+    """Return (present, evidence) for issue_id's stopped-publication marker.
+
+    Presence is the KEY, never the value's truthiness: {}, None, False or a string still mean a
+    marker was recorded, so (True, value) is returned and callers must refuse. Only an absent key
+    gives (False, None). Reads fresh authoritative history, never the degraded snapshot. A store
+    failure raises ProcessedStoreError, so callers fail closed rather than treating it as "no evidence".
+    """
+    found = {"present": False, "evidence": None}
+
+    def read(current):
+        """Read the evidence without writing anything."""
+        rec = current.get(issue_id)
+        if isinstance(rec, dict) and PUBLICATION_EVIDENCE in rec:
+            found["present"], found["evidence"] = True, rec[PUBLICATION_EVIDENCE]
+    update_processed(read)
+    return found["present"], found["evidence"]
+
+
+class PublicationBlocked(RuntimeError):
+    """An operator mutation was refused: a record it would change holds unreconciled publication evidence."""
+
+    def __init__(self, issue_ids):
+        """Keep the sorted identities so the caller reports exactly what was refused."""
+        self.issue_ids = sorted(issue_ids)
+        super().__init__("unreconciled publication evidence on: " + ", ".join(self.issue_ids))
+
+
+def guard_publication_evidence(current, issue_ids):
+    """Raise PublicationBlocked when any listed record holds publication evidence.
+
+    Call this inside an update_processed mutator: raising aborts the transaction before any
+    write, so a refused single or bulk change removes nothing.
+    """
+    blocked = [issue_id for issue_id in issue_ids
+               if isinstance(current.get(issue_id), dict) and PUBLICATION_EVIDENCE in current[issue_id]]
+    if blocked:
+        raise PublicationBlocked(blocked)
+
+
+def _publication_refusal(evidence):
+    """The explicit refusal for a recorded, unreconciled publication, naming its branch, commit and phase."""
+    if not isinstance(evidence, dict) or not evidence:
+        return ("Refused: a publication marker is recorded but its contents are unreadable or empty "
+                f"({type(evidence).__name__}), so whether anything was pushed is uncertain, and the record "
+                "is not reconciled. Check GitHub, then reconcile the record manually; automatic retries "
+                "and reopen are refused until then.")
+    phase = evidence.get("phase")
+    where = f"{evidence.get('commit_type')} {evidence.get('branch')} at {evidence.get('commit')}"
+    if phase in ("push_intent", "pr_intent"):
+        what = f"A push or PR for {where} was started (phase {phase}) and its outcome is unknown"
+    else:
+        what = f"{where} was published (phase {phase})"
+    return (f"Refused: {what}, and the record is not reconciled. Check GitHub, then reconcile the record "
+            "manually; automatic retries and reopen are refused until then.")
+
+
+def _publication_fields(publication):
+    """Copy the exact acknowledged facts: branch, commit, commit type and PR, when known."""
+    return {k: publication[k] for k in ("branch", "commit", "commit_type", "pr_url") if publication.get(k)}
+
+
+def _record_push_intent(issue_id, run_id, *, branch, commit, refspec, force, commit_type,
+                        owned=("processing",), create_status=None):
+    """Write the push intent marker before a push; return its operation id.
+
+    Under the issue claim, in one transaction: the record must exist, be owned (processing) and
+    hold no marker at all. A marker is never replaced by another run. Every other field, hold and
+    receipt journal is kept. The marker is intent only, never a confirmed publication. ``owned``
+    lists the statuses this caller owns (features: feature_building); ``create_status`` lets a
+    caller with no record yet start one, never replacing an existing record. Raises
+    IssueStopped, so nothing is pushed, when the intent cannot be recorded. The write
+    uses the cross-process shared-store transaction and durable atomic replacement.
+    """
+    op = uuid.uuid4().hex
+    marker = {"run": run_id, "op": op, "phase": "push_intent", "branch": branch, "commit": commit,
+              "refspec": refspec, "force": bool(force), "commit_type": commit_type,
+              "recorded_at": datetime.now().isoformat()}
+    skipped = f"Push of {branch} at {commit} not attempted: "
+
+    def write(current):
+        """Refuse unless the record is owned and marker-free; otherwise add only the marker."""
+        rec = current.get(issue_id)
+        if rec is None and create_status:
+            rec = {"status": create_status}
+        if not isinstance(rec, dict) or rec.get("status") not in owned:
+            raise IssueStopped(skipped + "this run does not own a processing record "
+                               f"(status {(rec or {}).get('status')!r}); nothing was pushed")
+        if PUBLICATION_EVIDENCE in rec:
+            raise IssueStopped(skipped + "a publication marker already exists; "
+                               "it is kept and nothing was pushed")
+        current[issue_id] = {**rec, PUBLICATION_EVIDENCE: marker}
+    try:
+        update_processed(write)
+    except ProcessedStoreError as e:
+        raise IssueStopped(skipped + f"history could not record the push intent ({e}); "
+                           "nothing was pushed") from e
+    return op
+
+
+def _advance_publication_phase(issue_id, run_id, op, expected, new, fields, what, owned=("processing",)):
+    """Compare-and-set this run's marker from the expected phase to the new one, merging fields.
+
+    Needs the exact run, operation and phase, and a still-owned (processing) record. Any other
+    state, or a store error, raises PublicationUncertain with the marker left as it was; nothing
+    here retries the write. what states the fact that was already established.
+    """
+    def advance(current):
+        """Change only the marker's phase and fields; every other record field stays."""
+        rec = dict(current.get(issue_id) or {})
+        marker = rec.get(PUBLICATION_EVIDENCE) or {}
+        if (marker.get("run"), marker.get("op"), marker.get("phase")) != (run_id, op, expected):
+            raise _PhaseConflict(f"the marker is not this run's {expected} marker")
+        if rec.get("status") not in owned:
+            raise _PhaseConflict(f"a concurrent hold owns this issue (status {rec.get('status')!r})")
+        rec[PUBLICATION_EVIDENCE] = {**marker, **fields, "phase": new, "recorded_at": datetime.now().isoformat()}
+        current[issue_id] = rec
+    tail = (f"the marker stays at phase {expected}; nothing was retried or announced. "
+            "Human reconciliation needed: check GitHub, then reconcile this record manually.")
+    try:
+        update_processed(advance)
+    except _PhaseConflict as conflict:
+        raise PublicationUncertain(f"{what}; outcome uncertain: {conflict}; {tail}") from None
+    except ProcessedStoreError as e:
+        raise PublicationUncertain(f"{what}; History persistence failed: {e}; {tail}") from e
+
+
+def _publication_reason(publication, stop):
+    """Operator-facing reason for a parked publication, naming the exact branch and commit."""
+    return (f"Published {_fix_publication_outcome(publication)}; stopped: {stop}. "
+            "Automatic retries are refused; check GitHub and reconcile this record manually.")
+
+
+def _park_after_publication(issue_id, run_id, reason):
+    """Park a published record for a person after a stop, without retrying or re-pushing.
+
+    A status this run still owns (processing) becomes awaiting_human with the reason. A
+    concurrent hold keeps its own status and reason. The evidence is never removed here.
+    """
+    def park(current):
+        """Change only this run's own unfinished record."""
+        rec = dict(current.get(issue_id) or {})
+        if (rec.get(PUBLICATION_EVIDENCE) or {}).get("run") != run_id:
+            return
+        if rec.get("status") in (None, "processing"):
+            rec.update(status="awaiting_human", reason=reason, timestamp=datetime.now().isoformat())
+            rec.pop("_processing_unfinished", None)
+        current[issue_id] = rec
+    update_processed(park)
+
+
+def _record_fix_publication(issue_id, run_id, publication, context, was_reopened):
+    """Record the final publication by merging, and retire this run's evidence only when it owns the record.
+
+    Returns False when a concurrent status (a hold, review or spend-gate wait) now owns the
+    record: that status and reason are kept, and the evidence stays for reconciliation.
+    """
+    record = {**context, **_publication_fields(publication), "status": "pending_verification",
+              "timestamp": datetime.now().isoformat()}
     if publication["commit_type"] != "Published branch (PR unconfirmed)":
         record["fixed_at"] = datetime.now().isoformat(timespec="seconds")
-    if error:
-        record["error"] = error
+    owned = {}
+    # Direct and shared-branch publications finalize from 'pushed'; a PR publication from 'pr_opened'.
+    expected_phase = "pr_opened" if publication.get("pr_url") else "pushed"
 
-    # Do not replace a newer operator-reopened flag with the pre-push snapshot.
-    def fixed(current):
-        """Replace the outcome while retaining a fresh operator-reopened flag."""
-        prior = current.get(issue_id) or {}
-        current[issue_id] = {**record, "reopened": prior.get("reopened", was_reopened)}
+    def finalize(current):
+        """Replace only this run's own unfinished record; anything else is left untouched."""
+        rec = dict(current.get(issue_id) or {})
+        marker = rec.get(PUBLICATION_EVIDENCE) or {}
+        if ((marker.get("run"), marker.get("op"), marker.get("phase"))
+                == (run_id, publication.get("op"), expected_phase)
+                and rec.get("status") in (None, "processing")):
+            rec.pop(PUBLICATION_EVIDENCE, None)
+            rec.pop("_processing_unfinished", None)
+            rec.update(record)
+            rec["reopened"] = rec.get("reopened", was_reopened)
+            current[issue_id] = rec
+            owned["yes"] = True
+        else:
+            owned["yes"] = False
+    update_processed(finalize)
+    return owned["yes"]
 
-    update_processed(fixed)
+
+def _ensure_finalized_record_intact(issue_id, commit):
+    """Stop before a final notice unless history still holds this exact finalized commit, unheld.
+
+    Read-only: nothing is written or restored on a stop. The check is point-in-time.
+    """
+    seen = {}
+
+    def read(current):
+        """Capture the record fields that prove the finalization is intact."""
+        rec = current.get(issue_id) or {}
+        seen["ok"] = (rec.get("status") == "pending_verification" and rec.get("commit") == commit
+                      and PUBLICATION_EVIDENCE not in rec)
+        seen["status"] = rec.get("status")
+    update_processed(read)
+    if not seen["ok"]:
+        raise IssueStopped(f"the record is no longer this finalized fix (status {seen['status']!r}); "
+                           "the final notice is withheld and the record is left as it is")
+
+
+def _record_owned_by_run(issue_id, run_id):
+    """Read, without writing, whether this run still owns the record. Returns (owned, status, reason)."""
+    seen = {}
+
+    def read(current):
+        """Capture ownership from fresh authority; a read never changes history."""
+        rec = current.get(issue_id) or {}
+        seen["state"] = (rec.get("status"), rec.get("reason"),
+                         (rec.get(PUBLICATION_EVIDENCE) or {}).get("run") == run_id)
+    update_processed(read)
+    status, reason, ours = seen["state"]
+    return ours and status in (None, "processing"), status, reason
+
+
+def _ensure_run_owns_record(issue_id, run_id, step):
+    """Stop before a GitHub step unless this run still owns the record. Writes nothing on a stop."""
+    owned, status, _reason = _record_owned_by_run(issue_id, run_id)
+    if not owned:
+        raise IssueStopped(f"a concurrent hold owns this issue (status {status!r}) before {step}; "
+                           "nothing further is published and the hold and publication evidence are kept")
+
+
+def _record_completion_failure(issue_id, run_id, publication, error):
+    """Keep an uncertain completion failure after a publication, never retiring its evidence.
+
+    A record already finalized to this commit only gains the error. A record this run still
+    owns (its PR unconfirmed or its completion unfinished) is parked in awaiting_human with the
+    exact branch, commit and PR, and its evidence stays. A concurrent hold keeps its own status
+    and reason. Returns 'final', 'parked' or 'kept'.
+    """
+    reason = (f"Published {_fix_publication_outcome(publication)}; completion failed: {error}. "
+              "Automatic retries are refused; check GitHub and reconcile this record manually.")
+    outcome = {}
+
+    def mark(current):
+        """Change only the record this run published; anything else is left untouched."""
+        rec = dict(current.get(issue_id) or {})
+        if (rec.get("status") == "pending_verification" and rec.get("commit") == publication.get("commit")
+                and PUBLICATION_EVIDENCE not in rec):
+            rec["error"] = error
+            outcome["mode"] = "final"
+        elif ((rec.get(PUBLICATION_EVIDENCE) or {}).get("run") == run_id
+              and rec.get("status") in (None, "processing")):
+            rec.update(status="awaiting_human", reason=reason, timestamp=datetime.now().isoformat())
+            rec.pop("_processing_unfinished", None)
+            outcome["mode"] = "parked"
+        else:
+            outcome["mode"] = "kept"
+            return
+        current[issue_id] = rec
+    update_processed(mark)
+    return outcome["mode"]
 
 
 def _report_fix_publication(repo_obj, issue, issue_id, commit_type, detail_msg,
@@ -7205,20 +7546,103 @@ def _notify_human_hold(repo_obj, issue, issue_id):
         logger.warning("%s: could not post human-hold comment (%s)", issue_id, type(e).__name__)
 
 
-def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_cloud_attempts=False):
-    """Core logic to fix a single issue. Used by poller and manual triggers."""
+class IssueStopped(RuntimeError):
+    """GitHub shows the issue closed, or its state cannot be verified: stop before more work."""
+
+
+def read_github_issue_state(repo_name, issue_num, token):
+    """Read an issue's authoritative state from GitHub.
+
+    Returns (gh, repo_obj, issue, state) with state exactly 'open' or 'closed'.
+    Raises IssueStopped for any lookup failure (404/410, permission, timeout, ...)
+    or any other state value. A failed lookup is never treated as closed.
+    """
+    gh = Github(token)
+    try:
+        repo_obj = gh.get_repo(repo_name)
+        issue = repo_obj.get_issue(int(issue_num))
+        state = issue.state
+    except GithubException as ge:
+        raise IssueStopped(f"GitHub issue lookup failed (HTTP {ge.status}); not verified closed, history kept") from None
+    except Exception as e:  # noqa: BLE001 - any lookup failure is unverified, never closed
+        raise IssueStopped(f"GitHub issue lookup failed ({type(e).__name__}); not verified closed, history kept") from None
+    if state not in ("open", "closed"):
+        raise IssueStopped("GitHub reported an unrecognised issue state; history kept")
+    return gh, repo_obj, issue, state
+
+
+def note_issue_state(issue_id, state):
+    """Annotate an EXISTING record with a verified closed observation, or clear the marker when open.
+
+    Only the github_issue_state / github_checked_at keys change; status, receipts and
+    history are never touched, and no record is created. A missing record or an absent
+    marker causes no write. A store failure is logged and re-raised as
+    ProcessedStoreError: it is never reported as success.
+    """
+    def mark(current):
+        """Set or clear the closed marker on the existing record only."""
+        rec = current.get(issue_id)
+        if rec is None:
+            return
+        # A verified open clears only the closed marker: github_checked_at drives the sync
+        # worker's fair rotation and github_attempted_at belongs to it, so both are kept.
+        if state == "closed":
+            rec.update(github_issue_state="closed", github_checked_at=datetime.now().isoformat())
+        else:
+            rec.pop("github_issue_state", None)
+    try:
+        update_processed(mark)
+    except ProcessedStoreError as e:
+        logger.error(f"{issue_id}: could not record GitHub issue state ({e})")
+        raise
+
+
+def ensure_issue_open(repo_name, issue_num, issue_id, token, step):
+    """Revalidate an issue on GitHub before a new step; raise IssueStopped unless verified open.
+
+    Returns (gh, repo_obj, issue) when GitHub reports open. A verified closed issue is
+    annotated on its existing record and raises IssueStopped. Lookup failures raise
+    IssueStopped without touching history. Like every GitHub read, this is a check,
+    not a lock: work already dispatched before a closure may still finish.
+    """
+    gh, repo_obj, issue, state = read_github_issue_state(repo_name, issue_num, token)
+    if state == "closed":
+        try:
+            note_issue_state(issue_id, "closed")
+        except ProcessedStoreError as e:
+            # Still a stop, but the failed marker write is reported, never a success.
+            raise IssueStopped(f"Issue was closed on GitHub before {step}; its closed marker could not be saved ({e}); stopped with no new work") from e
+        raise IssueStopped(f"Issue was closed on GitHub before {step}; stopped with no new work")
+    return gh, repo_obj, issue
+
+
+def _open_for_writes(repo_name, issue_num, issue_id, token, step):
+    """Return True while GitHub still reports open; False (logged) on a stop, for notice-only writes."""
+    try:
+        ensure_issue_open(repo_name, issue_num, issue_id, token, step)
+        return True
+    except IssueStopped as stop:
+        logger.warning("%s: skipped %s: %s", issue_id, step, stop)
+        return False
+
+
+def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_cloud_attempts=False,
+                         claim_held=False):
+    """Core logic to fix a single issue. Used by poller and manual triggers.
+
+    claim_held=True is for the feature->fix handoff: the caller already holds this issue's
+    claim for its whole lifetime, so it is neither taken nor released here (no release/
+    reacquire gap). Without a live in-process claim the run is refused.
+    """
     global state
     from repo_tools import LocalFixRollbackError
     # Claim the issue so no other worker processes it at the same time.
     import local_requests
     issue_id = local_requests.ReceiptScope(f"{repo_name}:{issue_num}")
-    if not _claim_issue(issue_id):
-        logger.info(f"{issue_id}: already being processed by another worker — skipping duplicate.")
-        return False, "Already being processed"
-    publication, publication_context = {}, {}
-    pending_review_fix = None
-    publication_counted = False
-    # Load settings; a GitHub token is required.
+    # One id per run: only this run may retire the publication evidence it writes.
+    run_id = uuid.uuid4().hex
+    # Admission runs before any claim: settings, then GitHub's authoritative state.
+    # A closed or unverifiable issue never takes a claim, so no claim is released here.
     try:
         config = load_config()
         token = config.get("GITHUB_TOKEN") or os.getenv("GITHUB_TOKEN")
@@ -7228,18 +7652,59 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
         if llm_preference == "claude" and _find_claude_cli_slot(config) is None:
             logger.error("Claude CLI fix requested but no claude_cli provider is configured.")
             return False, "Claude CLI is not configured in the LLM Vault."
+        # A recorded, unreconciled publication refuses any new run before GitHub, analysis or push.
+        present, evidence = unreconciled_publication(issue_id)
+        if present:
+            logger.error(f"{issue_id}: refused; an unreconciled publication is recorded: {evidence}")
+            return False, _publication_refusal(evidence)
+        _, _, _, observed = read_github_issue_state(repo_name, issue_num, token)
+        if observed == "closed":
+            note_issue_state(issue_id, "closed")
+            logger.info(f"{issue_id}: closed on GitHub; not claimed.")
+            return False, "Issue is closed on GitHub; not claimed"
+        # Verified open: clear any stale closed marker (writes only when one exists).
+        note_issue_state(issue_id, "open")
+    except IssueStopped as stop:
+        logger.warning(f"{issue_id}: not claimed: {stop}")
+        return False, str(stop)
+    except ProcessedStoreError as e:
+        logger.error(f"{issue_id}: not claimed; history could not be updated: {e}")
+        return False, f"History persistence failed before claim: {e}"
+    except Exception as e:  # noqa: BLE001 - reported, never silently dropped
+        logger.error(f"{issue_id}: admission failed before any claim ({type(e).__name__})")
+        return False, f"Admission failed before any claim: {type(e).__name__}"
 
-        # Fetch the issue; if it was deleted or not found, drop it from history.
-        gh_current = Github(token)
+    if claim_held:
+        with _inflight_lock:
+            held = _issue_claim_key(issue_id) in _inflight_issues
+        if not held:
+            logger.error(f"{issue_id}: handoff refused; the caller does not hold the issue claim.")
+            return False, "Handoff refused: issue claim not held"
+    else:
         try:
-            repo_obj = gh_current.get_repo(repo_name)
-            issue = repo_obj.get_issue(int(issue_num))
-        except GithubException as ge:
-            if ge.status == 410 or ge.status == 404:
-                logger.warning(f"Issue {repo_name}:{issue_num} was deleted or not found. Removing from history.")
-                update_processed(lambda current: current.pop(issue_id, None))
-                return False, "Issue deleted"
-            raise ge
+            claimed = _claim_issue(issue_id)
+        except OSError as e:  # a lock error is not "busy": fail closed, no work
+            logger.error(f"{issue_id}: not claimed; claim store failed ({type(e).__name__}): {e}")
+            return False, f"Claim store unavailable: {e}"
+        if not claimed:
+            logger.info(f"{issue_id}: already being processed by another worker — skipping duplicate.")
+            return False, "Already being processed"
+    publication, publication_context = {}, {}
+    pending_review_fix = None
+    publication_counted = False
+    try:
+        # Fresh authoritative recheck under the claim, before any GitHub or receipt access: admission
+        # ran before the claim, so another worker may have finished and left a marker since.
+        try:
+            present, evidence = unreconciled_publication(issue_id)
+        except ProcessedStoreError as e:
+            logger.error(f"{issue_id}: refused; publication marker could not be read after the claim: {e}")
+            return False, f"History persistence failed before any work: {e}"
+        if present:
+            logger.error(f"{issue_id}: refused after claim; an unreconciled publication is recorded: {evidence}")
+            return False, _publication_refusal(evidence)
+        # Recheck after the claim: a closure between the first read and the claim stops here.
+        gh_current, repo_obj, issue = ensure_issue_open(repo_name, issue_num, issue_id, token, "claiming")
 
         # --- Resume from awaiting_review ---
         processed = load_processed()
@@ -7323,6 +7788,8 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
             logger.info(f"Resuming review for {issue_id} after 1 hour timeout.")
             # We will use the saved fixes later in the loop.
 
+        # Re-read GitHub immediately before analysis (inference) starts.
+        ensure_issue_open(repo_name, issue_num, issue_id, token, "analysis")
         # Surface the issue in the Status table AS SOON AS work starts, so a long CPU
         # fix isn't invisible there (it's otherwise only an Active Task until it reaches
         # a terminal status). Terminal handlers + the exception path overwrite this.
@@ -7346,6 +7813,8 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
         # Show the task as active and check whether the issue is actionable.
         update_task_state(task_id=issue_id, task_name=f"Triaging {issue_id}", action="start", stage="triage")
         actionable, request_msg = analyze_issue(issue)
+        # Re-read GitHub after inference, before any comment, label or triage write.
+        ensure_issue_open(repo_name, issue_num, issue_id, token, "triage comment")
 
         # Not actionable: ask the reporter for what is missing, record it, and stop.
         if not actionable and _SENTINEL_ESCALATION in (issue.body or ""):
@@ -7579,6 +8048,8 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                                 repo_git, issue.body or "", config, issue_id,
                                 landed_context=_landed_fix_context(repo_git, _landed))
                             if _resolved_gate(_v, config):
+                                # Re-read GitHub before closing the issue as already fixed.
+                                ensure_issue_open(repo_name, issue_num, issue_id, token, "closing as already fixed")
                                 return _resolve_as_already_fixed(
                                     issue, issue_id, repo_name, issue_num, _v, 0,
                                     state, how="before any attempt, from git history")
@@ -7587,7 +8058,7 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                                 "%s: the referenced commit's changes are NO LONGER "
                                 "in the tree — treating this as a genuine regression "
                                 "and fixing it.", issue_id)
-                except (llm_client.LmPoolDeferred, llm_client.LmPoolDispatchUnknown):
+                except (llm_client.LmPoolDeferred, llm_client.LmPoolDispatchUnknown, IssueStopped):
                     # Hold the run for the outer handler instead of starting fix attempts.
                     raise
                 except Exception as _pe:  # noqa: BLE001 - never block a real fix
@@ -7602,10 +8073,12 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                     _precheck_verdict = _already_resolved_verdict(
                         repo_git, issue.body or "", config, issue_id)
                     if _resolved_gate(_precheck_verdict, config):
+                        # Re-read GitHub before closing the issue as already fixed.
+                        ensure_issue_open(repo_name, issue_num, issue_id, token, "closing as already fixed")
                         return _resolve_as_already_fixed(
                             issue, issue_id, repo_name, issue_num, _precheck_verdict, 0,
                             state, how="pre-fix check confirmed already resolved")
-                except (llm_client.LmPoolDeferred, llm_client.LmPoolDispatchUnknown):
+                except (llm_client.LmPoolDeferred, llm_client.LmPoolDispatchUnknown, IssueStopped):
                     raise
                 except Exception as _pp:  # noqa: BLE001 - never block a real fix
                     logger.debug("pre-fix already-resolved check skipped for %s: %s", issue_id, _pp)
@@ -7633,6 +8106,8 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                     if not progress.can_continue(config, cloud_attempts, max_attempts):
                         break
                 rotation_pending = False
+                # Re-read GitHub before each new fix attempt; a closure stops here with no new work.
+                ensure_issue_open(repo_name, issue_num, issue_id, token, "starting fix attempt %d" % (attempt + 1))
                 attempt += 1
                 failure_before = last_failure
                 attempt_receipts = []
@@ -7711,6 +8186,7 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                         _reason = parse_feedback.get("last_reason") or "invalid_json"
                         _misses = parse_feedback.get("last_failures") or []
                         if _reason == "no_change_needed":
+                            ensure_issue_open(repo_name, issue_num, issue_id, token, "no-change comment")
                             return _stop_no_code_change(issue, issue_id, parse_feedback["no_change"], repo_git)
                         if _reason == "partial_edit_rejected":
                             failure_msg = (
@@ -7835,6 +8311,8 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                             review_verdict = "Approve"
                         else:
                             # Show the review step and run the panel.
+                            # Re-read GitHub before the paid review starts.
+                            ensure_issue_open(repo_name, issue_num, issue_id, token, "review")
                             update_task_state(task_id=issue_id, task_name=f"Reviewing {issue_id}", action="start", stage="review")
                             pending_review_fix = {"confidence": confidence, "fixes": fixes,
                                                   "builder_key": list(built_key) if built_key else None}
@@ -7921,6 +8399,8 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                             # it is worked separately instead of dying in the critique.
                             # Non-blocking by contract: failures are logged, never raised.
                             if review_verdict == "Approve":
+                                # Re-read GitHub before follow-up issues are filed; the push follows review.
+                                ensure_issue_open(repo_name, issue_num, issue_id, token, "filing review follow-ups")
                                 _file_review_followups(gh_current, repo_name, repo_obj,
                                                        issue, issue_id, critique)
 
@@ -8094,6 +8574,8 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                                     else "no configured model meets this fix's requirements")
                     logger.warning(f"{issue_id}: holding for human review instead of a silent "
                                    f"safety-floor fallback ({_classification}).")
+                    # Re-read GitHub before the human-review comment and label.
+                    ensure_issue_open(repo_name, issue_num, issue_id, token, "human-review comment")
                     try:
                         if _underspecified:
                             issue.create_comment(
@@ -8131,8 +8613,8 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                     update_task_state(task_id=issue_id, action="end")
                     return False, f"Held for human review ({_hold_reason})"
                 # Other errors: stop if no LLM providers exist at all.
-                except (ProcessedStoreError, FixCheckoutResetError, LocalFixRollbackError):
-                    # A storage or checkout failure cannot be repaired by another LLM attempt.
+                except (ProcessedStoreError, FixCheckoutResetError, LocalFixRollbackError, IssueStopped):
+                    # A storage or checkout failure, or a GitHub stop, cannot be repaired by another LLM attempt.
                     raise
                 except (llm_client.LmPoolDeferred, llm_client.LmPoolDispatchUnknown):
                     # Known capacity waits and uncertain dispatches stop the run; plain
@@ -8223,6 +8705,8 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                     _verdict = _already_resolved_verdict(
                         repo_git, issue.body or "", config, issue_id)
                     if _resolved_gate(_verdict, config):
+                        # Re-read GitHub before closing the issue as already resolved.
+                        ensure_issue_open(repo_name, issue_num, issue_id, token, "closing as already resolved")
                         return _resolve_as_already_fixed(
                             issue, issue_id, repo_name, issue_num, _verdict,
                             max_attempts, state, how="after %d attempt(s)" % max_attempts)
@@ -8241,6 +8725,8 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                     failure_reason += f" | detail: {error_context}"
 
                 # Tell the reporter the fix failed.
+                # Re-read GitHub before the failure comment.
+                ensure_issue_open(repo_name, issue_num, issue_id, token, "failure comment")
                 try:
                     issue.create_comment(f"🤖 **AppBuilder Failure**\n\nI attempted to fix this issue {max_attempts} times, but I could not find a solution that passed verification.\n\n**Final Error:** `{failure_reason}`")
                 except Exception as ce:
@@ -8278,6 +8764,8 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
 
             # Triage-only mode: discard the generated changes, post a comment, defer fix.
             if _is_triage_only():
+                # Re-read GitHub before the triage comment and label.
+                ensure_issue_open(repo_name, issue_num, issue_id, token, "triage-only comment")
                 # Throw away the generated changes.
                 try:
                     repo_git.git.reset("--hard", "HEAD")
@@ -8404,41 +8892,20 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                 "original_body": issue.body, "opened_at": _opened_at(issue),
             }
 
-            # Push straight to the integration branch; on rejection, rebase and try once more.
+            # Push straight to the integration branch, exactly once. A failed push may still have been
+            # accepted by the remote, so there is no rebase, second push or PR fallback: the intent
+            # marker stays and a person reconciles it (see _push_fix_with_evidence).
             if can_direct_push and final_verdict == "Approve":
-                try:
-                    publication_context["decision_reason"] = "Trusted repo & approved"
-                    with _authenticated_remote(repo_git.remotes.origin, repo_obj.clone_url, token):
-                        _push_fix_with_evidence(
-                            repo_git, f"HEAD:{base_branch}", publication,
-                            branch=base_branch, commit_type="Direct Commit")
-                    can_actually_direct_push = True
-                    decision_reason = "Trusted repo & approved"
-                except Exception as pe:
-                    if publication:
-                        raise
-                    logger.warning(f"Direct push failed for {repo_name} ({pe}). Attempting rebase...")
-                    try:
-                        publication_context["decision_reason"] = "Trusted repo & approved (after rebase)"
-                        with _authenticated_remote(repo_git.remotes.origin, repo_obj.clone_url, token):
-                            repo_git.remotes.origin.pull(base_branch, rebase=True)
-                            _push_fix_with_evidence(
-                                repo_git, f"HEAD:{base_branch}", publication,
-                                branch=base_branch, commit_type="Direct Commit")
-                        can_actually_direct_push = True
-                        decision_reason = "Trusted repo & approved (after rebase)"
-                        logger.info(f"Push successful after rebase for {repo_name}")
-                    except Exception as re_err:
-                        if publication:
-                            raise
-                        logger.warning(f"Direct push failed even after rebase: {re_err}. Falling back to PR.")
-                        # A half-done rebase would make the PR fallback's checkout fail.
-                        try:
-                            repo_git.git.rebase("--abort")
-                        except Exception:  # noqa: BLE001 - no rebase in progress
-                            pass
-                        decision_reason = f"Direct push failed: {re_err}"
-                        can_actually_direct_push = False
+                # Re-read GitHub right before any publication push.
+                ensure_issue_open(repo_name, issue_num, issue_id, token, "publishing")
+                publication_context["decision_reason"] = "Trusted repo & approved"
+                with _authenticated_remote(repo_git.remotes.origin, repo_obj.clone_url, token):
+                    _push_fix_with_evidence(
+                        repo_git, f"HEAD:{base_branch}", publication,
+                        branch=base_branch, commit_type="Direct Commit",
+                        issue_id=issue_id, run_id=run_id)
+                can_actually_direct_push = True
+                decision_reason = "Trusted repo & approved"
 
             # Pushed: report it and get spokes to update.
             pr_url = None
@@ -8476,14 +8943,35 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                 base_branch, _ = integration_branch(config, repo_obj)
                 published_type = (f"Commit to {base_branch}" if target_branch == base_branch
                                   else "Published branch (PR unconfirmed)")
+                # Re-read GitHub right before the PR-branch push.
+                ensure_issue_open(repo_name, issue_num, issue_id, token, "publishing")
                 with _authenticated_remote(repo_git.remotes.origin, repo_obj.clone_url, token):
                     _push_fix_with_evidence(
                         repo_git, target_branch, publication, branch=target_branch,
-                        commit_type=published_type, force=force_ok)
-                # Reuse an open PR for this branch, or create one.
-
-                existing_pr = (None if target_branch == base_branch
-                               else find_existing_pull_request(repo_obj, target_branch, base_branch))
+                        commit_type=published_type, force=force_ok,
+                        issue_id=issue_id, run_id=run_id)
+                try:
+                    ensure_issue_open(repo_name, issue_num, issue_id, token, "opening the pull request")
+                except IssueStopped as stop:
+                    _park_after_publication(issue_id, run_id, _publication_reason(publication, stop))
+                    raise
+                # Reuse an open PR for this branch, or create one. Stop unless this run still owns the
+                # record; a concurrent hold is kept, not overwritten. Nothing here is atomic with GitHub.
+                _ensure_run_owns_record(issue_id, run_id, "the pull request lookup")
+                # The lookup is exact (head, base, commit, open, single). Any uncertainty parks the run with the
+                # pushed marker kept: no PR is created, no success is reported and nothing is retried.
+                try:
+                    existing_pr = (None if target_branch == base_branch
+                                   else find_exact_open_pull_request(
+                                       repo_obj, head_repo=repo_obj.full_name, head_ref=target_branch,
+                                       base_repo=repo_obj.full_name, base_ref=base_branch,
+                                       commit_sha=publication["commit"]))
+                except PublicationLookupError as e:
+                    raise PublicationUncertain(
+                        f"Pushed {target_branch} at {publication['commit']}, but the open PR lookup could not be "
+                        f"proven ({e}); the marker (phase pushed) is kept; no PR was created and nothing was "
+                        "retried. Human reconciliation needed: check GitHub, then reconcile this record manually.",
+                        park=True) from e
 
                 if target_branch == base_branch:
                     # Low-confidence fixes are pushed to the integration branch
@@ -8493,10 +8981,29 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                     pr = None
                 elif existing_pr:
                     pr = existing_pr
+                    # A read-only lookup found it: record its URL only from this run's pushed phase.
+                    _advance_publication_phase(
+                        issue_id, run_id, publication["op"], "pushed", "pr_opened",
+                        {"pr_url": pr.html_url, "commit_type": "Pull Request"},
+                        f"Pushed {target_branch} at {publication['commit']}; an existing PR was found")
                     publication.update(pr_url=pr.html_url, commit_type="Pull Request")
                     logger.info(f"Found existing open PR for {target_branch} -> {base_branch}: {publication['pr_url']}")
                 else:
-                    # Create the PR; on a 422 (it probably already exists), look it up again.
+                    # Fresh issue-open read after the lookup and before any intent or create. A closed or
+                    # unverifiable issue parks only this run (phase stays pushed) and creates nothing.
+                    try:
+                        ensure_issue_open(repo_name, issue_num, issue_id, token, "creating the pull request")
+                    except IssueStopped as stop:
+                        _park_after_publication(issue_id, run_id, _publication_reason(publication, stop))
+                        raise
+                    # Re-check just before creation; the check is point-in-time, not a lock.
+                    _ensure_run_owns_record(issue_id, run_id, "creating the pull request")
+                    # Intent first: any creation error (422 or timeout included) leaves it, with no
+                    # lookup afterwards and no second create, because the PR may already exist.
+                    _advance_publication_phase(
+                        issue_id, run_id, publication["op"], "pushed", "pr_intent",
+                        {"head": target_branch, "base": base_branch},
+                        f"Pushed {target_branch} at {publication['commit']}; about to create a PR")
                     try:
                         pr = repo_obj.create_pull(
                             title=f"AI Fix #{issue.number}",
@@ -8505,30 +9012,35 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                             head=target_branch,
                             base=base_branch
                         )
-                        publication.update(pr_url=pr.html_url, commit_type="Pull Request")
-                        logger.info(f"Created new PR for {target_branch} -> {base_branch}: {publication['pr_url']}")
-                    except GithubException as ge:
-                        if ge.status == 422:
-                            logger.warning(
-                                f"PR creation returned 422 (likely already exists for "
-                                f"{target_branch} -> {base_branch}). Re-checking for existing PR..."
-                            )
-                            time.sleep(2)
-                            existing_pr = find_existing_pull_request(repo_obj, target_branch, base_branch)
-                            if existing_pr:
-                                pr = existing_pr
-                                publication.update(pr_url=pr.html_url, commit_type="Pull Request")
-                                logger.info(
-                                    f"Found existing open PR after 422 error: {publication['pr_url']}"
-                                )
-                            else:
-                                logger.error(
-                                    f"Could not find existing PR after 422 error for "
-                                    f"{target_branch} -> {base_branch}. Re-raising."
-                                )
-                                raise ge
-                        else:
-                            raise ge
+                    except Exception as ce:  # noqa: BLE001 - the PR may or may not exist now
+                        logger.error(f"{issue_id}: PR creation raised {type(ce).__name__}; intent kept")
+                        raise PublicationUncertain(
+                            f"Pushed {target_branch} at {publication['commit']}, but PR creation raised "
+                            f"{type(ce).__name__}; a PR may or may not exist. The marker (phase pr_intent) is "
+                            "kept; no lookup, second create or retry was made. Human reconciliation needed: "
+                            "check GitHub, then reconcile this record manually.", park=True) from None
+                    # Verify the created PR is exactly this head, base and commit before its URL is read or recorded.
+                    # Any uncertainty keeps the pr_intent marker: no second create, no lookup, no success notice.
+                    try:
+                        pr = verify_publication_pull_request(
+                            pr, head_repo=repo_obj.full_name, head_ref=target_branch,
+                            base_repo=repo_obj.full_name, base_ref=base_branch,
+                            commit_sha=publication["commit"])
+                        created_url = pr.html_url
+                    except Exception as ve:  # noqa: BLE001 - the PR exists, but its identity is unproven
+                        detail = ve if isinstance(ve, PublicationLookupError) else type(ve).__name__
+                        logger.error(f"{issue_id}: created PR could not be verified ({detail}); intent kept")
+                        raise PublicationUncertain(
+                            f"Pushed {target_branch} at {publication['commit']}, but the created PR could not be "
+                            f"verified ({detail}); the marker (phase pr_intent) is kept; no second create, lookup or "
+                            "retry was made. Human reconciliation needed: check GitHub, then reconcile this record "
+                            "manually.", park=True) from ve
+                    _advance_publication_phase(
+                        issue_id, run_id, publication["op"], "pr_intent", "pr_opened",
+                        {"pr_url": created_url, "commit_type": "Pull Request"},
+                        f"Pushed {target_branch} at {publication['commit']}; PR created at {created_url}")
+                    publication.update(pr_url=created_url, commit_type="Pull Request")
+                    logger.info(f"Created new PR for {target_branch} -> {base_branch}: {publication['pr_url']}")
 
                 # Report the PR.
                 if pr is None:
@@ -8544,14 +9056,27 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                     detail_msg = f"The fix was verified and a Pull Request has been created on branch {target_branch}: {pr_url}"
 
 
-            # Persist the known phase before notifications, fan-out or issue closure.
-            _record_fix_publication(
-                issue_id, publication, publication_context, was_reopened)
+            # Each phase (pushed, pr_intent, pr_opened) was recorded where it happened; re-read GitHub
+            # before the final record and the publication notices.
+            try:
+                ensure_issue_open(repo_name, issue_num, issue_id, token, "publication notices")
+            except IssueStopped as stop:
+                _park_after_publication(issue_id, run_id, _publication_reason(publication, stop))
+                raise
+            # Merge the final record. A concurrent hold keeps its status, and the notices are withheld.
+            owned = _record_fix_publication(issue_id, run_id, publication, publication_context, was_reopened)
+            if not owned:
+                raise IssueStopped("a concurrent hold owns this issue; notices withheld and the evidence kept")
+            # Count only a successful, owned finalization, and only once.
             state["daily_fixes_count"] = state.get("daily_fixes_count", 0) + 1
             publication_counted = True
             if can_actually_direct_push:
                 _trigger_spoke_updates(config)
                 _wait_for_spokes_online(config, min_count=1, timeout=90)
+            # The wait can be long: re-read GitHub and history before any comment or close. A stop here
+            # keeps the finalized record and any other holder's state, and never re-writes anything.
+            ensure_issue_open(repo_name, issue_num, issue_id, token, "the final publication notice")
+            _ensure_finalized_record_intact(issue_id, publication["commit"])
 
             # Report the publication on the issue. A PR leaves the issue open until it merges.
             files_list = ", ".join(fixes.keys()) if fixes else "No files changed"
@@ -8595,9 +9120,37 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
             logger.warning("%s: local wait not saved because the issue record was removed", issue_id)
             return False, "Issue record removed while processing"
         if isinstance(e, llm_client.LmPoolDispatchUnknown) and not reconcilable:
-            _notify_human_hold(repo_obj, issue, issue_id)
+            if _open_for_writes(repo_name, issue_num, issue_id, token, "human-hold comment"):
+                _notify_human_hold(repo_obj, issue, issue_id)
         logger.warning("%s: %s", issue_id, e)
         return False, str(e)
+    except PublicationUncertain as uncertain:
+        # A push or PR outcome cannot be proven: keep the marker, claim nothing, retry nothing.
+        message = str(uncertain)
+        logger.error(f"{issue_id}: {message}")
+        if uncertain.park:
+            # One park attempt for this run's own record; a store failure is reported, never retried.
+            try:
+                _park_after_publication(issue_id, run_id, message)
+            except Exception as park_error:  # noqa: BLE001
+                logger.error(f"{issue_id}: could not park the uncertain publication ({type(park_error).__name__})")
+                message += "; History persistence failed: the record could not be parked"
+        try:
+            update_task_state(task_id=issue_id, action="end")
+        except Exception as cleanup_err:
+            logger.error(f"Failed to clean up task state for {issue_id}: {cleanup_err}")
+        return False, message
+    except IssueStopped as stop:
+        # GitHub stopped this run. End only this run's UI task; history and receipts stay as they are.
+        logger.warning(f"{issue_id}: stopped: {stop}")
+        try:
+            update_task_state(task_id=issue_id, action="end")
+        except Exception as cleanup_err:
+            logger.error(f"Failed to clean up task state for {issue_id}: {cleanup_err}")
+        # A branch or commit already pushed must never be reported as nothing published.
+        if publication:
+            return False, f"Published {_fix_publication_outcome(publication)}; stopped: {stop}"
+        return False, str(stop)
     except ProcessedStoreError as e:
         message = (f"Published {_fix_publication_outcome(publication)}; History persistence failed: {e}"
                    if publication else f"History persistence failed (external actions may have completed): {e}")
@@ -8636,10 +9189,9 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
             message = f"Published {_fix_publication_outcome(publication)}; completion failed: {_flat}"
             logger.error(f"{issue_id}: {message}")
             try:
-                _record_fix_publication(
-                    issue_id, publication, publication_context, was_reopened, error=_flat[:500])
-                # Completion can fail after this attempt was already recorded and counted.
-                if not publication_counted:
+                mode = _record_completion_failure(issue_id, run_id, publication, _flat[:500])
+                # Count only a finalized record not yet counted; never a parked or held one.
+                if mode == "final" and not publication_counted:
                     state["daily_fixes_count"] = state.get("daily_fixes_count", 0) + 1
             except Exception as store_error:
                 logger.error(f"Could not persist published outcome for {issue_id}: {store_error}")
@@ -8651,10 +9203,19 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
         # silently vanishes from the UI — which is exactly what happened to #103.
         try:
             error = str(e)[:500]
+            error_type = type(e).__name__
             stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
             def record_error(current):
                 """Patch current fields, not the snapshot held by the failed attempt."""
+                rec = current.get(issue_id, {})
+                if PUBLICATION_EVIDENCE in rec:
+                    # A push may have happened: never mark it failed or retryable; park a still-owned record.
+                    if rec.get("status") in (None, "processing"):
+                        current[issue_id] = {**current.get(issue_id, {}), "status": "awaiting_human", "timestamp": stamp,
+                                             "reason": f"Stopped after a publication marker was written ({error_type}); "
+                                                       "check GitHub and reconcile this record manually."}
+                    return
                 current[issue_id] = {
                     **current.get(issue_id, {}), "status": "failed",
                     "error": error, "timestamp": stamp,
@@ -8667,7 +9228,8 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
     finally:
         # Always release the claim — on success, failure, or exception — so a later
         # legitimate re-trigger (e.g. operator Reopen) isn't permanently blocked.
-        _release_issue(issue_id)
+        if not claim_held:
+            _release_issue(issue_id)
         # Reconcile the dashboard counters to the processed store after every run,
         # so any terminal-status change (closed/failed/resolved) is reflected exactly
         # once regardless of which path we took.

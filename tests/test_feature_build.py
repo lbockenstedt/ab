@@ -26,6 +26,8 @@ Regression guards this pins:
 import ast
 import contextlib
 import sys
+
+import pytest
 from types import SimpleNamespace
 
 from github import GithubException
@@ -41,15 +43,20 @@ def _load_ns():
 
     segs = []
     want_funcs = {
+        "_finalize_feature_built", "_park_feature_publication", "_blocked_message",
         "_build_prompt", "_materialize_skill", "_changed_files", "_docs_touched",
         "_non_doc_files", "_run_build_agent", "_mark_failed", "_mark_built",
         "_identity", "_flag_incomplete", "build_feature", "_build_feature", "_handoff_to_fix_pipeline",
         "_build_mode", "_syntax_errors", "_run_guardrails", "_agents_block",
         "reconcile_published_feature",
     }
+    want_classes = {"_HandoffRefused"}
     want_assigns = {"_FEATURE_DRIVE_MARKER", "_BUILD_JSON_SCHEMA", "_BUILD_SYSTEM", "_DOCS_NUDGE_TMPL",
-                    "_BUILD_SYSTEM_TOOLS", "_GUARDRAIL_FEEDBACK_TMPL", "_GATE_LABELS"}
+                    "_BUILD_SYSTEM_TOOLS", "_GUARDRAIL_FEEDBACK_TMPL", "_GATE_LABELS",
+                    "_FEATURE_OWNED", "_HANDOFF_FROM"}
     for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name in want_classes:
+            segs.append(ast.get_source_segment(src, node))
         if isinstance(node, ast.FunctionDef) and node.name in want_funcs:
             segs.append(ast.get_source_segment(src, node))
         if isinstance(node, ast.Assign):
@@ -171,7 +178,12 @@ def _load_ns():
         "integration_branch": real_branch_policy.integration_branch,
         "may_force_push": real_branch_policy.may_force_push,
         "call_llm": call_llm,
-        "process_single_issue": lambda repo, num: (_handoffs.append((repo, num)) or (True, "fix pipeline ran")),
+        "issue_admits_work": lambda repo_name, number, issue_id, cfg: (True, ""),  # open by default
+        "process_single_issue": lambda repo, num, claim_held=False: (
+            _handoffs.append((repo, num)) or (True, "fix pipeline ran")),
+        "uuid": __import__("uuid"),
+        "_is_classifier_error_record": lambda rec: False,
+        "find_exact_open_pull_request": lambda repo_obj, **kw: _pr_holder["existing"],
         "GithubException": GithubException,
         "git": real_git,  # patched per-test-case via _patch_clone(); real module otherwise
         "os": __import__("os"), "tempfile": __import__("tempfile"),
@@ -205,8 +217,25 @@ def _load_ns():
     ns["json"] = __import__("json")
     ns["re"] = __import__("re")
 
+    import main  # noqa: F401 -- production import order (circular with llm_client)
+    import fix_engine
+    import github_ops
+    ns.update(PublicationBlocked=fix_engine.PublicationBlocked,
+              guard_publication_evidence=fix_engine.guard_publication_evidence,
+              PublicationUncertain=fix_engine.PublicationUncertain, IssueStopped=fix_engine.IssueStopped,
+              PUBLICATION_EVIDENCE=fix_engine.PUBLICATION_EVIDENCE,
+              _PhaseConflict=fix_engine._PhaseConflict,
+              PublicationLookupError=github_ops.PublicationLookupError,
+              verify_publication_pull_request=github_ops.verify_publication_pull_request)
+    # The real write-ahead helpers, bound to this namespace's own history store.
+    for node in fe_tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name in ("_record_push_intent", "_advance_publication_phase"):
+            segs.append(ast.get_source_segment(fe_src, node))
     exec("\n\n".join(segs), ns)
     bind_history(ns)
+    # The real evidence check, run against this namespace's own (real-format) history store.
+    ns["check_publication_evidence"] = lambda issue_id: ns["update_processed"](
+        lambda current: fix_engine.guard_publication_evidence(current, [issue_id]))
     ns["_handoffs"] = _handoffs
     ns["_candidates_holder"] = _candidates_holder
     ns["_pr_holder"] = _pr_holder
@@ -308,6 +337,11 @@ class _FakeGhRepo:
         return name
     def create_pull(self, title, body, head, base):
         pr = _FakePR()
+        sha = getattr(self, "head_sha", "0123456789abcdef0123456789abcdef01234567")
+        side = SimpleNamespace(repo=SimpleNamespace(full_name=self.full_name), ref=head, sha=sha)
+        pr.head = side
+        pr.base = SimpleNamespace(repo=SimpleNamespace(full_name=self.full_name), ref=base)
+        pr.state = "open"
         self.created_prs.append({"title": title, "body": body, "head": head, "base": base})
         return pr
 
@@ -599,6 +633,113 @@ def main():
     ns["_candidates_holder"]["candidates"] = saved_candidates
     _reset_guard()
 
+    # ── closed / unverifiable issue: fresh GitHub check before each new step ──
+    def _gate_from(call_no, why):
+        """Fake issue_admits_work: open for calls before call_no, then (False, why)."""
+        calls = []
+        def gate(repo_name, number, issue_id, cfg):
+            calls.append(1)
+            return (True, "") if len(calls) < call_no else (False, why)
+        ns["issue_admits_work"] = gate
+        return calls
+
+    real_gate = ns["issue_admits_work"]
+    for why in ("Issue is closed on GitHub; no new work started",
+                "GitHub issue state could not be verified; no new work started"):
+        # Stopped before anything: no clone, agent, flag or PR, and history is untouched.
+        _gate_from(1, why)
+        (res_ok, msg), issue, repo, frg, rec = _run(30)
+        ok &= _check(f"stopped at intake ({why[:12]}): non-success with the reason",
+                    res_ok is False and msg == why)
+        ok &= _check("stopped at intake: no agent call, no PR, no flag, no history write",
+                    not ns["_llm_holder"]["calls"] and not repo.created_prs
+                    and not issue.comments_posted and not issue.added_labels and rec == {})
+        # Closed after the agent ran, before guardrails: no review/verify, no push.
+        _reset_guard()
+        calls = _gate_from(4, why)
+        (res_ok, msg), issue, repo, frg, rec = _run(31)
+        ok &= _check("stopped before guardrails: no review and no push or PR",
+                    res_ok is False and not ns["_guard"]["review_calls"]
+                    and not frg.remotes.origin.pushed and not repo.created_prs)
+        # Closed right before the push: nothing pushed.
+        _reset_guard()
+        _gate_from(5, why)
+        (res_ok, msg), issue, repo, frg, rec = _run(32)
+        ok &= _check("stopped before push: nothing pushed, no PR, no failure record",
+                    res_ok is False and not frg.remotes.origin.pushed
+                    and not repo.created_prs and rec == {})
+        # Closed after the push: branch publication stays, but no PR or labels.
+        _reset_guard()
+        ns["_journal"].clear()
+        _gate_from(6, why)
+        (res_ok, msg), issue, repo, frg, rec = _run(33)
+        ok &= _check("stopped after push: publication kept, no PR, no labels, not rolled back",
+                    res_ok is False and len(frg.remotes.origin.pushed) == 1
+                    and not repo.created_prs and not repo.ensured_labels
+                    and "owner/repo:33" in ns["_journal"] and "stays published" in msg)
+        # No-model handoff and flag paths are guarded too.
+        _reset_guard()
+        saved_candidates = list(ns["_candidates_holder"]["candidates"])
+        ns["_candidates_holder"]["candidates"] = []
+        _gate_from(2, why)
+        (res_ok, msg), issue, repo, frg, rec = _run(34)
+        ok &= _check("stopped before no-model handoff: fix pipeline not started, record untouched",
+                    res_ok is False and ns["_handoffs"] == [] and rec == {})
+        _gate_from(2, why)
+        (res_ok, msg), issue, repo, frg, rec = _run(35, cfg={**config, "feature_build_fix_pipeline_fallback": False})
+        ok &= _check("stopped before no-model flag: no comment or label",
+                    res_ok is False and not issue.comments_posted and not issue.added_labels)
+        ns["_candidates_holder"]["candidates"] = saved_candidates
+        _reset_guard()
+    # A stop must never retire a completed row's receipts in build_feature's finally.
+    import copy as _copy
+    retired = []
+    sys.modules["local_requests"].consume = lambda iid, *a, **k: retired.append(iid)
+    for why in ("Issue is closed on GitHub; no new work started",
+                "GitHub issue state could not be verified; no new work started"):
+        for stop_call in (2, 4, 6):  # pre-clone, before guardrails, after push (lock is held)
+            _reset_guard()
+            row = {"status": "feature_flagged", "title": "t", "receipts": ["r1"], "pr_url": "u"}
+            ns["_store"].clear()
+            ns["_store"]["owner/repo:40"] = _copy.deepcopy(row)
+            retired.clear()
+            _gate_from(stop_call, why)
+            frg = _FakeRepoGit(changed=["webui/sim-views.js", "docs/cs.md"])
+            _patch_clone(frg)
+            ns["_llm_holder"]["responses"] = ['{"pr_body": "built"}']
+            res = ns["build_feature"](None, _FakeGhRepo(), _FakeGhIssue(number=40), classify_build, config)
+            got = _copy.deepcopy(ns["_store"].get("owner/repo:40"))
+            if stop_call == 6:
+                # The push already happened, so preserve the write-ahead marker and receipts for
+                # reconciliation instead of restoring the pre-push record or opening a PR.
+                preserved = (res[0] is False and got.get("status") == row["status"]
+                             and got.get("receipts") == ["r1"]
+                             and ns["PUBLICATION_EVIDENCE"] in got
+                             and "owner/repo:40" in ns["_journal"]
+                             and len(frg.remotes.origin.pushed) == 1
+                             and not repo.created_prs and retired == [])
+            else:
+                preserved = res[0] is False and got == row and not frg.remotes.origin.pushed and retired == []
+            detail = (f"status={got.get('status')!r}, marker={ns['PUBLICATION_EVIDENCE'] in got}, "
+                      f"journal={list(ns['_journal'])!r}, pushes={len(frg.remotes.origin.pushed)}, "
+                      f"prs={len(repo.created_prs)}, retired={retired!r}")
+            ok &= _check(f"stop at call {stop_call} ({why[:12]}): state and receipts remain safe ({detail})",
+                         preserved)
+            ok &= _check("stop releases the build lock", ns["_BUILD_LOCK"].acquire(blocking=False)
+                        and (ns["_BUILD_LOCK"].release() or True))
+    # Control: the same completed row IS retired when no stop happened.
+    ns["issue_admits_work"] = real_gate
+    _reset_guard()
+    retired.clear()
+    (ok_result, _), issue, repo, frg, rec = _run(41)
+    ok &= _check("without a stop the completed build still retires its receipts",
+                ok_result is True and retired == ["owner/repo:41"])
+    sys.modules["local_requests"].consume = lambda _, *a, **k: None
+
+    (ok_result, _), issue, repo, frg, rec = _run(36)
+    ok &= _check("open path still builds and opens a PR", ok_result is True and len(repo.created_prs) == 1)
+    _reset_guard()
+
     print()
     if ok:
         print("ALL CASES PASSED")
@@ -613,5 +754,209 @@ if __name__ == "__main__":
     # This legacy harness uses nonlocal builders and must not boot appliance state.
     # Real local receipts and checkpoint recovery are tested in test_autonomy_recovery.
     with patch.dict(sys.modules, {"local_requests": SimpleNamespace(
-            pending=lambda _: {}, ReceiptScope=str, retire_completed=lambda _: None)}):
+            pending=lambda _: {}, ReceiptScope=str, evidence=lambda _: [],
+            consume=lambda *a, **k: None, retire_completed=lambda _: None)}):
         sys.exit(main())
+
+
+def _real_journal_case(monkeypatch, tmp_path, gate_factory, mode="agent", extra_config=None,
+                       rows=None, delivered=(), responses=None, fake_git=None, fail_terminal=None):
+    """Run the real build_feature and its finally with a real receipt journal and history record.
+
+    Only mode, GitHub objects, the skill text, the admission gate and, when given, the clone are
+    stubbed. The journal is a real file under tmp_path; history holds a real feature_failed record.
+    `delivered` lists request IDs handed to this run's ReceiptScope, as complete() does after a real
+    hand-off. `fail_terminal` ("store" or an exception class) makes this run's own terminal write raise.
+    Returns (ns, journal_before, journal_after, record_before, record_after, outcome).
+    """
+    import json
+    import main  # noqa: F401 - initialize the application's existing import cycle first
+    import local_requests
+    import workers
+    monkeypatch.setattr(local_requests, "PATH", str(tmp_path / "requests.json"))
+    monkeypatch.setattr(workers, "_get_hub_agent_client", lambda: None)  # a settled row needs no hub
+    row = {"scope": "owner/repo:50", "task": "coding", "request_id": REQ_A,
+           "result": {"status": "SUCCESS", "request_state": "done", "text": "finished"}}
+    (tmp_path / "requests.json").write_text(json.dumps(rows if rows is not None else {KEY_A: row}))
+    ns = _load_ns()
+    ns["_build_mode"] = lambda config: mode
+    ns["issue_admits_work"] = gate_factory(ns)
+    ns["skills_loader"]._instructions["add-webui-control"] = "Recipe."
+    if responses is not None:
+        ns["_llm_holder"]["responses"] = list(responses)
+    record = {"status": "feature_failed", "title": "t", "reason": "earlier"}
+    ns["update_processed"](lambda current: current.update({"owner/repo:50": dict(record)}))
+    journal_before = json.loads((tmp_path / "requests.json").read_text())
+    if delivered:
+        _deliver(monkeypatch, delivered)
+    if fake_git is not None:
+        _clone_into(monkeypatch, fake_git)
+    if fail_terminal is not None:
+        _refuse_terminal_writes(monkeypatch, ns, ns["ProcessedStoreError"] if fail_terminal == "store" else fail_terminal)
+    try:
+        outcome = ns["build_feature"](
+            None, _FakeGhRepo(), _FakeGhIssue(number=50), {"skill": "add-webui-control", "reason": "r"},
+            {"GITHUB_TOKEN": "tok", **(extra_config or {})})
+    except ns["ProcessedStoreError"] as exc:
+        outcome = ("raised", str(exc))
+    return (ns, journal_before, json.loads((tmp_path / "requests.json").read_text()),
+            record, ns["load_processed"]()["owner/repo:50"], outcome)
+
+
+KEY_A, KEY_B = "b" * 64, "c" * 64
+REQ_A, REQ_B = "1700000000-" + "a" * 32, "1700000001-" + "e" * 32
+_TERMINAL_WRITERS = {"_mark_failed", "_mark_built", "_flag_incomplete", "_finalize_feature_built"}
+_TERMINAL_PATHS = ("flag", "mark_failed", "mark_built")
+_TERMINAL_STATUS = {"flag": "feature_flagged", "mark_failed": "feature_failed", "mark_built": "feature_built"}
+
+
+def _deliver(monkeypatch, request_ids):
+    """Make this run's ReceiptScope hold request_ids as delivered, as complete() does after a hand-off."""
+    import local_requests
+    base = local_requests.ReceiptScope
+
+    class Delivered(base):
+        """A scope that starts with the given deliveries; everything else is the real ReceiptScope."""
+        def __new__(cls, value):
+            instance = super().__new__(cls, value)
+            instance.delivered.update(request_ids)
+            return instance
+
+    monkeypatch.setattr(local_requests, "ReceiptScope", Delivered)
+
+
+def _clone_into(monkeypatch, fake_repo_git):
+    """Replace git.Repo.clone_from with a fake checkout; the files exist for the syntax gate."""
+    import os
+    import git as real_git
+
+    def _clone(url, path, branch=None):
+        for rel in fake_repo_git._changed:
+            full = os.path.join(path, rel)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            open(full, "w").close()
+        return fake_repo_git
+
+    monkeypatch.setattr(real_git.Repo, "clone_from", staticmethod(_clone))
+
+
+def _refuse_terminal_writes(monkeypatch, ns, error_type):
+    """Fail only this run's terminal history writes; every other write and check stays real."""
+    real_update = ns["update_processed"]
+
+    def update(fn):
+        """Raise for the replace closures of the three owned terminal writers, pass everything else."""
+        if fn.__qualname__.split(".<locals>")[0] in _TERMINAL_WRITERS:
+            raise error_type("terminal write refused")
+        return real_update(fn)
+
+    monkeypatch.setitem(ns, "update_processed", update)
+
+
+def _two_rows():
+    """Completed rows for owner/repo:50: REQ_A is this run's delivery, REQ_B another run's undelivered result."""
+    result = {"status": "SUCCESS", "request_state": "done", "text": "finished"}
+    return {KEY_A: {"scope": "owner/repo:50", "task": "coding", "request_id": REQ_A, "result": result},
+            KEY_B: {"scope": "owner/repo:50", "task": "coding", "request_id": REQ_B, "result": result}}
+
+
+def _terminal_path(monkeypatch, tmp_path, path, **kw):
+    """Drive one owned terminal writer through the real build: flag, _mark_failed or _mark_built."""
+    if path == "flag":
+        monkeypatch.delenv("GITHUB_TOKEN", raising=False)  # no token: flagged via _flag_incomplete
+        return _real_journal_case(monkeypatch, tmp_path, lambda ns: (lambda *a: (True, "")),
+                                  extra_config={"GITHUB_TOKEN": ""}, **kw)
+    if path == "mark_failed":  # the agent makes no file changes: _mark_failed
+        return _real_journal_case(monkeypatch, tmp_path, lambda ns: (lambda *a: (True, "")),
+                                  fake_git=_FakeRepoGit(changed=[]),
+                                  responses=['{"pr_body": "did nothing"}'], **kw)
+    # The build changes files, touches docs and every gate passes: _mark_built
+    return _real_journal_case(monkeypatch, tmp_path, lambda ns: (lambda *a: (True, "")),
+                              fake_git=_FakeRepoGit(changed=["webui/sim-views.js", "docs/cs.md"]),
+                              responses=['{"pr_body": "built"}'], **kw)
+
+
+def _assert_lock_free(ns):
+    """The build lock was released by the finally."""
+    assert ns["_BUILD_LOCK"].acquire(blocking=False)
+    ns["_BUILD_LOCK"].release()
+
+
+@pytest.mark.parametrize("why", ["Issue is closed on GitHub; no new work started",
+                                 "GitHub issue state could not be verified; no new work started"])
+def test_real_receipt_journal_survives_returned_stop_after_lock(monkeypatch, tmp_path, why):
+    """Intake passes, then a closed/unknown stop after the lock leaves the real row and record intact."""
+    def factory(ns):
+        calls = []
+        def gate(repo_name, number, issue_id, cfg):
+            calls.append(1)
+            return (True, "") if len(calls) < 2 else (False, why)
+        return gate
+
+    ns, before, after, rec_before, rec_after, outcome = _real_journal_case(monkeypatch, tmp_path, factory)
+    assert outcome == (False, why)
+    assert before and after == before and rec_after == rec_before
+    _assert_lock_free(ns)
+
+
+def test_real_receipt_journal_survives_marker_save_failure_after_lock(monkeypatch, tmp_path):
+    """ProcessedStoreError from the state check is reported and never lets the finally retire receipts."""
+    def factory(ns):
+        calls = []
+        def gate(repo_name, number, issue_id, cfg):
+            calls.append(1)
+            if len(calls) < 2:
+                return True, ""
+            raise ns["ProcessedStoreError"]("could not save closed marker")
+        return gate
+
+    ns, before, after, rec_before, rec_after, outcome = _real_journal_case(monkeypatch, tmp_path, factory)
+    assert outcome[0] is False and "could not save closed marker" in outcome[1]
+    assert before and after == before and rec_after == rec_before
+    _assert_lock_free(ns)
+
+
+def test_real_receipt_journal_still_retired_without_stop(monkeypatch, tmp_path):
+    """Control: with no stop, a build that records a flagged outcome consumes its delivered row."""
+    # No token makes the build flag itself from inside the locked section (open gate, no stop).
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    ns, before, after, *_ = _real_journal_case(
+        monkeypatch, tmp_path, lambda ns: (lambda *a: (True, "")), extra_config={"GITHUB_TOKEN": ""},
+        delivered=[REQ_A])
+    assert before and after == {}
+    _assert_lock_free(ns)
+
+
+@pytest.mark.parametrize("path", _TERMINAL_PATHS)
+def test_failed_owned_terminal_write_leaves_completed_receipts_intact(monkeypatch, tmp_path, path):
+    """A stale feature_failed record must not let a run whose own terminal write failed consume anything."""
+    ns, before, after, rec_before, rec_after, outcome = _terminal_path(
+        monkeypatch, tmp_path, path, rows=_two_rows(), delivered=[REQ_A], fail_terminal="store")
+    assert "terminal write refused" in outcome[1]
+    assert after == before == _two_rows()
+    # A published PR leaves its write-ahead marker for manual reconciliation; nothing else changes.
+    marker = rec_after.pop("publication_evidence", None) if path == "mark_built" else None
+    assert (marker is not None) == (path == "mark_built")
+    assert rec_after == rec_before and rec_after["status"] == "feature_failed"
+    _assert_lock_free(ns)
+
+
+@pytest.mark.parametrize("path", _TERMINAL_PATHS)
+def test_base_exception_before_terminal_write_leaves_completed_receipts_intact(monkeypatch, tmp_path, path):
+    """Any BaseException before the owned terminal write propagates and still leaves the journal untouched."""
+    import json
+    with pytest.raises(KeyboardInterrupt):
+        _terminal_path(monkeypatch, tmp_path, path, rows=_two_rows(), delivered=[REQ_A],
+                       fail_terminal=KeyboardInterrupt)
+    assert json.loads((tmp_path / "requests.json").read_text()) == _two_rows()
+
+
+@pytest.mark.parametrize("path", _TERMINAL_PATHS)
+def test_owned_terminal_write_consumes_only_the_delivered_receipt(monkeypatch, tmp_path, path):
+    """After this run's own successful terminal write it consumes its delivered receipt and keeps another run's."""
+    ns, before, after, rec_before, rec_after, outcome = _terminal_path(
+        monkeypatch, tmp_path, path, rows=_two_rows(), delivered=[REQ_A])
+    assert after == {KEY_B: _two_rows()[KEY_B]}
+    assert rec_after["status"] == _TERMINAL_STATUS[path]
+    assert outcome[0] is (path == "mark_built")
+    _assert_lock_free(ns)
