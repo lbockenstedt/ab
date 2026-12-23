@@ -5,9 +5,11 @@ Built from the same stores the Status table lists (processed issues and PR
 reviews), so every item here is also a row there. The dashboard renders it and
 GET /api/mission-control returns it as JSON.
 """
+import re
 import time
 from datetime import datetime, timezone
 
+import worker_activity
 from pr_review_retry import MAX_AUTO_QUEUE_RETRIES
 
 WINDOW_DAYS = 7
@@ -355,7 +357,21 @@ def task_log(task):
     return stream if stream.lower() not in ("", "none", "null") and stream not in visible else ""
 
 
-def task_card(tid, task, processed=None, pr_reviews=None, now=None):
+def _worker_owners(identity):
+    """Exact known aliases of one work item; never match neighboring PRs or tenants."""
+    identity = str(identity)
+    if identity.startswith("pr-fix:"):
+        identity = identity[len("pr-fix:"):]
+    elif identity.startswith("pr-review:"):
+        identity = identity[len("pr-review:"):]
+        identity = re.sub(r":panel[12]$", "", identity)
+    if re.fullmatch(r"[^/:#\s]+/[^/:#\s]+#[0-9]+", identity):
+        return {identity, "pr-fix:" + identity,
+                "pr-review:" + identity + ":panel1", "pr-review:" + identity + ":panel2"}
+    return {identity}
+
+
+def task_card(tid, task, processed=None, pr_reviews=None, now=None, activity_rows=None):
     """One running task as a Working on now card.
 
     Everything comes from the task entry the workers keep current
@@ -390,6 +406,12 @@ def task_card(tid, task, processed=None, pr_reviews=None, now=None):
     scope = task.get("scope") or ""
     card["now"] = "%s — %s" % (scope, step) if scope and step else step or scope or "starting"
     card["models"] = " → ".join(task.get("models") or [])
+    owners = _worker_owners(subject or tid)
+    record = (pr_reviews.get(subject) if subject else processed.get(tid)) or {}
+    card["activity"] = worker_activity.summary(
+        worker_activity.snapshot() if activity_rows is None else activity_rows,
+        owners, now=now.timestamp(),
+        held=bool(record.get("local_hold") or record.get("local_in_flight")))
     card["has_log"] = bool(task_log(task))
     done = [s for s in (task.get("stages") or []) if s != stage]
     if subject and stage != "pr":
@@ -490,13 +512,14 @@ def _pr_flight(key, pr, ci_seen, next_poll_at, max_attempts, now):
 
 
 def flight_cards(processed, pr_reviews, active_tasks=None, ci_seen=None, next_poll_at=None,
-                 max_attempts=3, now=None):
+                 max_attempts=3, now=None, activity_rows=None):
     """Items AppBuilder owns that are not running this second, with their true state.
 
     Open PRs (being improved, awaiting review, CI or merge, promotions), issues
     still in the pipeline, built features and fixes pending verification. Each
     card's step, Now line and time-in-state come from cached records only."""
     now = now or datetime.now()
+    activity_rows = worker_activity.snapshot() if activity_rows is None else activity_rows
     running = {t.get("subject") for t in (active_tasks or {}).values()} | set(active_tasks or {})
     poll = _until(next_poll_at, now.timestamp())
     cards = []
@@ -517,7 +540,10 @@ def flight_cards(processed, pr_reviews, active_tasks=None, ci_seen=None, next_po
         cards.append({"id": key, "live": False, "kind": _pr_kind(pr), "title": "%s #%s" % (repo, number),
                       "desc": pr.get("title") or "", "url": pr.get("url") or "", "base_ref": pr.get("base_ref") or "",
                       "steps": stepper(stage, done, unknown), "now": text,
-                      "for": _duration((now - since).total_seconds()) if since else "", "_t": since})
+                      "for": _duration((now - since).total_seconds()) if since else "", "_t": since,
+                      "activity": worker_activity.summary(
+                          activity_rows, _worker_owners(key), now=now.timestamp(),
+                          held=bool(pr.get("local_hold") or pr.get("local_in_flight")))})
     for key, info in (processed or {}).items():
         status = info.get("status")
         if key in running or (status == "feature_built" and info.get("pr_url") in pr_urls):
@@ -549,7 +575,10 @@ def flight_cards(processed, pr_reviews, active_tasks=None, ci_seen=None, next_po
                       "kind": "Feature" if str(status).startswith("feature") else "Bug fix",
                       "desc": info.get("title") or "", "url": info.get("pr_url") or info.get("issue_url") or "",
                       "steps": stepper(stage, done), "now": text,
-                      "for": _duration((now - since).total_seconds()) if since else "", "_t": since})
+                      "for": _duration((now - since).total_seconds()) if since else "", "_t": since,
+                      "activity": worker_activity.summary(
+                          activity_rows, _worker_owners(key), now=now.timestamp(),
+                          held=bool(info.get("local_hold") or info.get("local_in_flight")))})
     cards.sort(key=lambda c: c["_t"] or datetime.min)
     for c in cards:
         c.pop("_t", None)
@@ -653,11 +682,13 @@ def promotion_lanes(repos, pr_reviews, now=None):
 
 
 def build(processed, pr_reviews, active_tasks=None, now=None, ci_seen=None, next_poll_at=None,
-          max_attempts=3, repos=None):
+          max_attempts=3, repos=None, worker_activity_enabled=True):
     """The dashboard summary: {"kpis", "working", "flight", "attention", "in_flight", "outcomes", "lanes"}.
 
     "working" are the running tasks' cards and "flight" the waiting in-flight
-    cards (Working on now); "in_flight" is the plain list the JSON API has always returned."""
+    cards (Working on now); "in_flight" is the plain list the JSON API has always returned.
+    With worker_activity_enabled False (the dashboard_mission_control knob) no activity is
+    read and the cards carry no "activity", but their Now, steps and hold state are unchanged."""
     now = now or datetime.now()
     attention, in_flight, outcomes = [], [], []
     fixed_recent = fixed_prev = failed_recent = auto_merged_recent = 0
@@ -754,9 +785,17 @@ def build(processed, pr_reviews, active_tasks=None, now=None, ci_seen=None, next
         item.pop("_t", None)
 
     # The tasks running right now (Working on now), oldest first, then everything else in flight.
-    working = [task_card(tid, task, processed, pr_reviews, now) for tid, task in (active_tasks or {}).items()]
+    # With the knob off, no snapshot is read and the cards are built with no activity rows.
+    activity_rows = worker_activity.snapshot() if worker_activity_enabled else []
+    working = [task_card(tid, task, processed, pr_reviews, now, activity_rows)
+               for tid, task in (active_tasks or {}).items()]
     working.sort(key=lambda t: str(t["started"] or ""))
-    flight = flight_cards(processed, pr_reviews, active_tasks, ci_seen, next_poll_at, max_attempts, now)
+    flight = flight_cards(processed, pr_reviews, active_tasks, ci_seen, next_poll_at,
+                          max_attempts, now, activity_rows)
+    if not worker_activity_enabled:
+        # Drop the activity only; the Now, steps and hold state on each card stay as built.
+        for card in working + flight:
+            card.pop("activity", None)
 
     # Running, in flight and needs you are disjoint: flight_cards already drops
     # running items; a running task on an item that needs you is counted there,
@@ -788,4 +827,5 @@ def build(processed, pr_reviews, active_tasks=None, now=None, ci_seen=None, next
         "in_flight": in_flight,
         "outcomes": outcomes[:OUTCOMES_MAX],
         "lanes": promotion_lanes(repos, pr_reviews, now),
+        "worker_activity_enabled": bool(worker_activity_enabled),
     }
