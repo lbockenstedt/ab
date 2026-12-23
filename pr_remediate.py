@@ -37,9 +37,10 @@ except Exception:
     _COMPLEXITY_RANK_ORDER = ("trivial", "small", "medium", "large")
 
 try:
-    from app_state import state, update_pr_review
+    from app_state import _task_state_lock, state, update_pr_review
 except Exception:  # pragma: no cover
     state = {}
+    _task_state_lock = threading.Lock()
 
     def update_pr_review(repo, number, **fields):
         """Fallback: merge fields into the in-memory PR review record."""
@@ -1311,11 +1312,8 @@ def _remediate(gh, repo, pr, config, fix_fn, deficit, rework):
     repo_full_name = getattr(repo, "full_name", str(repo))
     key = f"{repo_full_name}#{pr.number}"
 
-    if "pr_reviews" not in state:
-        state["pr_reviews"] = {}
-    if key not in state["pr_reviews"]:
-        state["pr_reviews"][key] = {}
-    rec = state["pr_reviews"][key]
+    with _task_state_lock:
+        rec = state.setdefault("pr_reviews", {}).setdefault(key, {})
     if rec.get("human_override"):
         return False, "human review override awaits a separate merge"
 
@@ -1323,6 +1321,8 @@ def _remediate(gh, repo, pr, config, fix_fn, deficit, rework):
     files = list(pr.get_files())
     changed_paths = [getattr(f, "filename", "") for f in files if getattr(f, "filename", "")]
     head_sha = getattr(getattr(pr, "head", None), "sha", None)
+    if head_sha and rec.get("head") and rec["head"] != head_sha:
+        return False, "PR head does not match the reviewed head; no fix started"
 
     # The caller judged the rework before this run held the claim, so another
     # worker may have taken it since. Never take it twice (rule 10.3).
@@ -1518,6 +1518,7 @@ def _remediate(gh, repo, pr, config, fix_fn, deficit, rework):
         pass
 
     # Twin-parity detection and auto-mirroring on pxmx
+    mirrored_list = None
     if "pxmx" in repo_full_name.lower():
         # Record each twin file that drifted, with the mirrored content from the source.
         drifts = twin_sync.detect_twin_drift(repo_full_name, files)
@@ -1530,7 +1531,6 @@ def _remediate(gh, repo, pr, config, fix_fn, deficit, rework):
                 src_content = getattr(src_f, "patch", "") if src_f else ""
                 mirror_data = twin_sync.mirror_twin_content(src_path, tgt_path, src_content)
                 mirrored_list.append(mirror_data)
-            rec["mirrored_twins"] = mirrored_list
 
     # Wire contract & Performance hotpath audits
     # Run the wire-contract and hot-path performance audits.
@@ -1542,16 +1542,24 @@ def _remediate(gh, repo, pr, config, fix_fn, deficit, rework):
     # AttributeError: 'int' object has no attribute 'extend' and aborted
     # remediation for every PR that tripped a contract/perf audit.
     audit_items = list(contract_warnings or []) + list(perf_warnings or [])
-    # Add their findings to the review record and bump the matching counts.
-    if audit_items:
-        merged_items = list(rec.get("items") or [])
-        merged_items.extend(audit_items)
-        rec["items"] = merged_items
-        rec["findings"] = len(merged_items)
-        for _w in audit_items:
-            _field = _LEVEL_COUNT_FIELD.get((_w.get("level") or "warning").lower())
-            if _field:
-                rec[_field] = int(rec.get(_field) or 0) + 1
+    # Other PR writes serialize the entire store, so never expose partial audit counts.
+    with _task_state_lock:
+        if (state.get("pr_reviews") or {}).get(key) is not rec:
+            return False, "PR review changed during remediation; no fix started"
+        if mirrored_list is not None:
+            rec["mirrored_twins"] = mirrored_list
+        if audit_items:
+            merged_items = list(rec.get("items") or [])
+            merged_items.extend(audit_items)
+            counts = {}
+            for _w in audit_items:
+                _field = _LEVEL_COUNT_FIELD.get((_w.get("level") or "warning").lower())
+                if _field:
+                    counts[_field] = int(counts.get(_field, rec.get(_field)) or 0) + 1
+            rec["items"] = merged_items
+            rec["findings"] = len(merged_items)
+            for _field, count in counts.items():
+                rec[_field] = count
 
     # Assess complexity & requirements
     # Collect the panel critiques and any dissent feedback (read from the PR if missing).
