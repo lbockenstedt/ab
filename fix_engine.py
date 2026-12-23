@@ -1531,6 +1531,11 @@ def run_sandboxed_command(command, cwd, network=True, timeout=SANDBOX_TEST_TIMEO
 
 # workers' automatic-retry budget; every record rewrite must keep it, or a
 # failed issue would be retried forever (see workers.failed_retry_decision).
+# local_retry_attempts (the unknown-outcome dispatch budget in the
+# LmPoolUnavailable handler) is deliberately NOT carried here: it is
+# episode-scoped, and a record rewrite is an episode boundary. An operator
+# retry resets it explicitly in routes._retry_issue_when_idle, so the human
+# unblock always gets a fresh budget instead of re-escalating at once.
 _RETRY_BUDGET_KEYS = ("auto_retries", "needs_human_at")
 
 
@@ -2533,29 +2538,29 @@ def _get_review_caps_for_model(model_name, candidate=None):
     tighter caps than qwen4's ~24-28K threshold. ``model_name`` classifies cloud
     and claude_cli reviewers directly. An LM seat's ``model`` is an alias
     (``lm:<task>``) that never names the serving model, so when a ``candidate``
-    is given its seat task/label are consulted too: the ``review_deep`` seat is
-    DeepSeek-backed (see _LM_REVIEW_PASSES) and needs the tight caps even though
-    its alias does not contain "deepseek". Keying off the alias alone handed that
-    seat the loose qwen4 caps, the prompt overshot its ~5K-token working envelope,
-    the reviewer stubbed, and the panel wedged in an endless local_reviewer_failed
-    retry (lm:2203).
+    is given its ``label`` is consulted too: a DeepSeek-backed seat needs the
+    tight caps even though its alias does not contain "deepseek". (The
+    ``review_deep`` seat was DeepSeek-backed until deepseek was dropped on
+    2026-12-23; it is Qwen-backed now and takes the normal caps.) Keying off the
+    alias alone once handed a reasoning seat the loose qwen4 caps, the prompt
+    overshot its ~5K-token working envelope, the reviewer stubbed, and the panel
+    wedged in an endless local_reviewer_failed retry (lm:2203).
 
     Args:
         model_name: The model name (e.g., "deepseek-r1:70b", "qwen4:35b-a3b",
             or an LM seat alias such as "lm:review_deep").
-        candidate: Optional review-candidate dict whose ``lm_task``/``label``
-            carry the serving vendor for LM seats. Absent for bare model-name
-            callers (and the unit tests that pin the model-name behaviour).
+        candidate: Optional review-candidate dict whose ``label`` carries the
+            serving vendor for LM seats. Absent for bare model-name callers
+            (and the unit tests that pin the model-name behaviour).
 
     Returns:
         Tuple of (context_max_chars, total_max_chars) for this reviewer.
     """
     candidate = candidate or {}
-    lm_task = candidate.get("lm_task") or ""
     label = str(candidate.get("label") or "")
-    # review_deep is the DeepSeek-backed seat; its alias never names deepseek, so
-    # the seat task/label carry the vendor. Belt-and-braces: check both.
-    seat_is_low_threshold = lm_task == "review_deep" or "deepseek" in label.lower()
+    # Only a DeepSeek-backed seat (by label) needs the tight reasoning caps.
+    # The review_deep seat is now Qwen-backed, so it takes the normal caps.
+    seat_is_low_threshold = "deepseek" in label.lower()
     if _is_reasoning_model_with_low_threshold(model_name) or seat_is_low_threshold:
         return (_REASONING_MODEL_CONTEXT_MAX_CHARS, _REASONING_MODEL_TOTAL_MAX_CHARS)
     return (_REVIEW_CONTEXT_MAX_CHARS, _REVIEW_TOTAL_MAX_CHARS)
@@ -3834,12 +3839,12 @@ def _select_review_panel(config, builder_n=None, builder_key=None, max_reviewers
     return panel
 
 
-# Local review passes ahead of the cloud ladder: Qwen first, then DeepSeek.
-_LM_REVIEW_PASSES = (("review", "Qwen"), ("review_deep", "DeepSeek"))
+# Local review passes ahead of the cloud ladder: Qwen on both seats (zero-cost gate).
+_LM_REVIEW_PASSES = (("review", "Qwen"), ("review_deep", "Qwen"))
 
 
 def _lm_review_filters(config):
-    """Seats for the LM-hosted review passes the config maps, in order (Qwen, then DeepSeek)."""
+    """Seats for the LM-hosted review passes the config maps, in order (Qwen on both seats)."""
     mapping = (config or {}).get("lm_llm_tasks")
     if not isinstance(mapping, dict):
         mapping = {"review": "review", "review_deep": "review_deep"}
@@ -4766,8 +4771,7 @@ def review_fix(repo_path, issue_body, proposed_fixes, force_cloud=None, task_id=
         # Pass the shared prompt, checkout and panel details.
         result = _reviewer_vote(r, prompt, checkout_path, task_id, repo, head_sha, config, panel_keys=panel_keys,
                                 panel_candidates=panel_candidates, allow_fallback=allow_fallback)
-        # Count finished seats for the progress line (reviewers run in parallel).
-        # list.append is atomic, so the count stays right without a lock.
+        # Count finished seats for the progress line; the panel runs serially.
         progress_done.append(r["name"])
         _progress(progress_task, "%s reviewing the diff — %d of %d reviewers done (last: %s)" % (
             progress_label, len(progress_done), len(all_reviewers),
@@ -4786,13 +4790,11 @@ def review_fix(repo_path, issue_body, proposed_fixes, force_cloud=None, task_id=
                 _REVIEW_PASS_FLOOR)
             if rejected is not None:
                 return rejected
-            # Existing panel path: run all reviewers in parallel.
-            if len(reviewers) <= 1:
-                results = [_review_one(r) for r in reviewers]
-            else:
-                from concurrent.futures import ThreadPoolExecutor
-                with ThreadPoolExecutor(max_workers=len(reviewers)) as ex:
-                    results = list(ex.map(_review_one, reviewers))
+            # Existing panel path: run all reviewers serially, one at a time.
+            # Serial (not parallel) so a contended LM pool is never hit by
+            # simultaneous dispatches — parallel dispatch was a root cause of
+            # the dispatch_outcome_unknown wedges seen under load.
+            results = [_review_one(r) for r in reviewers]
             for vote, failed in results:
                 if vote is not None:
                     votes.append(vote)
@@ -8566,21 +8568,46 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
     except llm_client.LmPoolUnavailable as e:
         deferred = isinstance(e, llm_client.LmPoolDeferred)
         import local_requests
-        reconcilable = isinstance(e, llm_client.LmPoolDispatchUnknown) and bool(local_requests.pending(issue_id))
+        unknown_outcome = isinstance(e, llm_client.LmPoolDispatchUnknown)
+        reconcilable = unknown_outcome and bool(local_requests.pending(issue_id))
         stamp = datetime.now().isoformat()
         reason = str(e)
+        # Dead-end fix (2026-12-23): this handler used to freeze every
+        # non-deferred pool failure at awaiting_human — a status the main scan
+        # loop skips forever — so one hub blip could strand a PR (and its place
+        # in the backlog) permanently. Every case here is now retryable: a bare
+        # LmPoolUnavailable dispatched nothing, a deferred wait is a capacity
+        # hold, and a reconcilable unknown is tracked by local_requests. Only an
+        # unknown outcome with no tracked receipt risks duplicate work on
+        # re-dispatch, so it gets a bounded budget; once the budget is spent it
+        # is handed to a person exactly once (notified) rather than looping or
+        # freezing silently.
+        retry_budget = max(0, int(float(config.get("lm_dispatch_retry_max", 5) or 0)))
+        escalated = False
 
         def record_local_wait(current):
-            """Keep queued edits and release an automatic retry charge for capacity waits."""
+            """Keep queued edits, keep retry accounting exact, freeze only on budget exhaustion."""
+            nonlocal escalated
             rec = current.get(issue_id)
             if rec is None:
                 return
-            if deferred and rec.get("_auto_retry_in_flight"):
+            if not unknown_outcome and rec.get("_auto_retry_in_flight"):
+                # A capacity wait — or a failure that dispatched nothing — is
+                # not a real automatic retry, so release its charge.
                 rec["auto_retries"] = max(0, int(rec.get("auto_retries") or 0) - 1)
             rec.pop("_auto_retry_in_flight", None)
             rec.pop("_processing_unfinished", None)
-            rec.update(status="awaiting_local" if deferred or reconcilable else "awaiting_human",
-                       reason=reason, timestamp=stamp)
+            attempts = int(rec.get("local_retry_attempts") or 0)
+            if unknown_outcome and not reconcilable:
+                attempts += 1
+                rec["local_retry_attempts"] = attempts
+            if deferred or reconcilable or not unknown_outcome or attempts <= retry_budget:
+                rec.update(status="awaiting_local", reason=reason, timestamp=stamp)
+            else:
+                escalated = True
+                rec.update(status="awaiting_human",
+                           reason=f"{reason} (after {attempts} automatic retries)",
+                           timestamp=stamp)
             if pending_review_fix is not None:
                 rec["pending_fix"] = pending_review_fix
             return True
@@ -8594,7 +8621,7 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
         if not saved:
             logger.warning("%s: local wait not saved because the issue record was removed", issue_id)
             return False, "Issue record removed while processing"
-        if isinstance(e, llm_client.LmPoolDispatchUnknown) and not reconcilable:
+        if escalated:
             _notify_human_hold(repo_obj, issue, issue_id)
         logger.warning("%s: %s", issue_id, e)
         return False, str(e)
