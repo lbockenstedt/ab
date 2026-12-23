@@ -5295,6 +5295,15 @@ def _retry_issue_when_idle(issue_id, local_stopped_confirmed=False):
     result = _run_issue_action(issue_id, reconcile_retry)
     if isinstance(result, JSONResponse):
         return result
+
+    def clear_dispatch_budget(current):
+        """An operator retry starts a fresh episode: the bounded duplicate-work
+        budget restarts at zero instead of re-escalating on the next signal.
+        Any still-running or unreconciled dispatch was already rejected above."""
+        if issue_id in current:
+            current[issue_id].pop("local_retry_attempts", None)
+    update_processed(clear_dispatch_budget)
+
     # Split it.
     repo_name, issue_num = issue_id.split(":")
 
