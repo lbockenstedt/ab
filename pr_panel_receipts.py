@@ -84,6 +84,7 @@ def review_claim(repo, number):
     Raises ReviewPersistenceError when another review holds it, so the caller
     defers this PR to the next scan. The claim is always released on exit,
     including on errors, and is never held across remediation."""
+    app_state.require_pr_state_owner()
     from fix_engine import _claim_issue, _release_issue
     claim = review_claim_id(repo, number)
     if not _claim_issue(claim):
@@ -183,6 +184,7 @@ def preflight(repo, number, head_sha):
     durable result. A hold whose request vanished, whose scope is not this
     PR's panel, or that is still unresolved stays held. A fix hold or an
     in-flight fix marker is never touched."""
+    app_state.require_pr_state_owner()
     key = _record_key(repo, number)
     with app_state._task_state_lock:
         hold = ((app_state.state.get("pr_reviews") or {}).get(key) or {}).get("local_hold")
@@ -224,6 +226,7 @@ def _save_checkpoint(repo, number, panel, ident, review, scope):
 
     Raises ReviewPersistenceError and restores memory when the save fails. The
     caller consumes the receipts only after this returns."""
+    app_state.require_pr_state_owner()
     entry = {"identity": ident, "result": review, "request_ids": local_requests.evidence(scope)}
     key = _record_key(repo, number)
     with app_state._task_state_lock:
@@ -260,6 +263,7 @@ def run_panel(repo, number, panel, ident, runner, force=False):
     until the final strict record commits and drops it, so a forced scan cannot
     re-infer a panel the host has not yet committed. A changed head, base or full body
     changes the identity, which invalidates the checkpoint on its own."""
+    app_state.require_pr_state_owner()
     scope = panel_scope(repo, number, panel)
     entry = _checkpoint(repo, number, panel, ident)
     if entry is not None:
@@ -287,6 +291,7 @@ def acknowledge_panel_hold(repo, number, marker_id):
     changes nothing, and keeps the hold. A retry after a failed save is safe:
     the marker row is already gone, so only the hold is cleared. A cached
     unknown-outcome envelope counts as unresolved (local_requests.settled)."""
+    app_state.require_pr_state_owner()
     key = _record_key(repo, number)
     with app_state._task_state_lock:
         hold = ((app_state.state.get("pr_reviews") or {}).get(key) or {}).get("local_hold")

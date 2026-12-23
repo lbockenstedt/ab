@@ -225,7 +225,11 @@ def test_manual_update_runs_blocking_checker_off_the_event_loop(caplog):
     node = next(n for n in ast.parse(source.read_text()).body
                 if isinstance(n, ast.AsyncFunctionDef) and n.name == "update_now")
     node.decorator_list = []
-    ns = {"asyncio": asyncio, "check_for_updates": check, "logger": logging.getLogger("route-test")}
+    async def require_owner():
+        """The isolated route test has no running app owner."""
+
+    ns = {"asyncio": asyncio, "check_for_updates": check, "_require_active_pr_owner": require_owner,
+          "logger": logging.getLogger("route-test")}
     exec(compile(ast.Module(body=[node], type_ignores=[]), str(source), "exec"), ns)
     caplog.set_level(logging.INFO, logger="route-test")
     assert asyncio.run(ns["update_now"]()) == {"status": "success", "message": "No updates available.", "restarting": False}

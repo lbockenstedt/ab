@@ -120,6 +120,9 @@ def routes():
     """Load real dispatch routes with isolated state and a recording fix runner."""
     calls = []
 
+    async def require_owner():
+        """The isolated route test has no running app owner."""
+
     def process_single_issue(repo, number, llm_preference=None):
         """Record routing without starting a fix."""
         calls.append((repo, number, llm_preference))
@@ -131,6 +134,7 @@ def routes():
         threading=SimpleNamespace(Thread=_InlineThread), load_config=lambda: dict(_MANAGED),
         JSONResponse=lambda status_code, content: (status_code, content),
         logger=SimpleNamespace(info=lambda *args: None), process_single_issue=process_single_issue,
+        _require_active_pr_owner=require_owner,
     )
     return ns, calls
 

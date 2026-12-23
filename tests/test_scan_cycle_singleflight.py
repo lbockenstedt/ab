@@ -81,10 +81,14 @@ def test_second_cycle_does_not_duplicate_active_scan_or_publish_idle(scans, manu
         assert entered.wait(10), "first cycle did not reach verification"
         stamp = scans.state["last_run"]
         if manual:
+            async def require_owner():
+                """The isolated route test has no running app owner."""
+
             route_namespace = {
                 "state": scans.state, "run_scan_cycle": scans.run,
                 "threading": SimpleNamespace(Thread=lambda target, daemon:
                                              SimpleNamespace(start=target)),
+                "_require_active_pr_owner": require_owner,
             }
             response = asyncio.run(_function("routes.py", "scan_now", route_namespace)())
         else:

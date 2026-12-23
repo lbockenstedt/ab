@@ -802,52 +802,27 @@ app.include_router(_submission_router)
 # It just stays silent instead of doubling the work.
 # Lock file that only one ab process may hold while running the scan workers.
 _WORKER_LOCK_PATH = os.path.join(CONFIG_DIR, "ab.workers.lock")
-_worker_lock_fh = None   # module-global: holds the flock for the process lifetime
 
 
 def _acquire_worker_singleton():
-    """True if this process may run the scan workers (i.e. it won the flock)."""
-    # Imported lazily; only needed here.
-    global _worker_lock_fh
+    """Claim the worker lock and reload the PR state before starting work."""
+    import pr_state_owner
     try:
-        import fcntl
-        # Open (or create) the lock file.
         os.makedirs(CONFIG_DIR, exist_ok=True)
-        fh = open(_WORKER_LOCK_PATH, "a+")
-        # Try to take the lock without waiting.
-        try:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except (OSError, IOError):
-            # Someone else holds it: read their PID for the log message and give up.
-            try:
-                fh.seek(0)
-                holder = (fh.read() or "").strip() or "unknown"
-            except Exception:  # noqa: BLE001
-                holder = "unknown"
-            fh.close()
-            logger.error(
-                "Scan workers NOT started: another ab process (pid %s) already holds "
-                "%s. Running two sets would double every scan, LLM call and GitHub request. "
-                "This process will serve requests only.", holder, _WORKER_LOCK_PATH)
+        if not pr_state_owner.claim_primary(_WORKER_LOCK_PATH):
+            logger.error("Scan workers NOT started: %s", pr_state_owner.reason())
             return False
-        # Got the lock: record our PID in the file.
-        fh.seek(0)
-        fh.truncate()
-        fh.write(str(os.getpid()))
-        fh.flush()
-        _worker_lock_fh = fh          # keep the fd open or the lock is released
-        return True
-    except Exception as e:  # noqa: BLE001
-        # Fail OPEN: if locking itself is unavailable, preserve the previous
-        # behaviour rather than silently running with no workers at all.
-        logger.warning("Worker single-instance lock unavailable (%s) — starting workers "
-                       "without it.", e)
-        return True
+        _app_state.reload_pr_state_under_ownership()
+    except (OSError, ProcessedStoreError, pr_state_owner.ReviewStateUnavailable) as e:
+        logger.error("Scan workers NOT started: PR state ownership unavailable: %s", e)
+        return False
+    return True
 
 
 # Only the lock holder starts the background workers. Tests set
 # AB_DISABLE_WORKERS: the updater hard-resets the checkout and restarts.
-if not os.environ.get("AB_DISABLE_WORKERS") and _acquire_worker_singleton():
+_owns_worker_state = not os.environ.get("AB_DISABLE_WORKERS") and _acquire_worker_singleton()
+if _owns_worker_state:
     # Start each background worker as a daemon thread.
     from submission_review import submission_review_worker
     threading.Thread(target=submission_review_worker, daemon=True).start()
@@ -871,10 +846,11 @@ if not os.environ.get("AB_DISABLE_WORKERS") and _acquire_worker_singleton():
 
 # Start the Hub WebSocket agent (zero-touch onboarding → admin approval →
 # signed requests for logs + update triggers). No-op if HUB_WS_URL is unset.
-try:
-    _start_hub_agent()
-except Exception as _e:
-    logger.warning(f"Hub agent startup failed (non-fatal): {_e}")
+if _owns_worker_state:
+    try:
+        _start_hub_agent()
+    except Exception as _e:
+        logger.warning(f"Hub agent startup failed (non-fatal): {_e}")
 
 def _access_log_filter(record):
     """Drop routine uvicorn access lines. Successful UI polling and 404

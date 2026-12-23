@@ -159,6 +159,15 @@ def test_unreadable_primary_is_not_treated_as_missing(history, monkeypatch):
     assert not Path("processed_issues.json").exists()
 
 
+def test_dangling_primary_is_not_replaced(history):
+    """A missing symlink target is not an absent authority."""
+    history.unlink()
+    history.symlink_to(history.parent / "missing-history")
+    with pytest.raises(storage.ProcessedUnreadableError):
+        app.update_processed(lambda current: current.clear())
+    assert history.is_symlink()
+
+
 def test_uncoordinated_cwd_authority_fails_closed_without_touching_either_file(history):
     """With the primary absent, a cwd file outside the lock root is never used or replaced."""
     history.unlink()

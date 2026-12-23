@@ -2476,6 +2476,8 @@ _SCAN_CYCLE_LOCK = threading.Lock()
 def run_scan_cycle():
     """Performs a single complete cycle of: Auth -> Label Discovery -> Prod Verification -> Scanning."""
     global state
+    import pr_state_owner
+    pr_state_owner.require_owner()
     # Reload .env and config, mark the cycle as started and load processed issues.
     if not _SCAN_CYCLE_LOCK.acquire(blocking=False):
         logger.info("Scan cycle already running; skipping duplicate request.")

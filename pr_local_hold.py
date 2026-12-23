@@ -47,6 +47,7 @@ def begin_pr_fix(repo, number, head):
     """
     import app_state  # lazy: app_state pulls in the web app, so avoid an import cycle
 
+    app_state.require_pr_state_owner()
     with app_state._task_state_lock:
         rec = _record(app_state, repo, number)
         if not rec:
@@ -82,6 +83,7 @@ def finish_pr_fix(repo, number, marker_id, status=None):
     """
     import app_state  # lazy: avoid the app_state import cycle
 
+    app_state.require_pr_state_owner()
     if status is not None and status not in _VALID_STATUSES:
         raise ValueError("Unknown local fix status: %r" % (status,))
     with app_state._task_state_lock:
@@ -114,6 +116,7 @@ def snapshot_pr_hold(repo, number):
     """
     import app_state  # lazy: avoid the app_state import cycle
 
+    app_state.require_pr_state_owner()
     with app_state._task_state_lock:
         rec = _record(app_state, repo, number)
         if not rec:
@@ -139,6 +142,7 @@ def acknowledge_pr_hold(repo, number, marker_id):
     """
     import app_state  # lazy: avoid the app_state import cycle
 
+    app_state.require_pr_state_owner()
     with app_state._task_state_lock:
         rec = _record(app_state, repo, number)
         if not rec:

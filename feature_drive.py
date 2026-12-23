@@ -505,6 +505,8 @@ def scan_feature_requests(gh, config):
     """Classify marker-gated requests and dispatch safe builds under the same issue claim."""
     # Do nothing unless the feature is on, and not while paused or in a blackout.
     global state
+    import pr_state_owner
+    pr_state_owner.require_owner()
     if not config.get("feature_drive_enabled", False):
         return
     if state.get("paused") or state.get("blackout"):

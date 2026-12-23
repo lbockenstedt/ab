@@ -101,6 +101,7 @@ def main():
     # Canonical path: the shared state lock refuses a symlinked root (macOS temp dirs are).
     tmpdir = os.path.realpath(tempfile.mkdtemp(prefix="bf_config_store_test_"))
     orig_cwd = os.getcwd()
+    owner_fd = None
     try:
         os.chdir(tmpdir)
         ns = _load_ns()
@@ -112,6 +113,10 @@ def main():
         # and never touch the temp-file/os.replace code path under test).
         persistent_dir = os.path.join(tmpdir, "etc_ab")
         os.makedirs(persistent_dir, exist_ok=True)
+        import pr_state_owner
+        assert pr_state_owner.claim_primary(os.path.join(persistent_dir, "ab.workers.lock"))
+        pr_state_owner.activate()
+        owner_fd = pr_state_owner._fd
         ns["CONFIG_DIR"] = persistent_dir
         ns["CONFIG_FILE"] = os.path.join(persistent_dir, "config.json")
         ns["STATE_FILE"] = os.path.join(persistent_dir, "processed_issues.json")
@@ -261,6 +266,8 @@ def main():
                       not os.path.exists(pbad))
 
     finally:
+        if owner_fd is not None:
+            os.close(owner_fd)
         os.chdir(orig_cwd)
         shutil.rmtree(tmpdir, ignore_errors=True)
 
@@ -577,6 +584,27 @@ def test_non_durable_write_does_not_fsync(tmp_path, monkeypatch):
     events = _trace_sync(monkeypatch)
     aw(str(tmp_path / "x.json"), {"a": 1})
     assert events == ["replace"]
+
+
+def test_review_snapshot_writes_are_durable_by_default(tmp_path, monkeypatch):
+    """Any snapshot write can replace another PR's durable checkpoint."""
+    ns = _ns_for(tmp_path, monkeypatch)
+    ns["PR_REVIEWS_FILE"] = str(tmp_path / "pr_reviews.json")
+    events = _trace_sync(monkeypatch)
+    ns["save_pr_reviews"]({"o/r#1": {"head": "abc"}})
+    assert events == ["fsync-file", "replace", "fsync-dir"]
+
+
+@pytest.mark.parametrize("data", ["{", "[]", '{"o/r#1": "invalid"}'])
+def test_strict_review_load_refuses_invalid_file(tmp_path, monkeypatch, data):
+    """Unreadable review evidence cannot become an authoritative empty store."""
+    ns = _ns_for(tmp_path, monkeypatch)
+    path = tmp_path / "pr_reviews.json"
+    ns["PR_REVIEWS_FILE"] = str(path)
+    path.write_text(data)
+    with pytest.raises(ns["ProcessedUnreadableError"]):
+        ns["load_pr_reviews"](strict=True)
+    assert path.read_text() == data
 
 
 def test_durable_pre_replace_failure_keeps_old_data(tmp_path, monkeypatch):

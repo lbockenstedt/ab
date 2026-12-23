@@ -591,7 +591,9 @@ def _read_processed_authority():
     processes, so fail closed without reading, creating or changing either file."""
     try:
         return _read_processed_file(STATE_FILE), True
-    except FileNotFoundError:
+    except FileNotFoundError as e:
+        if os.path.lexists(STATE_FILE):
+            raise ProcessedUnreadableError(f"{STATE_FILE}: dangling symlink") from e
         if os.path.lexists("processed_issues.json") and not _fallback_coordinated():
             raise ProcessedFallbackUncoordinated(
                 "primary history is absent and the cwd processed_issues.json is outside "
@@ -664,28 +666,32 @@ def save_processed(processed):
         _, primary_exists = _read_processed_authority()
         _write_processed(processed, primary_exists)
 
-def load_pr_reviews():
+def load_pr_reviews(*, strict=False):
     """Load the persisted PR pre-review store (keyed 'repo#number').
 
     pr_reviews used to be in-memory only, so it reset to {} on every restart.
     Terminal PRs (merged/denied) are closed and never re-scanned, so after a
     restart they vanished from the list entirely; approved-but-open PRs lost
     their APPROVED badge. Persisting the store fixes that."""
-    # Read the file if present; only a dict is accepted.
-    if os.path.exists(PR_REVIEWS_FILE):
-        try:
-            with open(PR_REVIEWS_FILE, "r") as f:
-                data = json.load(f)
-                if isinstance(data, dict):
-                    return data
-        # A bad file is logged and treated as empty.
-        except Exception as e:
-            logger.error(f"Error loading PR reviews from {PR_REVIEWS_FILE}: {e}")
-    # No saved reviews.
+    try:
+        with open(PR_REVIEWS_FILE, "r") as f:
+            data = json.load(f)
+        if not isinstance(data, dict) or any(not isinstance(value, dict) for value in data.values()):
+            raise ValueError("expected an object containing PR review records")
+        return data
+    except FileNotFoundError as e:
+        if not os.path.lexists(PR_REVIEWS_FILE):
+            return {}
+        error = e
+    except (OSError, ValueError, TypeError) as e:
+        error = e
+    logger.error(f"Error loading PR reviews from {PR_REVIEWS_FILE}: {error}")
+    if strict:
+        raise ProcessedUnreadableError(f"{PR_REVIEWS_FILE}: {error}") from error
     return {}
 
 
-def save_pr_reviews(pr_reviews, durable=False):
+def save_pr_reviews(pr_reviews, durable=True):
     """Persist the PR pre-review store so merged/denied/approved survive restarts.
 
     Written via a temp file + os.replace (see save_config) so a crash mid-write
@@ -693,6 +699,8 @@ def save_pr_reviews(pr_reviews, durable=False):
     Errors propagate: callers must not treat a failed approval write as success.
     ``durable=True`` also fsyncs, for evidence that gates retiring a receipt.
     """
+    import pr_state_owner
+    pr_state_owner.require_owner()
     # Log and propagate failure to the review-state caller.
     try:
         _atomic_write_json(PR_REVIEWS_FILE, pr_reviews, durable=durable)
@@ -729,6 +737,8 @@ def load_pr_merge_ledger():
 def save_pr_merge_ledger(ledger):
     """Persist the lifetime merge ledger. Sets are stored as sorted lists so the
     file is stable/diffable and does not churn on every write."""
+    import pr_state_owner
+    pr_state_owner.require_owner()
     # Atomic write of sorted lists; failures are logged, not raised.
     try:
         _atomic_write_json(PR_MERGE_LEDGER_FILE,
@@ -815,44 +825,120 @@ def save_update_state(state):
         logger.error(f"Error saving update state: {e}")
 
 
-def load_feature_publications():
-    """Load unrecorded / pending feature publications for cross-cycle recovery."""
-    for path in (FEATURE_JOURNAL_FILE, "feature_publications.json"):
-        if os.path.exists(path):
-            try:
-                with open(path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                if isinstance(data, dict):
-                    return data
-            except Exception as e:
-                logger.warning(f"Error reading feature publications journal from {path}: {e}")
-    return {}
+# cwd copy of the journal: read as authority only when cwd is the lock root, never written.
+_FEATURE_JOURNAL_CWD = "feature_publications.json"
 
 
-def save_feature_publications(publications):
-    """Atomically persist feature publications journal."""
+def _read_feature_journal_file(path):
+    """Read one publication journal strictly: an object of issue id -> record object.
+
+    A missing file raises FileNotFoundError. Invalid JSON or the wrong shape raises
+    ProcessedUnreadableError, never an empty journal, so a later write cannot
+    replace the real entries with nothing."""
     try:
-        try:
-            _atomic_write_json(FEATURE_JOURNAL_FILE, publications)
-        except OSError:
-            _atomic_write_json("feature_publications.json", publications)
-    except Exception as e:
-        logger.warning(f"Error saving feature publications journal: {e}")
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict) or any(not isinstance(v, dict) for v in data.values()):
+            raise ValueError("expected an object of publication records")
+        return data
+    except FileNotFoundError:
+        raise
+    except (OSError, ValueError, TypeError) as e:
+        raise ProcessedUnreadableError(f"{path}: {e}") from e
+
+
+def _load_feature_journal():
+    """Return the authoritative journal, failing closed rather than guessing.
+
+    The primary wins whenever it exists. Only a missing primary reads as empty, and
+    only when no cwd copy exists. A cwd copy outside the lock root cannot be
+    coordinated across processes, so it raises ProcessedFallbackUncoordinated
+    without reading or changing either file."""
+    try:
+        return _read_feature_journal_file(FEATURE_JOURNAL_FILE)
+    except FileNotFoundError:
+        # open() fails the same way for a dangling symlink. That path exists but cannot
+        # be read, so a write would replace the link: fail closed instead of "absent".
+        if os.path.lexists(FEATURE_JOURNAL_FILE):
+            raise ProcessedUnreadableError(f"{FEATURE_JOURNAL_FILE}: dangling symlink")
+    if not os.path.lexists(_FEATURE_JOURNAL_CWD):
+        return {}
+    if not _fallback_coordinated():
+        raise ProcessedFallbackUncoordinated(
+            "primary feature publications journal is absent and the cwd "
+            f"{_FEATURE_JOURNAL_CWD} is outside the shared lock root {_state_root()}; "
+            "refusing to use or replace it")
+    try:
+        return _read_feature_journal_file(_FEATURE_JOURNAL_CWD)
+    except FileNotFoundError:
+        raise ProcessedUnreadableError(f"{_FEATURE_JOURNAL_CWD}: dangling symlink")
+
+
+def load_feature_publications():
+    """Return the authoritative publication journal for cross-cycle recovery.
+
+    Strict: an unreadable or invalid journal raises ProcessedStoreError (logged at
+    ERROR) and is never treated as empty. The read holds the same shared-store lock
+    as the writers, so it never sees a half-applied update from another process."""
+    try:
+        with shared_store_transaction(FEATURE_JOURNAL_FILE):
+            return _load_feature_journal()
+    except ProcessedStoreError as e:
+        logger.error(f"Feature publications journal unreadable; not using it: {e}")
+        raise
+
+
+def _update_feature_journal(issue_id, mutate):
+    """Apply mutate(journal) to a fresh read and durably publish it; return success.
+
+    mutate edits the dict in place and returns True only when it changed something.
+    The read, the change and the durable write all run inside
+    shared_store_transaction(FEATURE_JOURNAL_FILE), so concurrent threads and processes
+    cannot lose each other's entries. No network call runs while the lock is held.
+
+    Callers ignore the result, so an expected storage or serialization failure is
+    logged at ERROR and returned as False rather than raised. That covers the store
+    errors (lock, unreadable or uncoordinated journal, ambiguous durable write), OSError
+    from the write, and TypeError/ValueError from a non-JSON detail. Nothing is written
+    when the read fails, and an ambiguous durable write is reported as False, never as
+    success. Any other exception is a programming error and still propagates."""
+    try:
+        with shared_store_transaction(FEATURE_JOURNAL_FILE):
+            current = _load_feature_journal()
+            if not mutate(current):
+                return True
+            _atomic_write_json(FEATURE_JOURNAL_FILE, current, durable=True)
+        return True
+    except (ProcessedStoreError, OSError, TypeError, ValueError) as e:
+        logger.error(f"Feature publication journal not updated for {issue_id}: {e}")
+        return False
 
 
 def record_feature_publication(issue_id: str, details: dict):
-    """Record a publication in the journal for cross-cycle durability."""
-    current = load_feature_publications()
-    current[issue_id] = {**current.get(issue_id, {}), **details, "recorded_at": datetime.now().isoformat()}
-    save_feature_publications(current)
+    """Record a publication in the journal for cross-cycle durability.
+
+    Merges details into any existing entry for the same issue and leaves other issues
+    untouched. Returns True once durably written, False (logged at ERROR) otherwise."""
+    def mutate(journal):
+        """Merge the details into this issue's entry."""
+        journal[issue_id] = {**journal.get(issue_id, {}), **details,
+                             "recorded_at": datetime.now().isoformat()}
+        return True
+    return _update_feature_journal(issue_id, mutate)
 
 
 def clear_feature_publication(issue_id: str):
-    """Clear an issue from the publication journal once terminal storage succeeds."""
-    current = load_feature_publications()
-    if issue_id in current:
-        current.pop(issue_id, None)
-        save_feature_publications(current)
+    """Clear an issue from the publication journal once terminal storage succeeds.
+
+    Returns True when the issue is gone (including when it was never there), False
+    (logged at ERROR) when the journal could not be durably updated."""
+    def mutate(journal):
+        """Remove this issue's entry if present; report whether anything changed."""
+        if issue_id not in journal:
+            return False
+        del journal[issue_id]
+        return True
+    return _update_feature_journal(issue_id, mutate)
 
 
 def get_version():
@@ -929,7 +1015,6 @@ __all__ = [
     "save_update_state",
     "FEATURE_JOURNAL_FILE",
     "load_feature_publications",
-    "save_feature_publications",
     "record_feature_publication",
     "clear_feature_publication",
     "get_version",

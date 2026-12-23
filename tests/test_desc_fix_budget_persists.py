@@ -41,6 +41,7 @@ def pr_env():
         "state": state,
         "_task_state_lock": threading.Lock(),
         "datetime": datetime,
+        "require_pr_state_owner": lambda: None,
         "save_pr_reviews": lambda x: None,
         "_PR_REVIEWS_MAX": 100,
         "logger": _DummyLogger(),

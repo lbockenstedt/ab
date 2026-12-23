@@ -9,7 +9,8 @@ from fastapi import Request, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from github import Github
 from app_state import (ReviewPersistenceError, activity_feed_items, approve_pr_override,
-                       mark_pr_approved, pr_approval_snapshot, pr_override_snapshot, update_pr_review)
+                       mark_pr_approved, pr_approval_snapshot, pr_override_snapshot, require_pr_state_owner,
+                       update_pr_review)
 from pr_actions import approve_pr, merge_pr
 from branch_policy import parse_names as parse_branch_names
 from fix_engine import (_claim_issues, _release_issues, unreconciled_publication, _publication_refusal,
@@ -22,6 +23,14 @@ from fastapi import APIRouter
 
 # Router that main.app includes.
 router = APIRouter()
+
+
+async def _require_active_pr_owner():
+    """Return an actionable error instead of starting work from a stale snapshot."""
+    try:
+        await asyncio.to_thread(require_pr_state_owner)
+    except ReviewPersistenceError as exc:
+        raise HTTPException(503, "PR review state is read-only in this process") from exc
 
 
 def _model_stage_rows(config, model_options):
@@ -684,6 +693,7 @@ async def toggle_blackout():
 @router.get("/api/pr-review/override-preview")
 async def pr_review_override_preview(repo: str, number: int):
     """Return the reviewed findings and identity for a human override."""
+    await _require_active_pr_owner()
     import pr_override_gate
     config = await asyncio.to_thread(load_config)
     if config.get("pr_review_human_override_enabled") is not True:
@@ -708,6 +718,7 @@ async def pr_review_override_preview(repo: str, number: int):
 @router.post("/api/pr-review/override")
 async def pr_review_override(request: Request):
     """Record an explicit, head-bound human override without merging the PR."""
+    await _require_active_pr_owner()
     import auth
     import pr_override_gate
     # Validate the explicit decision against the review shown to the operator.
@@ -783,6 +794,7 @@ async def pr_review_approve(request: Request):
     the ONLY other caller of approve_pr is feature auto-drive's own narrow,
     opt-in auto-merge exception (pr_review._maybe_auto_merge — see that
     module's docstring), which never touches human-authored PRs."""
+    await _require_active_pr_owner()
     # Read the repo and PR number.
     try:
         data = await request.json()
@@ -854,6 +866,7 @@ async def pr_review_merge(request: Request):
     docstring), which never touches human-authored PRs and still goes
     through this SAME "must be Approved first" guard, not around it. Returns
     the GitHub error if the PR isn't mergeable (conflicts / required checks)."""
+    await _require_active_pr_owner()
     # Read the repo and PR number.
     try:
         data = await request.json()
@@ -890,6 +903,7 @@ async def pr_review_deny(request: Request):
     """Human 'Deny' for a reviewed PR — closes it on GitHub (no merge) + labels it
     'ab-denied' + a comment, and flags it DENIED in the list (kept, badged).
     Only a human denies; AppBuilder never does."""
+    await _require_active_pr_owner()
     # Read the repo and PR number.
     try:
         data = await request.json()
@@ -1179,6 +1193,7 @@ async def pr_review_reprocess(request: Request):
     cadence doesn't mean waiting up to an hour. Refuses on an already-merged
     PR — nothing to reprocess, the code is final. Runs off-thread (an LLM
     panel pass can take a while) so the request returns immediately."""
+    await _require_active_pr_owner()
     # Read the repo and PR number.
     try:
         data = await request.json()
@@ -1209,6 +1224,7 @@ async def pr_review_reprocess(request: Request):
 @router.post("/api/pr-review/acknowledge-local-hold")
 async def pr_review_acknowledge_local_hold(request: Request):
     """Clear a specific PR hold only after an operator confirms the request stopped."""
+    await _require_active_pr_owner()
     try:
         data = await request.json()
         repo_name = (data.get("repo") or "").strip()
@@ -1265,6 +1281,7 @@ async def pr_review_fix(request: Request):
     Runs off-thread (LLM fix + review + QA verify can take a while); result is
     posted as a PR comment and the review is reprocessed automatically, so the
     UI picks it up on the next refresh."""
+    await _require_active_pr_owner()
     # Read the repo and PR number.
     try:
         data = await request.json()
@@ -5208,6 +5225,7 @@ def _resolve_issue_claimed(issue_id):
 @router.post("/update_now")
 async def update_now():
     """Check for an AppBuilder update now."""
+    await _require_active_pr_owner()
     updated, msg = await asyncio.to_thread(check_for_updates, manual=True)
     logger.info(f"Manual update check: {msg}")
     # restarting: an update was applied and the restart is scheduled; the WebUI shows its splash.
@@ -5233,6 +5251,7 @@ async def clear_credit_cooldown(n: int):
 @router.post("/trigger_fix")
 async def trigger_fix(request: Request):
     """Start a fix for one issue in the background."""
+    await _require_active_pr_owner()
     # Read the repo, issue and preferred LLM.
     data = await request.json()
     repo_name = data.get("repo_name")
@@ -5261,6 +5280,7 @@ async def trigger_fix(request: Request):
 @router.post("/scan_now")
 async def scan_now():
     """Start a scan cycle in the background."""
+    await _require_active_pr_owner()
     # Run it in the background.
     threading.Thread(target=run_scan_cycle, daemon=True).start()
     return {"status": "triggered", "message": "Manual scan requested; an active cycle continues without duplication."}
@@ -5306,6 +5326,7 @@ async def get_fix_outcomes(days: int = 30):
 @router.post("/retry_issue")
 async def retry_issue(request: Request):
     """Retry the fix for one issue in the background."""
+    await _require_active_pr_owner()
     # Read the issue id.
     data = await request.json()
     issue_id = data.get("issue_id")
@@ -5429,6 +5450,7 @@ async def reopen_issue(request: Request):
     verified in its sandbox but the push never landed). Reopens the issue, strips
     the ``ab-closed`` / ``ab-dismissed`` labels that suppress
     re-processing, clears its stored processed state, and kicks off a fresh fix."""
+    await _require_active_pr_owner()
     # Read and check the issue id.
     data = await request.json()
     issue_id = data.get("issue_id")
@@ -5560,6 +5582,7 @@ def _reopen_issue_claimed(issue_id):
 @router.post("/retry_all_failed")
 async def retry_all_failed(request: Request):
     """Retries all issues that currently have a 'failed' or 'non-actionable' status with a given LLM preference."""
+    await _require_active_pr_owner()
     # Read the preferred LLM.
     data = await request.json()
     llm_pref = data.get("llm_preference")
@@ -5789,6 +5812,7 @@ async def chat_confirm_fix(request: Request):
     the request). Returns the pipeline's own issue_id task_id so the UI can watch
     progress via /api/task-details. Never returns any API key.
     """
+    await _require_active_pr_owner()
     # Read and check the token.
     try:
         data = await request.json()

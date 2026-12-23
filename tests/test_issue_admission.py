@@ -22,6 +22,7 @@ def history(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "persistent").mkdir()
     monkeypatch.setattr(storage, "STATE_FILE", str(tmp_path / "persistent" / "processed_issues.json"))
+    monkeypatch.setattr(storage, "FEATURE_JOURNAL_FILE", str(tmp_path / "persistent" / "feature_publications.json"))
     monkeypatch.setattr(local_requests, "PATH", str(tmp_path / "persistent" / "local_requests.json"))
     monkeypatch.setattr(app, "state", {})
     storage.save_processed({})

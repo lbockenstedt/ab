@@ -25,6 +25,7 @@ import feature_boundary
 
 
 def _load_ns():
+    sys.modules["pr_state_owner"] = SimpleNamespace(require_owner=lambda: None)
     fd_src = open("feature_drive.py").read()
     fe_src = open("fix_engine.py").read()
     fd_tree = ast.parse(fd_src)

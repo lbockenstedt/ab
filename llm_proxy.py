@@ -139,6 +139,8 @@ def _proxy_fix_proposal(descriptor: Dict[str, Any], text: str,
 
     # ── Full autonomy (opt-in): trigger the real pipeline in the background ──
     try:
+        import pr_state_owner
+        pr_state_owner.require_owner()
         from fix_engine import process_single_issue
 
         def _run():

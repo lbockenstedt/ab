@@ -76,7 +76,7 @@ from datetime import timedelta
 # AppBuilder helpers: repos, shared state, guardrails, PR actions and the deterministic checks.
 from github_ops import get_monitored_repos
 from app_state import (ReviewPersistenceError, update_task_state, set_task_step, record_pr_review,
-                       update_pr_review, mark_pr_approved, state)
+                       update_pr_review, mark_pr_approved, require_pr_state_owner, state)
 import feature_boundary
 import feature_allowlist
 import fix_failures
@@ -2333,6 +2333,7 @@ def _review_one(gh, repo, pr, config, force=False):
     hasn't changed since the last scan — for when the underlying code (a repo
     twin, a route the panel couldn't see) changed without this PR's own head
     moving, or the operator just doesn't want to wait for the next poll cycle."""
+    require_pr_state_owner()
     # Skip drafts.
     if getattr(pr, "draft", False):
         return  # skip WIP drafts
@@ -2720,6 +2721,7 @@ def fix_pr_description(repo_full_name, number, config=None, used_model_out=None)
     See _fix_pr_description_locked for the contract. ``used_model_out`` (optional)
     receives ``local_dispatch_status`` / ``local_dispatch_head`` for a local outcome.
     """
+    require_pr_state_owner()
     from fix_engine import _claim_issue, _release_issue
     # The same claim fix_one_pr takes, so a description fix and a code fix never overlap.
     lock_id = "pr-fix:%s#%s" % (repo_full_name, number)
@@ -2924,6 +2926,7 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
     rejection (surfaced to the UI, not an error). Raises only on setup failure
     (bad token/repo/PR number), same contract as reprocess_one_pr.
     """
+    require_pr_state_owner()
     # Imported here because they are only needed for a fix (and to avoid cycles).
     import git
     import tempfile

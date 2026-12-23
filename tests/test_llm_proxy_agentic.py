@@ -117,6 +117,7 @@ def main():
     fake_fix_engine = types.ModuleType("fix_engine")
     fake_fix_engine.process_single_issue = _fake_psi
     sys.modules["fix_engine"] = fake_fix_engine
+    sys.modules["pr_state_owner"] = types.SimpleNamespace(require_owner=lambda: None)
 
     desc = {"kind": "confirm_fix", "repo": "o/r", "number": 42,
             "title": "some ordinary bug", "llm_preference": "cloud"}

@@ -28,6 +28,10 @@ class Logger:
         return lambda *args, **kwargs: None
 
 
+async def _owned_route():
+    """Stub ownership for the extracted route behavior tests."""
+
+
 def extract(path, names, ns):
     """Compile selected real definitions, without importing the live app."""
     tree = ast.parse(open(path, encoding="utf-8").read())
@@ -69,6 +73,8 @@ class Env:
         self.ns = {"state": self.state, "_task_state_lock": threading.Lock(),
                    "_UNSPECIFIED_HEAD": object(), "logger": Logger(),
                    "_stamp_pr_state": lambda *a: None,
+                   "require_pr_state_owner": lambda: None,
+                   "_require_active_pr_owner": _owned_route,
                    "save_pr_reviews": lambda state: self.saved.append(dict(state["o/r#1"]))}
         extract("app_state.py", {"ReviewPersistenceError", "pr_approval_snapshot", "mark_pr_approved"}, self.ns)
         self.ns.update({"GithubException": GithubException,

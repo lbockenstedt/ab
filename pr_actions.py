@@ -29,7 +29,7 @@ from github import GithubException
 # Shared app logger.
 from main import logger
 # Persists merge/approval facts onto the stored PR review record.
-from app_state import update_pr_review, pr_approval_snapshot, mark_pr_approved
+from app_state import update_pr_review, pr_approval_snapshot, mark_pr_approved, require_pr_state_owner
 # Creates the approval label in a repo if it does not exist yet.
 from github_ops import _ensure_label
 # Allowlist deciding which branches may be deleted after a merge.
@@ -503,6 +503,7 @@ def approve_pr(gh, repo_name, number, *, actor="human"):
     what makes merge_pr's approval guard genuinely pass rather than being
     bypassed). Returns (repo, pr) PyGithub objects for the caller's own
     follow-up (e.g. applying further labels)."""
+    require_pr_state_owner()
     # Load the repo and PR.
     repo = gh.get_repo(repo_name)
     pr = repo.get_pull(number)
@@ -568,6 +569,7 @@ def _delete_pr_branch(repo, pr):
 
 def merge_pr(gh, repo_name, number, *, expected_head=None, fix_claimed=False):
     """Serialize merges with review and fix work."""
+    require_pr_state_owner()
     import pr_override_gate
     try:
         with pr_override_gate.claim(repo_name, number, fix_claimed=fix_claimed):

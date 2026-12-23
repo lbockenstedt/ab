@@ -281,7 +281,8 @@ def test_record_pr_review_preserves_blocked_reason_for_same_head():
     src = _extract("app_state.py", set(), {"record_pr_review", "_panel_dissent_stats", "_stamp_pr_state"})
     state = {"pr_reviews": {}}
     ns = {"state": state, "_task_state_lock": threading.Lock(), "datetime": datetime,
-          "save_pr_reviews": lambda x: None, "_PR_REVIEWS_MAX": 100, "logger": _Logger()}
+          "require_pr_state_owner": lambda: None, "save_pr_reviews": lambda x: None,
+          "_PR_REVIEWS_MAX": 100, "logger": _Logger()}
     exec(src, ns)
     rec = ns["record_pr_review"]
     rec("owner/repo", 7, "t", "u", [], HEAD)

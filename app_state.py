@@ -296,6 +296,7 @@ def record_pr_review(repo, number, title, url, findings, head_sha, summary="", r
     the record. When given, a per-panel retry count only carries over if the stored
     identity matches, so a changed input starts a fresh retry budget. None (legacy
     callers) keeps the head-only carry."""
+    require_pr_state_owner()
     # The shared progress rule; imported here so this function stays loadable on its own.
     import review_progress
     # state is the module-level dict; we mutate it in place.
@@ -746,8 +747,18 @@ class ReviewPersistenceError(RuntimeError):
     """A reviewed-head approval could not be persisted."""
 
 
+def require_pr_state_owner():
+    """Refuse actions against a PR snapshot this process does not own."""
+    import pr_state_owner
+    try:
+        pr_state_owner.require_owner()
+    except pr_state_owner.ReviewStateUnavailable as exc:
+        raise ReviewPersistenceError(str(exc)) from exc
+
+
 def pr_approval_snapshot(repo, number):
     """Read the reviewed head and approval together under the review lock."""
+    require_pr_state_owner()
     with _task_state_lock:
         rec = (state.get("pr_reviews") or {}).get("%s#%s" % (repo, number)) or {}
         override = rec.get("human_override") or {}
@@ -777,6 +788,7 @@ def _override_snapshot(rec):
 
 def pr_override_snapshot(repo, number):
     """Return a review and its fingerprint under the state lock."""
+    require_pr_state_owner()
     with _task_state_lock:
         rec = (state.get("pr_reviews") or {}).get("%s#%s" % (repo, number))
         if (not rec or not rec.get("head") or rec.get("approved") or rec.get("merged")
@@ -788,6 +800,7 @@ def pr_override_snapshot(repo, number):
 
 def approve_pr_override(repo, number, *, head, fingerprint, actor, reason):
     """Persist a human override only for the unchanged review and head."""
+    require_pr_state_owner()
     with _task_state_lock:
         # Compare the complete reviewed snapshot while the record is locked.
         rec = (state.get("pr_reviews") or {}).get("%s#%s" % (repo, number))
@@ -816,6 +829,7 @@ def approve_pr_override(repo, number, *, head, fingerprint, actor, reason):
 def mark_pr_approved(repo, number, approved=True, *, expected_head=_UNSPECIFIED_HEAD,
                      expected_override=_UNSPECIFIED_HEAD):
     """Compare-and-set approval for a reviewed head; unconditional revoke remains supported."""
+    require_pr_state_owner()
     try:
         with _task_state_lock:
             rec = (state.get("pr_reviews") or {}).get("%s#%s" % (repo, number))
@@ -895,6 +909,7 @@ def update_pr_review(repo, number, **fields):
     """Merge fields (e.g. merged=True, denied=True) into a reviewed-PR record,
     KEEPING it in the list (so merged/denied PRs stay visible with a badge instead
     of vanishing). Returns True if the record existed."""
+    require_pr_state_owner()
     # state is the module-level dict; we mutate it in place.
     global state
     # Records are keyed "owner/repo#number".
@@ -1140,6 +1155,19 @@ state = {
 # Seed the rendered totals once at boot so the badges are correct before the
 # first merge of this process (which is what would otherwise populate them).
 state["pr_merge_totals"] = pr_merge_totals()
+
+
+def reload_pr_state_under_ownership():
+    """Replace the import-time snapshot only after acquiring the worker lock."""
+    import pr_state_owner
+    pr_state_owner.require_loading()
+    reviews = load_pr_reviews(strict=True)
+    ledger = _seed_merge_ledger(load_pr_merge_ledger(), reviews)
+    with _task_state_lock:
+        state["pr_reviews"] = reviews
+        state["pr_merge_ledger"] = ledger
+        state["pr_merge_totals"] = pr_merge_totals()
+        pr_state_owner.activate()
 
 
 def update_processed(mutator):

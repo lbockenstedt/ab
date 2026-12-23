@@ -16,11 +16,14 @@ def track(function):
     def wrapped(*args, **kwargs):
         """Wait for an update transaction before admitting a new fix owner."""
         global _active
+        import pr_state_owner
+        pr_state_owner.require_owner()
         depth = getattr(_local, "depth", 0)
         # Admission and the updater's idle check share the same condition.
         with _condition:
             while not depth and _barrier is not None:
                 _condition.wait()
+            pr_state_owner.require_owner()
             if not depth:
                 _active += 1
             _local.depth = depth + 1
@@ -39,6 +42,8 @@ def track(function):
 def begin_update(force=False):
     """Reserve admissions atomically; an override may interrupt existing owners."""
     global _barrier
+    import pr_state_owner
+    pr_state_owner.require_owner()
     with _condition:
         if _barrier not in (None, "recovery") or (_active and not force):
             return False
