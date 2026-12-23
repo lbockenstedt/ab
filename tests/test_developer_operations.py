@@ -302,6 +302,17 @@ def test_review_dispatch_is_durable_and_not_a_claim_of_approval(operation):
     assert not store.process_review_once(review_ready=lambda _: True, reviewer=lambda *_: None)
 
 
+def test_unavailable_review_does_not_dispatch_pending_work(operation):
+    """A disabled review gate keeps existing pending reviews on hold."""
+    store, _, _, _, authorize, create = operation
+    create()
+    result = _create_pr(operation)
+    calls = []
+    assert not store.process_review_once(review_ready=lambda _: False, reviewer=lambda *args: calls.append(args))
+    assert calls == []
+    assert store.status(request_id=result["id"], authorize=authorize)["review_status"] == "pending"
+
+
 def test_review_failure_is_held_without_automatic_replay(operation):
     """A reviewer exception may have caused side effects and must not be replayed."""
     store, _, _, _, authorize, create = operation

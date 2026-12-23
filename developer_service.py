@@ -19,7 +19,6 @@ def build_developer_server():
     from developer_transport import make_developer_server
     from github_ops import repo_in_fix_scope
     from pr_review import reprocess_one_pr
-    from submission_publish import _review_configured
 
     graph = oidc.get_oidc_config()
     if (not all(isinstance(settings.get(key), str) and settings[key]
@@ -44,10 +43,14 @@ def build_developer_server():
         """Run AppBuilder's existing review flow with the current configuration."""
         reprocess_one_pr(repository, number, config=load_config())
 
+    def review_unavailable(config, repository):
+        """Hold PR creation and review dispatch until their race is addressed."""
+        return False
+
     app = create_developer_app(
         load_config=load_config, graph_config=oidc.get_oidc_config,
         resolve_repository=repo_in_fix_scope, github_client=github_client,
-        operations=journal, review_ready=_review_configured, reviewer=reviewer,
+        operations=journal, review_ready=review_unavailable, reviewer=reviewer,
     )
     transport = settings.get("transport") or {}
     return make_developer_server(

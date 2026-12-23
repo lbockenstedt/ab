@@ -16,6 +16,7 @@ def test_service_is_not_built_when_disabled(monkeypatch):
 
 def test_service_assembly_requires_private_journal(tmp_path, monkeypatch):
     """Assembly fails closed without a durable journal and never starts the server."""
+    import developer_api
     import developer_transport
     import oidc
     from developer_operations import OperationError
@@ -29,10 +30,12 @@ def test_service_assembly_requires_private_journal(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "config_store", SimpleNamespace(CONFIG_DIR=str(tmp_path)))
     monkeypatch.setitem(sys.modules, "github_ops", SimpleNamespace(repo_in_fix_scope=lambda *_: None))
     monkeypatch.setitem(sys.modules, "pr_review", SimpleNamespace(reprocess_one_pr=lambda *_, **__: None))
-    monkeypatch.setitem(sys.modules, "submission_publish", SimpleNamespace(_review_configured=lambda *_: True))
     monkeypatch.setattr(oidc, "get_oidc_config",
                         lambda: SimpleNamespace(tenant_id="tenant", has_credential=lambda: True))
     built = []
+    app_config = {}
+    monkeypatch.setattr(developer_api, "create_developer_app",
+                        lambda **kwargs: app_config.update(kwargs) or object())
     monkeypatch.setattr(developer_transport, "make_developer_server",
                         lambda app, **kwargs: built.append((app, kwargs)) or "not-started")
     with pytest.raises(OperationError, match="journal is missing"):
@@ -43,3 +46,4 @@ def test_service_assembly_requires_private_journal(tmp_path, monkeypatch):
     journal.chmod(0o600)
     assert developer_service.build_developer_server() == "not-started"
     assert built[0][1]["peer_pins"] == ["a" * 64]
+    assert app_config["review_ready"]({"pr_review_enabled": True}, "example/repo") is False
