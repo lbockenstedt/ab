@@ -753,7 +753,8 @@ def test_issue_capacity_wait_preserves_fix_and_resumes_review(monkeypatch):
     fix_engine.process_single_issue("o/r", 1)
     assert calls == ["generate"]
     record = records["o/r:1"]
-    assert record["status"] == "awaiting_human"
+    assert record["status"] == "awaiting_local"
+    assert record["local_retry_attempts"] == 1
     assert record["pending_fix"]["fixes"] == {"a.py": "x"}
 
     record["status"] = "awaiting_local"
@@ -775,11 +776,11 @@ def test_issue_capacity_wait_preserves_fix_and_resumes_review(monkeypatch):
     assert calls == ["generate", "deferred", "deferred"]
 
 
-@pytest.mark.parametrize("error,status", [
-    ("LmPoolDeferred", "awaiting_local"),
-    ("LmPoolDispatchUnknown", "awaiting_human"),
+@pytest.mark.parametrize("error,status,expected_retries", [
+    ("LmPoolDeferred", "awaiting_local", 0),
+    ("LmPoolDispatchUnknown", "awaiting_local", 1),
 ])
-def test_issue_triage_local_signal_is_persisted_without_a_fix_attempt(monkeypatch, error, status):
+def test_issue_triage_local_signal_is_persisted_without_a_fix_attempt(monkeypatch, error, status, expected_retries):
     import main  # noqa: F401
     import fix_engine
     import llm_client
@@ -804,7 +805,7 @@ def test_issue_triage_local_signal_is_persisted_without_a_fix_attempt(monkeypatc
     fix_engine.process_single_issue("o/r", 1)
     record = records["o/r:1"]
     assert record["status"] == status
-    assert record["auto_retries"] == (0 if status == "awaiting_local" else 1)
+    assert record["auto_retries"] == expected_retries
 
 
 def test_interrupted_issue_run_is_held_without_redispatch(monkeypatch):
@@ -1127,9 +1128,14 @@ def test_issue_cloud_coding_requires_two_completed_stagnant_failures(monkeypatch
 
 @pytest.mark.parametrize("error,status,notified", [
     ("LmPoolDeferred", "awaiting_local", False),
-    ("LmPoolDispatchUnknown", "awaiting_human", True),
+    ("LmPoolDispatchUnknown", "awaiting_local", False),
 ])
-def test_capacity_and_unknown_dispatch_never_replay(monkeypatch, error, status, notified):
+def test_capacity_and_unknown_dispatch_are_retried_not_frozen(monkeypatch, error, status, notified):
+    """A pool signal during fix generation routes the issue to a retryable
+    state instead of freezing it. Capacity waits (deferred) and unknown
+    dispatches alike now resume through the local retry lane; neither posts a
+    human-hold notification on the first signal — only an exhausted dispatch
+    retry budget escalates (see the budget-exhaustion test below)."""
     import main  # noqa: F401  (import order: main before llm_client avoids a cycle)
     import llm_client
     records = {"o/r:1": {"status": "failed", "auto_retries": 0}}
@@ -1145,6 +1151,135 @@ def test_capacity_and_unknown_dispatch_never_replay(monkeypatch, error, status, 
     assert records["o/r:1"]["status"] == status
     assert bool(issue.posted["labels"]) is notified
     assert bool(issue.posted["comments"]) is notified
+
+
+@pytest.mark.parametrize("error,status,notified", [
+    ("LmPoolDeferred", "awaiting_local", False),
+    ("LmPoolDispatchUnknown", "awaiting_human", True),
+])
+def test_dispatch_retry_budget_exhaustion_escalates_to_human(monkeypatch, error, status, notified):
+    """Once an unknown dispatch's bounded retry budget is spent the issue is
+    handed to a person exactly once (label + comment) instead of looping or
+    freezing silently. A capacity wait never spends the dispatch budget, so it
+    stays retryable even with the counter pre-loaded."""
+    import main  # noqa: F401
+    import llm_client
+    # Pre-load the record at the dispatch retry budget (lm_dispatch_retry_max
+    # defaults to 5) so the next unknown dispatch exhausts it and escalates.
+    records = {"o/r:1": {"status": "failed", "auto_retries": 0, "local_retry_attempts": 5}}
+    issue = _hold_issue()
+    calls = []
+
+    def generate(*args, **kwargs):
+        calls.append(error)
+        raise getattr(llm_client, error)("local request")
+
+    _run_issue_with_fake_pool(monkeypatch, records, issue, generate)
+    assert calls == [error]
+    record = records["o/r:1"]
+    assert record["status"] == status
+    # A capacity wait never touches the dispatch counter; an unknown one spends it.
+    assert record.get("local_retry_attempts") == (5 if error == "LmPoolDeferred" else 6)
+    assert bool(issue.posted["labels"]) is notified
+    assert bool(issue.posted["comments"]) is notified
+
+
+def test_dispatch_retry_boundary_stays_retryable_at_the_budget(monkeypatch):
+    """Budget=5 means five retries: the attempt landing exactly on the budget
+    is still retryable, and only the one past it escalates."""
+    import main  # noqa: F401
+    import llm_client
+    records = {"o/r:1": {"status": "failed", "auto_retries": 0, "local_retry_attempts": 4}}
+    issue = _hold_issue()
+
+    def generate(*args, **kwargs):
+        raise llm_client.LmPoolDispatchUnknown("local request")
+
+    _run_issue_with_fake_pool(monkeypatch, records, issue, generate)
+    record = records["o/r:1"]
+    assert record["status"] == "awaiting_local"
+    assert record["local_retry_attempts"] == 5
+    assert not issue.posted["labels"] and not issue.posted["comments"]
+
+
+def test_reconcilable_unknown_dispatch_does_not_spend_the_budget(monkeypatch):
+    """An unknown outcome that local_requests still tracks is reconcilable: it
+    resumes through the retry lane without spending the dispatch budget, even
+    when the counter is pre-loaded at exhaustion."""
+    import main  # noqa: F401
+    import llm_client
+    import local_requests
+    monkeypatch.setattr(local_requests, "pending", lambda _issue_id: [{"id": "req-1"}])
+    records = {"o/r:1": {"status": "failed", "auto_retries": 0, "local_retry_attempts": 5}}
+    issue = _hold_issue()
+
+    def generate(*args, **kwargs):
+        raise llm_client.LmPoolDispatchUnknown("local request")
+
+    _run_issue_with_fake_pool(monkeypatch, records, issue, generate)
+    record = records["o/r:1"]
+    assert record["status"] == "awaiting_local"
+    # Reconcilable never increments: the tracked receipt, not the budget, decides.
+    assert record.get("local_retry_attempts") == 5
+    assert not issue.posted["labels"] and not issue.posted["comments"]
+
+
+def test_bare_pool_unavailable_during_triage_is_retried_not_frozen(monkeypatch):
+    """A bare LmPoolUnavailable raised outside the coding loop (here: the
+    triage dispatch) reaches the pool-failure handler directly. It must route
+    to the retryable local state and never freeze at awaiting_human — the old
+    dead end — without spending the unknown-dispatch budget or notifying."""
+    import main  # noqa: F401
+    import fix_engine
+    import llm_client
+    records = {"o/r:1": {"status": "failed", "auto_retries": 0}}
+    issue = _hold_issue()
+    repo = types.SimpleNamespace(get_issue=lambda _: issue)
+    monkeypatch.setattr(fix_engine, "_claim_issue", lambda *_: True)
+    monkeypatch.setattr(fix_engine, "_release_issue", lambda *_: None)
+    monkeypatch.setattr(fix_engine, "recompute_issue_counters", lambda: None)
+    monkeypatch.setattr(fix_engine, "load_config", lambda: {"GITHUB_TOKEN": "test"})
+    monkeypatch.setattr(fix_engine, "Github", lambda *_: types.SimpleNamespace(get_repo=lambda *_: repo))
+    monkeypatch.setattr(fix_engine, "load_processed", lambda: records)
+    monkeypatch.setattr(fix_engine, "update_processed", lambda fn: fn(records))
+
+    def triage(*_args):
+        raise llm_client.LmPoolUnavailable("LM pool unavailable")
+
+    monkeypatch.setattr(fix_engine, "analyze_issue", triage)
+    assert fix_engine.process_single_issue("o/r", 1)[0] is False
+    record = records["o/r:1"]
+    assert record["status"] == "awaiting_local"
+    # A bare failure dispatched nothing: no budget is spent and no charge is kept.
+    assert "local_retry_attempts" not in record
+    assert not issue.posted["labels"] and not issue.posted["comments"]
+
+
+def test_bare_pool_unavailable_from_review_stays_retryable(monkeypatch):
+    """A review-stage local_unavailable signal (a bare LmPoolUnavailable) is
+    absorbed by the internal coding loop as an ordinary attempt failure and
+    resurfaces at "failed" — a status the scan loop re-queues
+    (FAILED_RETRY_STATUSES). It is never frozen at awaiting_human, which was
+    the old dead end; the bounded hand-to-a-person on retry-budget exhaustion
+    is the deliberate operator gate, not a silent wedge."""
+    import main  # noqa: F401
+    records = {"o/r:1": {"status": "failed", "auto_retries": 0}}
+    issue = _hold_issue()
+    attempts = []
+
+    def generate(*args, **kwargs):
+        attempts.append(1)
+        return "{}"
+
+    def review(*args, **kwargs):
+        return {"status": "local_unavailable", "reason": "Local pool unavailable"}
+
+    _run_issue_with_fake_pool(monkeypatch, records, issue, generate, review=review)
+    record = records["o/r:1"]
+    # Three absorbed attempts, then a retryable status — not the old freeze.
+    assert len(attempts) == 3
+    assert record["status"] == "failed"
+    assert "ab-needs-human" not in issue.posted["labels"]
 
 
 def test_interrupted_run_hold_is_notified_after_persist(monkeypatch):
@@ -1319,11 +1454,12 @@ def test_verifier_ordinary_failure_still_fails_open(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("error,status", [
     ("LmPoolDeferred", "awaiting_local"),
-    ("LmPoolDispatchUnknown", "awaiting_human"),
+    ("LmPoolDispatchUnknown", "awaiting_local"),
 ])
 def test_landed_fix_precheck_signal_holds_without_fix_generation(monkeypatch, tmp_path, error, status):
-    """A pool signal inside the landed-fix pre-check reaches the outer handler and holds the issue
-    with no fix generation, instead of being swallowed as a skipped pre-check."""
+    """A pool signal inside the landed-fix pre-check reaches the outer handler and routes the
+    issue to a retryable local state with no fix generation, instead of being swallowed as a
+    skipped pre-check."""
     import contextlib
     import main  # noqa: F401
     import fix_engine
