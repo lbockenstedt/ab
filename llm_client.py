@@ -39,6 +39,7 @@ import llm_perf
 import model_registry
 import model_selection
 import repo_tools
+import request_activity
 
 # Timeout support: Python 3.9 uses threading, Python 3.11+ uses contextlib.timeout
 try:
@@ -2963,6 +2964,7 @@ def _call_provider_wrapper(provider, model, api_key, base_url, messages, tools, 
         usage_out["_exc"] = e
 
 
+@request_activity.provider
 def _call_provider_timed(provider, model, api_key, base_url, messages, tools, effective_stream, task_id, config,
                          **kwargs):
     """Wraps _call_provider with wire-latency timing + usage capture, then
@@ -3329,6 +3331,7 @@ def _is_tool_unsupported_400(err_str):
     return any(m in low for m in _TOOL_400_MARKERS)
 
 
+@request_activity.candidate
 def _try_candidate(candidate, messages, tools, effective_stream, task_id, config, **kwargs):
     """The requirements= path's per-candidate attempt. Covers credit
     exhaustion, rate-limit cooldown (incl. claude_cli session limits) and the
@@ -3678,6 +3681,7 @@ def _fit_lm_prompt(prompt):
             + raw[-half:].decode("utf-8", errors="ignore"))
 
 
+@request_activity.pool
 def _lm_hub_request(task, prompt=None, response_format=None, request_scope=None, *,
                     task_id=None, on_progress=None, chat=None):
     """Send one LLM_COMPLETE job, distinguishing no hub from an unknown dispatch outcome.
@@ -3705,29 +3709,25 @@ def _lm_hub_request(task, prompt=None, response_format=None, request_scope=None,
     except (TypeError, ValueError):
         supports_progress = False
 
-    last_logged = [None, None]
+    last_logged = [None]
 
     def _handle_progress(info):
         """Log queue/running transitions and surface them on Mission Control's active task card."""
         if not isinstance(info, dict):
             return
         state = info.get("state") or info.get("queue_state")
-        pos = info.get("position")
-        total = info.get("queued")
-        model_name = info.get("model")
         if callable(on_progress):
             on_progress(info)
         if state == "queued":
-            detail = (f"position {pos}/{total}" if isinstance(pos, int) and isinstance(total, int)
-                      else (f"position {pos}" if isinstance(pos, int) else "waiting"))
-            step = f"Queued on LabManager LLM ({task}, {detail})"
+            step = f"Waiting on LabManager LLM ({task}); queue rank unconfirmed"
         elif state == "running":
-            label = model_name if isinstance(model_name, str) and model_name else task
-            step = f"Running on LabManager LLM ({label})"
+            step = (f"Worker reported an active job on LabManager LLM ({task})"
+                    if info.get("worker_state") == "executing"
+                    else f"Assigned on LabManager LLM ({task}); execution unconfirmed")
         else:
             return
-        if (state, pos) != (last_logged[0], last_logged[1]):
-            last_logged[0], last_logged[1] = state, pos
+        if state != last_logged[0]:
+            last_logged[0] = state
             logger.info("LM pool progress thread=%s task=%s %s", threading.get_ident(), task, step)
         if task_id:
             try:
@@ -3739,8 +3739,10 @@ def _lm_hub_request(task, prompt=None, response_format=None, request_scope=None,
     max_total = LM_COMPLETE_TIMEOUT_S + 3600
     if request_scope:
         import local_requests
-        req_kw = {"on_progress": _handle_progress, "max_total_timeout": max_total} if supports_progress else {}
-        reply = local_requests.complete(client, payload, request_scope, LM_COMPLETE_TIMEOUT_S, **req_kw)
+        # Always hand over the callback: complete() puts it on the wire only when the client supports
+        # it, but a status reply can still deliver cached proof through it.
+        reply = local_requests.complete(client, payload, request_scope, LM_COMPLETE_TIMEOUT_S,
+                                        on_progress=_handle_progress, max_total_timeout=max_total)
     elif supports_progress:
         wire_payload = {**payload, "notify_progress": True}
         reply = client.request_sync(
