@@ -47,6 +47,15 @@ RESOURCE_GROUP = "LM"
 VM_NAME = "LM-AB"
 DIAG_COOLDOWN_SECONDS = 7200  # 2 hours
 
+# When this many open, UNMERGED fix PRs pile up across ab + lm, the merge/close
+# chain (workers.close_merged_ai_fixes / close_shipped_features, which close an
+# issue only when its fix PR is *merged*) is the bottleneck, not the absence of
+# fix work. Past the cap, another `--build` remediation just opens yet another
+# PR the chain cannot drain, so the PR-opening dispatch is suppressed and the
+# blocker recorded instead. 5 matches the observed open-fix-PR tail (7 ab + 1 lm
+# PRs) that kept BACKLOG_NOT_CLOSING firing.
+OPEN_FIX_PR_BLOCKER_CAP = 5
+
 REMOTE_PROVIDERS: list[tuple[str, str, str]] = [
     ("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b", "scout"),
     ("openrouter", "nvidia/nemotron-3.5-super-vl:free", "scout"),
@@ -649,9 +658,17 @@ def _update_backlog_state(
     merged_prs = github.get("lm_merged_prs") or []
     latest_merged_pr = merged_prs[0].get("number") if merged_prs else None
     prev_merged_pr = state.get("last_lm_merged_pr")
+    # A newly-observed merge is delivery progress even when we have no prior
+    # baseline: on the first tick after a state.json reset, host reboot, or
+    # watchdog restart, last_lm_merged_pr is None, so the old "prev is not None"
+    # guard dropped every real merge that landed in that window and let the
+    # counter falsely climb toward the STALLED threshold, dispatching a blind
+    # remediation. Treating prev==None as "newly observed" is safe: it can only
+    # reset the counter earlier (delaying a dispatch by at most one tick), never
+    # hide a genuine stall, because after this tick last_lm_merged_pr is persisted
+    # and later ticks compare against it as before.
     pr_merged = (
         latest_merged_pr is not None
-        and prev_merged_pr is not None
         and latest_merged_pr != prev_merged_pr
     )
 
@@ -681,6 +698,136 @@ def _update_backlog_state(
     return state, stalled
 
 
+def _is_fix_pr(pr: dict[str, Any]) -> bool:
+    """True for a PR AppBuilder opened to resolve an issue: an "AI Fix #N" title
+    or a fix/bug head branch (fix_engine.create_pull via branch_policy). This is
+    the delivery-blocker signal — an unmerged fix PR is exactly what the close
+    sweep (workers.close_merged_ai_fixes) waits on before it can close an issue."""
+    title = (pr.get("title") or "")
+    head = (pr.get("headRefName") or pr.get("head_ref") or "")
+    return title.startswith("AI Fix #") or head.startswith(("bug/", "fix/"))
+
+
+def _open_fix_prs(github: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every open, unmerged fix PR across ab + lm — the PRs the close sweep
+    cannot drain. Pure (no gh), so the delivery-blocker gate is unit-testable."""
+    out: list[dict[str, Any]] = []
+    for key in ("ab_open_prs", "lm_open_prs"):
+        for pr in github.get(key) or []:
+            if isinstance(pr, dict) and _is_fix_pr(pr):
+                out.append(pr)
+    return out
+
+
+def _delivery_blocker(github: dict[str, Any]) -> dict[str, Any] | None:
+    """Detect when the open-fix-PR backlog has grown past OPEN_FIX_PR_BLOCKER_CAP.
+
+    The merge/close chain (close_merged_ai_fixes / close_shipped_features) closes
+    an issue only when its fix PR is *merged*, so a pile of unmerged fix PRs is a
+    pile the close sweep cannot drain no matter how many more PRs are opened. When
+    that tail is large the bottleneck is the merge chain, not the absence of fix
+    work, and another `--build` remediation would only add to it. Returns a
+    blocker record (count + per-repo breakdown + a short PR list) so the monitor
+    can show exactly what is blocking and suppress a PR-opening dispatch; None when
+    the tail is under the cap.
+    """
+    ab_fixes = [p for p in (github.get("ab_open_prs") or [])
+                if isinstance(p, dict) and _is_fix_pr(p)]
+    lm_fixes = [p for p in (github.get("lm_open_prs") or [])
+                if isinstance(p, dict) and _is_fix_pr(p)]
+    total = len(ab_fixes) + len(lm_fixes)
+    if total < OPEN_FIX_PR_BLOCKER_CAP:
+        return None
+    return {
+        "open_fix_prs": total,
+        "ab": len(ab_fixes),
+        "lm": len(lm_fixes),
+        "cap": OPEN_FIX_PR_BLOCKER_CAP,
+        "prs": [f"{p.get('title') or p.get('number')} #{p.get('number')}"
+                for p in (ab_fixes + lm_fixes)[:12]],
+    }
+
+
+def _delivery_blocker_hint(github: dict[str, Any]) -> str:
+    """Explain, from the observable GitHub snapshot, why the backlog will not
+    shrink, and point a dispatched remediation at UNBLOCKING the merge/close
+    chain instead of opening another fix PR that will itself sit unmerged.
+
+    The close chain (workers.close_merged_ai_fixes / close_shipped_features)
+    closes an issue only when its fix PR is *merged*. So a backlog of open fix
+    PRs is a backlog the close sweep cannot drain no matter how many more PRs
+    are opened — every blind remediation that opens another "AI Fix" PR adds to
+    the very thing that is blocking it. This makes the observable cause and the
+    correct action explicit in the dispatched task so the loop stops churning.
+    """
+    ab_fixes = [p for p in (github.get("ab_open_prs") or [])
+                if isinstance(p, dict) and _is_fix_pr(p)]
+    lm_fixes = [p for p in (github.get("lm_open_prs") or [])
+                if isinstance(p, dict) and _is_fix_pr(p)]
+    open_fix_total = len(ab_fixes) + len(lm_fixes)
+    lines = [
+        "DELIVERY BLOCKER (why the backlog will not shrink):",
+        "- The close chain (close_merged_ai_fixes / close_shipped_features) closes "
+        "an issue ONLY when its fix PR is MERGED. "
+        f"{open_fix_total} open fix PR(s) are unmerged "
+        f"({len(ab_fixes)} in ab, {len(lm_fixes)} in lm), so the issues they "
+        "resolve cannot close. Opening another fix PR adds to the block; it does "
+        "not drain it.",
+        "- Unblock the merge/close chain instead of opening a new fix PR: verify "
+        "feature_automerge_enabled is on and feature_automerge_repos / "
+        "feature_automerge_target_branches include the fix PRs' repo+base, that "
+        "each fix PR is mergeable with green CI (a stuck CI run or a failing "
+        "required check holds it), and that the close-sweep cap "
+        "(close_sweep_per_cycle) is high enough to drain the backlog. Only then "
+        "will the close sweep actually close the resolved issues.",
+        "- Never hand-edit VERSION; never touch .env/secrets. A minimal, "
+        "well-tested change that unblocks the chain beats a broad one.",
+    ]
+    return "\n".join(lines)
+
+
+def _build_diag_spec(
+    status: str,
+    classification: dict[str, Any],
+    probe: dict[str, Any],
+    github: dict[str, Any],
+    trigger_reason: str,
+) -> str:
+    """Pure construction of the remediation task written to DIAG_TASK_PATH.
+
+    Kept pure (no subprocess, no file I/O) so the task a dispatched agent
+    actually receives — in particular the DELIVERY BLOCKER section that points
+    it at unblocking the merge/close chain rather than opening another
+    unmergeable fix PR — is unit-testable without invoking ask-local.
+    """
+    lm_open = github.get("lm_open_issues_count")
+    total_open = github.get("total_open_issues_count")
+    return f"""Autonomous AppBuilder (LM-AB) remediation triggered ({trigger_reason}) at {_local_now_str()}.
+
+END GOAL:
+AppBuilder (`LM-AB`) must autonomously fix and CLOSE ALL open backlog issues — including the 100+ open issues across `lm` (open={lm_open}) and all `lbockenstedt/*` repos (total open={total_open}) — without stalling, getting stuck on unmerged PRs, or failing to close resolved issues.
+
+CURRENT SYMPTOM:
+- Status: {status}
+- Headline: {classification.get('headline')}
+- Action Needed: {classification.get('action_needed')}
+- Open AB PRs: {json.dumps(github.get('ab_open_prs') or [])[:1200]}
+- Open LM PRs: {json.dumps(github.get('lm_open_prs') or [])[:800]}
+
+{_delivery_blocker_hint(github)}
+
+PROBE EXCERPT:
+{(probe.get('raw') or probe.get('error') or '')[:3500]}
+
+YOUR TASK IN /Users/lbockenstedt/vscode/ab:
+1. Diagnose WHY AppBuilder cannot close the open issues (check issue-selection/skip logic, PR merge/close blockers, review-panel deadlocks, `Update deferred`, `HELP_ASK` timeouts, or missing AB capabilities/tools).
+2. Enhance or update AppBuilder's code/abilities in `/Users/lbockenstedt/vscode/ab` on your branch so AB can autonomously resolve and close these blocked issues (never hand-edit `VERSION`, never touch `.env`/secrets).
+3. Verify your changes with `python3 -m py_compile` and targeted `pytest` tests in `/Users/lbockenstedt/vscode/ab`.
+4. If tests pass and `git diff` is clean and minimal, commit your enhancement on the feature branch, push it, and open a PR against `dev` (`gh pr create --base dev ...`).
+5. Return a concise summary of root cause, enhanced AB capabilities, test results, and PR URL.
+"""
+
+
 def _maybe_trigger_autonomous_remediation(
     classification: dict[str, Any],
     probe: dict[str, Any],
@@ -705,36 +852,29 @@ def _maybe_trigger_autonomous_remediation(
     if now_epoch - last_diag < DIAG_COOLDOWN_SECONDS:
         return f"skipped (cooldown {DIAG_COOLDOWN_SECONDS - (now_epoch - last_diag)}s remaining)"
 
+    # For a backlog stall (NOT a hard breakage) whose blocker is a pile of
+    # unmerged fix PRs, opening another `--build` PR would only add to the block
+    # the close sweep cannot drain (close_merged_ai_fixes closes an issue only
+    # when its fix PR is *merged*). Suppress the PR-opening dispatch, record the
+    # delivery blocker, and let the next merge / a human unblock it instead of
+    # churning. BREAKAGE is never suppressed — a hard breakage must still fix.
+    if status != "BREAKAGE":
+        blocker = _delivery_blocker(github)
+        if blocker is not None:
+            state["delivery_blocker"] = blocker
+            _atomic_write_text(STATE_JSON_PATH, json.dumps(state, indent=2))
+            return (
+                f"delivery_blocker: {blocker['open_fix_prs']} unmerged fix PR(s) "
+                f"({blocker['ab']} ab, {blocker['lm']} lm) — unblock the "
+                f"merge/close chain instead of opening another fix PR"
+            )
+
     trigger_reason = (
         "BREAKAGE"
         if status == "BREAKAGE"
         else f"BACKLOG_NOT_CLOSING (stagnant_ticks={state.get('stagnant_ticks')}, lm_open={github.get('lm_open_issues_count')}, total_open={github.get('total_open_issues_count')})"
     )
-    lm_open = github.get("lm_open_issues_count")
-    total_open = github.get("total_open_issues_count")
-
-    diag_spec = f"""Autonomous AppBuilder (LM-AB) remediation triggered ({trigger_reason}) at {_local_now_str()}.
-
-END GOAL:
-AppBuilder (`LM-AB`) must autonomously fix and CLOSE ALL open backlog issues — including the 100+ open issues across `lm` (open={lm_open}) and all `lbockenstedt/*` repos (total open={total_open}) — without stalling, getting stuck on unmerged PRs, or failing to close resolved issues.
-
-CURRENT SYMPTOM:
-- Status: {status}
-- Headline: {classification.get('headline')}
-- Action Needed: {classification.get('action_needed')}
-- Open AB PRs: {json.dumps(github.get('ab_open_prs') or [])[:1200]}
-- Open LM PRs: {json.dumps(github.get('lm_open_prs') or [])[:800]}
-
-PROBE EXCERPT:
-{(probe.get('raw') or probe.get('error') or '')[:3500]}
-
-YOUR TASK IN /Users/lbockenstedt/vscode/ab:
-1. Diagnose WHY AppBuilder cannot close the open issues (check issue-selection/skip logic, PR merge/close blockers, review-panel deadlocks, `Update deferred`, `HELP_ASK` timeouts, or missing AB capabilities/tools).
-2. Enhance or update AppBuilder's code/abilities in `/Users/lbockenstedt/vscode/ab` on your branch so AB can autonomously resolve and close these blocked issues (never hand-edit `VERSION`, never touch `.env`/secrets).
-3. Verify your changes with `python3 -m py_compile` and targeted `pytest` tests in `/Users/lbockenstedt/vscode/ab`.
-4. If tests pass and `git diff` is clean and minimal, commit your enhancement on the feature branch, push it, and open a PR against `dev` (`gh pr create --base dev ...`).
-5. Return a concise summary of root cause, enhanced AB capabilities, test results, and PR URL.
-"""
+    diag_spec = _build_diag_spec(status, classification, probe, github, trigger_reason)
     _atomic_write_text(DIAG_TASK_PATH, diag_spec)
 
     # Try each coding-capable .103 model in priority order; skip any that is no
@@ -812,6 +952,20 @@ def _render_markdown(record: dict[str, Any]) -> str:
     if record.get("llm_fallback_notes"):
         lines.append(f"**Fallback Notes:** {'; '.join(record['llm_fallback_notes'])}")
 
+    _db = record.get("delivery_blocker")
+    if _db:
+        lines.extend(
+            [
+                "",
+                "## Delivery Blocker",
+                f"{_db['open_fix_prs']} unmerged fix PR(s) "
+                f"({_db['ab']} ab, {_db['lm']} lm) — the close chain "
+                "(close_merged_ai_fixes) cannot drain the backlog until these "
+                "merge. Unblock the merge/close chain instead of opening "
+                "another fix PR.",
+            ]
+        )
+
     lines.extend(
         [
             "",
@@ -860,6 +1014,7 @@ def run_tick(lookback_minutes: int, no_auto_diagnose: bool) -> dict[str, Any]:
         "llm_model": model,
         "llm_fallback_notes": fallback_notes,
         "diagnosis_job": diag_job,
+        "delivery_blocker": _delivery_blocker(github),
     }
 
     _atomic_write_text(LATEST_JSON_PATH, json.dumps(record, indent=2))
