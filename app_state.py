@@ -691,7 +691,10 @@ def record_pr_review(repo, number, title, url, findings, head_sha, summary="", r
                     if len(state["pr_reviews"]) > _PR_REVIEWS_MAX:
                         logger.warning(f"pr_reviews holds {len(state['pr_reviews'])} protected "
                                        f"records, above the cap of {_PR_REVIEWS_MAX}; none evicted")
-                save_pr_reviews(state["pr_reviews"])
+                if strict:
+                    save_pr_reviews(state["pr_reviews"], durable=True)
+                else:
+                    save_pr_reviews(state["pr_reviews"])
             except Exception:
                 # Strict: roll back INSIDE this same critical section, so no unsaved approval is
                 # ever visible to another thread and no other PR's durable write is erased.

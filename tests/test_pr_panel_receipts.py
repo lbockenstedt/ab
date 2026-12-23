@@ -451,6 +451,7 @@ def test_panel_checkpoints_survive_partial_records_and_drop_when_both_panels_are
     assert "1" in _rec()["panel_receipts"]
     _record(VERDICT, {"verdict": "Approve", "confidence": 0.9, "critique": "ok"})
     assert "panel_receipts" not in _rec()
+    assert store.durable[-1] is True
 
 
 # --------------------------------------------------------------------------------------
