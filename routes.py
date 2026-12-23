@@ -2947,6 +2947,7 @@ async def settings_page(request: Request):
     settings.setdefault("llm_proxy_restrict", "")
     settings.setdefault("llm_proxy_pin", "")
     settings["dashboard_mission_control"] = config.get("dashboard_mission_control", True)
+    settings["triage_sweep_enabled"] = config.get("triage_sweep_enabled", True)
     # Ollama preload settings.
     settings["ollama_preload_timeout_s"] = config.get("ollama_preload_timeout_s", 3600)
     settings["gate_scans_on_model_preload"] = config.get("gate_scans_on_model_preload", True)
@@ -3631,6 +3632,7 @@ async def save_settings(request: Request):
     # comparison is what distinguishes "off" from "not submitted".
     config_data["delete_merged_branches"] = data.get("delete_merged_branches") == "on"
     config_data["dashboard_mission_control"] = data.get("dashboard_mission_control") == "on"
+    config_data["triage_sweep_enabled"] = data.get("triage_sweep_enabled") == "on"
     # Agentic LLM router (/v1/messages) toggles. agentic_default (OFF): route
     # every proxy request through AppBuilder's agent loop, not just model=
     # ab-agent. autofix_enabled (OFF, a second gate behind the required key):

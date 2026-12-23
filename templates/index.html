@@ -392,7 +392,7 @@
             </div>
         </div>
     </div>
-    {% set _tab = 'mission' if view in ('status', 'history') else 'release' if view == 'release' else 'settings' if view == 'settings' else 'diagnostics' %}
+    {% set _tab = 'mission' if view in ('status', 'history', 'sweep') else 'release' if view == 'release' else 'settings' if view == 'settings' else 'diagnostics' %}
     <header class="hpe-topbar flex-none">
       <div class="w-full min-h-[3.5rem] flex flex-wrap items-center gap-x-4 gap-y-1 px-4 md:px-6 py-2">
         <a href="/" class="flex items-center gap-3 shrink-0 text-white font-bold" title="AppBuilder">
@@ -461,6 +461,15 @@
     <div class="hpe-subnav flex-none">
         <div class="ab-wrap px-6 flex gap-6 text-sm overflow-x-auto">
             {% for key, href, label in [('diagnostics', '/diagnostics', 'Overview'), ('logs', '/logs', 'Logs'), ('health', '/health', 'Hub Health'), ('hub-logs', '/hub-logs', 'Hub Logs'), ('chat', '/chat', 'Chat')] %}
+            <a href="{{ href }}" class="sub-nav-item py-2.5 whitespace-nowrap{{ ' active' if view == key }}">{{ label }}</a>
+            {% endfor %}
+        </div>
+    </div>
+    {% endif %}
+    {% if _tab == 'mission' %}
+    <div class="hpe-subnav flex-none">
+        <div class="ab-wrap px-6 flex gap-6 text-sm overflow-x-auto">
+            {% for key, href, label in [('status', '/', 'Overview'), ('history', '/history', 'History'), ('sweep', '/triage-sweep', 'Triage Sweep')] if key != 'sweep' or triage_sweep_enabled() %}
             <a href="{{ href }}" class="sub-nav-item py-2.5 whitespace-nowrap{{ ' active' if view == key }}">{{ label }}</a>
             {% endfor %}
         </div>
@@ -1045,6 +1054,132 @@
         </div>
         {% endif %}
 
+        {% if view == 'sweep' %}
+        <div class="space-y-4">
+            <div class="hpe-card rounded-2xl p-5 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                    <p class="text-sm text-navy">Sorts open AB issues into noise, can't fix and keep, using GitHub data and the LabManager local workers. Nothing closes until you press Close selected.</p>
+                    <p id="sw-sub" class="text-xs text-slate-500 mt-1" aria-live="polite"></p>
+                </div>
+                <div class="flex gap-2">
+                    <button type="button" id="sw-cancel" class="hidden px-4 py-2 rounded-full text-xs font-bold border border-slate-300 text-slate-600" title="Stop the sweep after the current issue">Cancel</button>
+                    <button type="button" id="sw-run" class="px-4 py-2 rounded-full text-xs font-bold btn-primary" title="Check every open AB issue again; this only reads GitHub">Run triage sweep</button>
+                </div>
+            </div>
+            <div class="hpe-card rounded-2xl p-5">
+                <div class="overflow-x-auto">
+                    <table class="w-full text-xs">
+                        <thead><tr class="text-left text-slate-500"><th class="py-1 pr-2"></th><th class="pr-3">Verdict</th><th class="pr-3">Issue</th><th class="pr-3">Title</th><th>Reason</th></tr></thead>
+                        <tbody id="sw-rows"></tbody>
+                    </table>
+                </div>
+                <div class="flex justify-end mt-3">
+                    <button type="button" id="sw-close" class="px-4 py-2 rounded-full text-xs font-bold btn-primary" title="Close the ticked issues on GitHub with their reason and the triage-closed label" disabled>Close selected</button>
+                </div>
+            </div>
+        </div>
+        <script>
+        (function () {
+            // Shorthand for an element by id.
+            const $ = id => document.getElementById(id);
+            // Verdict labels, and the order the rows are listed in.
+            const NAMES = {noise: 'Noise', cant_fix: "Can't fix", keep: 'Keep'};
+            const ORDER = {noise: 0, cant_fix: 1, keep: 2};
+            const unticked = new Set();  // the operator's choices survive each refresh
+            let data = {items: {}}, timer = null, closing = false;
+
+            // A new element with a class and text; text is never parsed as HTML.
+            function el(tag, cls, text) {
+                const e = document.createElement(tag);
+                if (cls) e.className = cls;
+                if (text !== undefined) e.textContent = text;
+                return e;
+            }
+            // The ids of the ticked issues.
+            const picked = () => [...document.querySelectorAll('#sw-rows input:checked')].map(b => b.value);
+            // Enable the buttons that fit the sweep's state and the number of ticked issues.
+            function buttons() {
+                const busy = data.status === 'running', n = picked().length;
+                $('sw-run').disabled = busy || closing;
+                $('sw-cancel').classList.toggle('hidden', !busy);
+                $('sw-close').disabled = busy || closing || !n;
+                $('sw-close').textContent = n ? 'Close selected (' + n + ')' : 'Close selected';
+            }
+            // Draw the progress line and one row per issue, noise first; keep and closed rows get no tick box.
+            function render(d) {
+                data = d;
+                const items = Object.entries(d.items || {}).sort((a, b) => ORDER[a[1].verdict] - ORDER[b[1].verdict] || a[0].localeCompare(b[0], undefined, {numeric: true}));
+                const count = v => items.filter(x => x[1].verdict === v).length;
+                $('sw-sub').textContent = [d.message, d.total ? d.done + ' of ' + d.total + ' checked' : '',
+                    items.length ? count('noise') + ' noise · ' + count('cant_fix') + " can't fix · " + count('keep') + ' keep' : ''].filter(Boolean).join(' · ');
+                $('sw-rows').replaceChildren(...items.map(([id, item]) => {
+                    const row = el('tr', 'border-t border-slate-100 align-top'), pick = el('td', 'py-1 pr-2');
+                    if (item.verdict !== 'keep' && !item.closed) {
+                        const box = el('input');
+                        box.type = 'checkbox'; box.value = id; box.checked = !unticked.has(id);
+                        box.setAttribute('aria-label', 'Close ' + item.repo + ' #' + item.number);
+                        box.addEventListener('change', () => { box.checked ? unticked.delete(id) : unticked.add(id); buttons(); });
+                        pick.appendChild(box);
+                    }
+                    const link = el('a', 'text-primary-text underline whitespace-nowrap', item.repo + ' #' + item.number);
+                    link.href = item.url; link.target = '_blank'; link.rel = 'noopener';
+                    const issue = el('td', 'py-1 pr-3'); issue.appendChild(link);
+                    const why = el('td', 'py-1', item.reason);
+                    if (item.close_result) why.appendChild(el('div', 'font-semibold text-navy', item.close_result));
+                    row.append(pick, el('td', 'py-1 pr-3 whitespace-nowrap font-semibold', NAMES[item.verdict]), issue, el('td', 'py-1 pr-3', item.title), why);
+                    return row;
+                }));
+                if (!items.length) {
+                    const cell = el('td', 'py-2 text-slate-500', d.status === 'running' ? 'Checking…' : 'No results yet.');
+                    cell.colSpan = 5;
+                    const row = el('tr'); row.appendChild(cell); $('sw-rows').appendChild(row);
+                }
+                buttons();
+            }
+            // GET url, or POST body to it as JSON; throws the server's message on an error.
+            async function call(url, body) {
+                const res = await fetch(url, body ? {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)} : undefined);
+                const out = await res.json().catch(() => ({}));
+                if (!res.ok) throw new Error(out.detail || out.message || 'Request failed (' + res.status + ')');
+                return out;
+            }
+            // Show the stored sweep, and keep polling while one runs.
+            async function load() {
+                clearTimeout(timer);
+                try { render(await call('/api/triage-sweep')); }
+                catch (e) { $('sw-sub').textContent = 'Failed to load: ' + e.message; }
+                if (data.status === 'running') timer = setTimeout(load, 3000);
+            }
+            // Start a sweep with every closable row ticked again.
+            $('sw-run').addEventListener('click', async () => {
+                $('sw-run').disabled = true;
+                try { await call('/api/triage-sweep', {}); unticked.clear(); }
+                catch (e) { showToast(e.message, 'error'); }
+                load();
+            });
+            // Stop the sweep after its current issue.
+            $('sw-cancel').addEventListener('click', async () => {
+                try { await call('/api/triage-sweep/cancel', {}); }
+                catch (e) { showToast(e.message, 'error'); }
+            });
+            // Close the ticked issues, then reload to show each result.
+            $('sw-close').addEventListener('click', async () => {
+                const ids = picked();
+                closing = true; buttons();
+                try {
+                    const out = await call('/api/triage-sweep/close', {sweep_id: data.sweep_id, issue_ids: ids});
+                    const done = Object.values(out.results).filter(r => r.startsWith('Closed')).length;
+                    showToast('Closed ' + done + ' of ' + ids.length + ' issue(s).', done === ids.length ? 'success' : 'info');
+                }
+                catch (e) { showToast(e.message, 'error'); }
+                closing = false;
+                load();
+            });
+            load();
+        })();
+        </script>
+        {% endif %}
+
         {% if view == 'health' %}
         <div id="hc-root" class="space-y-4">
             <div class="hpe-card rounded-2xl p-5 flex flex-wrap items-center justify-between gap-3">
@@ -1253,6 +1388,10 @@
                                 <label class="flex items-center gap-2 text-sm font-medium text-slate-700" title="On by default. The Dashboard opens with Mission Control: KPI tiles, Needs your attention (with why each item waits and its actions) and Recent outcomes. Off shows only Working on now and the All activity table.">
                                     <input type="checkbox" name="dashboard_mission_control" {{ 'checked' if settings.dashboard_mission_control else '' }} class="rounded border-slate-300 focus:ring-brand">
                                     Show Mission Control on the Dashboard
+                                </label>
+                                <label class="flex items-center gap-2 text-sm font-medium text-slate-700" title="On by default. Adds the Triage Sweep page under Mission Control: AB sorts open issues into noise, can't fix and keep when you press Run, and closes only what you select.">
+                                    <input type="checkbox" name="triage_sweep_enabled" {{ 'checked' if settings.triage_sweep_enabled else '' }} class="rounded border-slate-300 focus:ring-brand">
+                                    Enable the Triage Sweep
                                 </label>
                             </div>
                             <div class="space-y-2 col-span-1 md:col-span-3">

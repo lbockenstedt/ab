@@ -783,6 +783,11 @@ from llm_proxy import router as _llm_proxy_router  # noqa: E402
 app.include_router(_llm_proxy_router)
 from submission_routes import router as _submission_router  # noqa: E402
 app.include_router(_submission_router)
+from issue_sweep_routes import router as _issue_sweep_router  # noqa: E402
+app.include_router(_issue_sweep_router)
+import issue_sweep as _issue_sweep  # noqa: E402
+# The Mission Control sub-nav hides its Triage Sweep entry while the knob is off.
+templates.env.globals["triage_sweep_enabled"] = _issue_sweep.enabled
 
 # ── Single-instance guard for the scan workers ────────────────────────────────
 # These threads start at IMPORT time, before uvicorn binds the port. So a second

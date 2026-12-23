@@ -302,6 +302,50 @@ The existing **Settings → Mission Control** toggle (`dashboard_mission_control
 
 Repeated waits/status reads of one durable completion receipt share one observation, not extra workers. Fresh queued/worker proof can outlive AB's wait; terminal outcomes clear it, while transport uncertainty is not proof of stopping. Cached proof requires its explicit age and cannot extend its first expiry without a new live progress report, so status-only recovery can become unknown even while a worker is still active. These are observed owned completion requests, not a count of polling threads.
 
+## Triage sweep
+
+The **Triage Sweep** page (**Mission Control → Triage Sweep**, `/triage-sweep`) sorts open issues into **noise**,
+**can't fix** and **keep** using the LabManager local LLM workers. It runs only
+when an operator presses **Run triage sweep**; there is no schedule. A sweep
+only reads GitHub, shows its progress and can be cancelled.
+
+- **Switch:** **Settings → Enable the Triage Sweep** (`triage_sweep_enabled`,
+  default on). Off hides the page, makes its page and API answer 404, and stops
+  a running sweep after its current issue.
+- **Scope:** open issues (not PRs) in monitored repos that carry a monitored
+  label, `automated-fix`, `log-detected`, `review-followup` or
+  `ab-needs-human`.
+- **Verdicts:** noise (log noise, duplicate, already resolved) or can't fix
+  (not enough information, empty report, outside the code, other); everything
+  else is keep. Each is judged from GitHub data only (title, body, comments,
+  labels, linked PRs), with no code analysis or fix attempt. The reasons are a
+  model's opinion: read them before closing.
+- **Always kept:** issues with security or credential-looking text in the
+  issue or a linked PR's title (never sent to a model), issues with an open
+  linked PR, issues AB is working on (any status other than the finished or
+  waiting-on-a-person ones in `issue_sweep.IDLE_STATUSES`), and any issue whose
+  worker answer is unreadable or unsupported.
+- **Workers:** the LM pool over AB's existing hub connection, as LM task
+  `classify` (`lm_llm_tasks`, pool task `scout` by default), never a cloud
+  model. When the pool is busy the sweep waits (`lm_pool_poll_s`, up to
+  `lm_pool_wait_s`) and says so. It stops after 3 unanswered requests in a row.
+  No extra token or setting is needed: AB must be connected to the hub and
+  have its usual GitHub token.
+- **Closing:** noise and can't-fix rows are preselected, and nothing closes
+  until **Close selected** is pressed. Each closed issue gets the reason as a
+  comment and the `triage-closed` label; log noise also gets `ab-dismissed` so
+  the log scan does not reopen it. GitHub's close reason is *not planned*
+  (*completed* for already resolved). The issue is closed before the comment and
+  labels are added, so a failed close changes nothing and can be retried; a
+  comment or label that could not be added is named in the row. An issue is
+  skipped if it changed since the sweep, AB has started working on it, it is
+  already closed or has gained an open linked PR, or its duplicate original is
+  no longer open.
+- **API:** `GET`/`POST /api/triage-sweep`, `POST /api/triage-sweep/cancel` and
+  `POST /api/triage-sweep/close` (JSON `sweep_id` and `issue_ids`), all behind
+  login. Results are kept in `issue_sweep.json` in the config directory; a
+  restart marks a running sweep interrupted.
+
 ## Key commands / handlers
 
 - **Closed-issue recurrence:** a failed GitHub reopen is reported as failure and remains retryable; no recurrence comment is posted.
