@@ -243,27 +243,47 @@ def _panel_dissent_stats(review):
 
 
 _EVICTION_PROTECTED_FIELDS = ("auto_remediate_status", "panel_status", "panel2_status")
-_EVICTION_PROTECTED_STATUSES = ("awaiting_local", "dispatch_outcome_unknown", "local_unavailable")
+_EVICTION_PROTECTED_STATUSES = ("awaiting_local", "dispatch_outcome_unknown", "local_unavailable", "queue_for_retry",
+                                "spend_gate_hold")
+# Spent remediation budget and loop latches: evicting a record would reset them to zero.
+_EVICTION_PROTECTED_SPENT_FIELDS = (
+    "remediation_attempts", "local_remediation_attempts", "premium_attempts", "remediation_reworks",
+    "remediation_barren", "remediation_fail_streak", "remediation_stalls",
+    "desc_fixes", "excluded_models",
+)
+
+
+_TERMINAL_REVIEW_FLAGS = ("merged", "auto_merged", "closed", "denied")
 
 
 def _eviction_protected(rec):
     """Return True when a PR record must survive the bounded pr_reviews trim.
 
-    Protected: a pending local hold or in-flight fix marker, or any of the
-    unresolved statuses in _EVICTION_PROTECTED_STATUSES on the auto-remediate
-    or panel fields. Evicting those would lose the retry or the unknown-outcome
-    state that stops a replay.
+    Every nonterminal record is protected, including a new unspent open PR, so
+    it is not dropped before its first spend or marker. Terminal means a
+    merged, auto_merged, closed or denied flag; age is never used. Also protected:
+    a pending local hold, in-flight fix marker or remediation block, an unresolved status in
+    _EVICTION_PROTECTED_STATUSES, any truthy spent-budget field in
+    _EVICTION_PROTECTED_SPENT_FIELDS, or the exhausted_human_review latch.
+    Even auto-merged records retain those protections.
     """
-    if rec.get("local_hold") or rec.get("local_in_flight"):
+    if not any(rec.get(f) for f in _TERMINAL_REVIEW_FLAGS):
+        return True
+    if rec.get("local_hold") or rec.get("local_in_flight") or rec.get("auto_remediate_blocked"):
         return True
     # A staged panel aggregate holds raw results whose journal IDs may be consumed already.
     if rec.get("panel_receipts"):
+        return True
+    if any(rec.get(f) for f in _EVICTION_PROTECTED_SPENT_FIELDS):
+        return True
+    if rec.get("auto_remediate_status") == "exhausted_human_review":
         return True
     return any(rec.get(f) in _EVICTION_PROTECTED_STATUSES for f in _EVICTION_PROTECTED_FIELDS)
 
 
 # Panel statuses that mean "not finished yet": their checkpoints must survive.
-_TRANSIENT_PANEL_STATUSES = ("awaiting_local", "dispatch_outcome_unknown", "local_unavailable", "queue_for_retry")
+_TRANSIENT_PANEL_STATUSES = ("awaiting_local", "dispatch_outcome_unknown", "local_unavailable", "queue_for_retry",
+                             "spend_gate_hold")
 
 
 def _panel_final(review):
@@ -274,7 +294,8 @@ def _panel_final(review):
 def record_pr_review(repo, number, title, url, findings, head_sha, summary="", review=None, review2=None,
                      base_ref="", head_ref="", config=None, strict=False, *, review_identity=None):
     """Persist a PR pre-review result so the UI can list/filter 'PRs Reviewed'.
-    Bounded to the most recent _PR_REVIEWS_MAX. findings = list of {level,...} dicts.
+    Trims eligible terminal records toward _PR_REVIEWS_MAX; protected records may exceed it.
+    findings = list of {level,...} dicts.
 
     ``review`` is the skeptical panel's ``{confidence, verdict, critique}`` (or a
     ``{status, reason}`` when the panel was unavailable). It used to be rendered
@@ -689,7 +710,7 @@ def record_pr_review(repo, number, title, url, findings, head_sha, summary="", r
                     # all rather than drop unresolved state. The list stays over cap.
                     if len(state["pr_reviews"]) > _PR_REVIEWS_MAX:
                         logger.warning(f"pr_reviews holds {len(state['pr_reviews'])} protected "
-                                       f"records, above the cap of {_PR_REVIEWS_MAX}; none evicted")
+                                       f"records, above the cap of {_PR_REVIEWS_MAX}; protected records retained")
                 save_pr_reviews(state["pr_reviews"])
             except Exception:
                 # Strict: roll back INSIDE this same critical section, so no unsaved approval is
@@ -862,8 +883,8 @@ def _record_merge_milestone(key, fields):
     already-merged-on-GitHub reconciler all route through it).
 
     The displayed totals used to be tallied by scanning state["pr_reviews"],
-    which is capped at _PR_REVIEWS_MAX and trimmed oldest-first — so once the
-    buffer saturated, every newly reviewed PR evicted an older record and the
+    which used to be capped at _PR_REVIEWS_MAX and trimmed oldest-first — so once
+    the buffer saturated, every newly reviewed PR evicted an older record and the
     "PRs Merged" number DROPPED if that record happened to be a merged one.
     The ledger is never trimmed, so the count is monotonic.
     """
@@ -943,7 +964,7 @@ def _seed_merge_ledger(ledger, pr_reviews):
     """Back-fill the ledger from whatever merged records are still in the ring
     buffer, so upgrading does not reset the badges to zero.
 
-    Only the surviving (at most _PR_REVIEWS_MAX) records are visible here, so
+    Only the surviving records are visible here, so
     merges that already aged out before this shipped are gone for good — the
     ledger starts from what can still be observed and is exact from then on.
     Runs on every boot, not just the first: it is a union into a set, so

@@ -438,13 +438,15 @@ def test_strict_record_failure_restores_memory_and_legacy_record_stays_best_effo
     assert _rec()["head"] == HEAD
 
 
-def test_panel_checkpoints_survive_partial_records_and_drop_when_both_panels_are_final(store, journal, monkeypatch):
+@pytest.mark.parametrize("status", ["awaiting_local", "spend_gate_hold"])
+def test_panel_checkpoints_survive_partial_records_and_drop_when_both_panels_are_final(store, journal, monkeypatch,
+                                                                                   status):
     """A partial record keeps the completed panel's checkpoint; a final record drops checkpoints."""
     app_state.state["pr_reviews"][KEY] = {
         "repo": REPO, "number": NUM,
         "panel_receipts": {"1": {"identity": "i", "result": VERDICT, "request_ids": []}},
     }
-    _record(VERDICT, {"status": "awaiting_local"})
+    _record(VERDICT, {"status": status})
     assert "1" in _rec()["panel_receipts"]
     _record(VERDICT, {"verdict": "Approve", "confidence": 0.9, "critique": "ok"})
     assert "panel_receipts" not in _rec()
@@ -1071,7 +1073,7 @@ def test_strict_rollback_restores_an_evicted_record_and_legacy_stays_best_effort
     """A strict failure restores every mutated or evicted entry; the legacy call keeps its in-memory update."""
     monkeypatch.setattr(app_state, "_PR_REVIEWS_MAX", 1)
     reviews = app_state.state["pr_reviews"]
-    reviews["o/r#1"] = {"repo": REPO, "number": 1}
+    reviews["o/r#1"] = {"repo": REPO, "number": 1, "merged": True}
     store.fail = True
     with pytest.raises(ReviewPersistenceError):
         _record(VERDICT)
@@ -1084,9 +1086,9 @@ def test_records_with_staged_panel_receipts_are_never_evicted(store, monkeypatch
     """A low cap and another PR's save evict a plain record, never one holding a staged aggregate."""
     monkeypatch.setattr(app_state, "_PR_REVIEWS_MAX", 2)
     reviews = app_state.state["pr_reviews"]
-    reviews["o/r#1"] = {"repo": REPO, "number": 1,
+    reviews["o/r#1"] = {"repo": REPO, "number": 1, "closed": True,
                         "panel_receipts": {"1": {"identity": "i", "result": VERDICT, "request_ids": []}}}
-    reviews["o/r#2"] = {"repo": REPO, "number": 2}
+    reviews["o/r#2"] = {"repo": REPO, "number": 2, "merged": True}
     _record(VERDICT)
     assert "o/r#1" in reviews and "o/r#2" not in reviews and KEY in reviews
 
