@@ -46,7 +46,7 @@ def test_closed_gone_and_ops_alert_issues_leave_the_failed_buckets(monkeypatch):
         "o/lm:2": {"status": "non-actionable", "timestamp": "2026-11-02T00:00:00"},
         "o/lm:1786": {"status": "failed", "timestamp": "2026-11-03T00:00:00"},
         "o/lm:4": {"status": "failed", "timestamp": "2026-11-04T00:00:00"},
-        "o/lm:5": {"status": "pending_verification", "timestamp": "2026-11-05T00:00:00"},
+        "o/lm:5": {"status": "pr_opened", "timestamp": "2026-11-05T00:00:00"},
         "o/lm:6": {"status": "fixed", "timestamp": "2026-11-06T00:00:00"},
     }
     gh = Gh({1: _issue("closed"), 2: _issue("open", "ops-alert"), 4: _issue("open", "automated-fix"),
@@ -61,7 +61,7 @@ def test_closed_gone_and_ops_alert_issues_leave_the_failed_buckets(monkeypatch):
     assert saved["o/lm:2"]["status_before_ops_alert"] == "non-actionable"
     assert saved["o/lm:4"]["status"] == "failed" and saved["o/lm:4"]["github_checked_at"]
     # Closed on GitHub → automatically closed in AB regardless of prior active status
-    assert saved["o/lm:5"]["status"] == "closed" and saved["o/lm:5"]["status_before_close"] == "pending_verification"
+    assert saved["o/lm:5"]["status"] == "closed" and saved["o/lm:5"]["status_before_close"] == "pr_opened"
     assert saved["o/lm:6"]["status"] == "closed" and saved["o/lm:6"]["status_before_close"] == "fixed"
     assert recomputed and gh.repo_calls == 1
 

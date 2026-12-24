@@ -83,7 +83,7 @@ def test_dashboard_renders_local_hold_action(monkeypatch):
 def test_issues_route_by_status_and_only_recent_finishes_count():
     processed = {
         "o/nw:1": {"status": "ops-alert", "timestamp": _ago(50), "reason": "device down"},
-        "o/lm:2": {"status": "pending_verification", "timestamp": _ago(2)},
+        "o/lm:2": {"status": "pr_opened", "timestamp": _ago(2)},
         "o/lm:3": {"status": "failed", "timestamp": _ago(5), "error": "no edits"},
         "o/lm:4": {"status": "feature_flagged", "timestamp": _ago(9), "boundary_ids": ["auth-rbac"]},
         "o/lm:5": {"status": "processing", "timestamp": _ago(1)},
@@ -96,20 +96,20 @@ def test_issues_route_by_status_and_only_recent_finishes_count():
     }
     prs = {"o/lm#9": _pr(9, hours=30, auto_merge_blocked_reason="panel 1 (skeptical review) did not Approve")}
     mc = mission_control.build(processed, prs, {"t": {}}, now=NOW)
-    # Held PRs first, then failed, verify, feature, other.
-    assert [i["id"] for i in mc["attention"]] == ["o/lm#9", "o/lm:3", "o/lm:2", "o/lm:10", "o/lm:4",
+    # Held PRs first, then failed, feature, other (the verify group is now empty).
+    assert [i["id"] for i in mc["attention"]] == ["o/lm#9", "o/lm:3", "o/lm:10", "o/lm:4",
                                                   "o/lm:11", "o/lm:9", "o/nw:1"]
-    assert "auth-rbac" in mc["attention"][4]["why"]
-    assert mc["attention"][7]["repo"] == "nw" and mc["attention"][7]["age"] == "2d"
-    assert mc["attention"][7]["url"] == "https://github.com/o/nw/issues/1"
-    assert [i["id"] for i in mc["in_flight"]] == ["o/lm:5"]
+    assert "auth-rbac" in mc["attention"][3]["why"]
+    assert mc["attention"][6]["repo"] == "nw" and mc["attention"][6]["age"] == "2d"
+    assert mc["attention"][6]["url"] == "https://github.com/o/nw/issues/1"
+    assert [i["id"] for i in mc["in_flight"]] == ["o/lm:2", "o/lm:5"]
     # A plain close is an outcome but not a fix.
     assert [o["id"] for o in mc["outcomes"]] == ["o/lm:6", "o/lm:8"]
-    # In progress never counts what needs you (o/lm:2 is a flight card and needs you).
-    assert mc["kpis"] == {"needs_you": 8, "running": 1, "in_flight": 1, "in_progress": 2,
+    # o/lm:2 (pr_opened) is a flight card but no longer needs you, so it counts in flight.
+    assert mc["kpis"] == {"needs_you": 7, "running": 1, "in_flight": 2, "in_progress": 3,
                           "fixed_7d": 1, "fixed_delta": 1, "auto_merged_7d": 0, "failed_7d": 1,
                           "success_pct": 50, "median_fix_min": None}
-    assert mc["groups"] == {"pr": 1, "failed": 1, "verify": 1, "feature": 2, "other": 3}
+    assert mc["groups"] == {"pr": 1, "failed": 1, "verify": 0, "feature": 2, "other": 3}
 
 
 def test_failed_qa_shows_the_headline_not_the_test_log():
@@ -119,22 +119,12 @@ def test_failed_qa_shows_the_headline_not_the_test_log():
     assert why.startswith("Fix failed QA tests after 3 attempt(s).") and "ruff" not in why
 
 
-@pytest.mark.parametrize("kind,why,flight", [
-    ("Direct Commit", "Fix is committed.", "committed, awaiting verification"),
-    ("Commit to dev", "Fix is committed.", "committed, awaiting verification"),
-    ("Pull Request", "Fix PR published.", "fix PR published"),
-    ("Published branch (PR unconfirmed)", "PR could not be confirmed", "PR unconfirmed"),
-])
-def test_incomplete_publication_shows_its_actual_phase_and_completion_error(kind, why, flight):
-    """Human attention and flight cards must not claim an unknown PR or applied code."""
-    record = {"status": "pending_verification", "commit_type": kind,
-              "timestamp": _ago(1), "error": "cleanup failed"}
-    assert why in mission_control._issue_why(record)
-    assert "cleanup failed" in mission_control._issue_why(record)
+def test_incomplete_publication_shows_its_actual_phase_and_completion_error():
+    """A published fix shows its true phase; a completion error is appended."""
+    record = {"status": "pr_opened", "timestamp": _ago(1), "error": "cleanup failed"}
+    assert mission_control._issue_why(record) == "cleanup failed"
     card = mission_control.flight_cards({"o/r:1": record}, {}, now=NOW)[0]
-    assert flight in card["now"] and "cleanup failed" in card["now"]
-    if kind == "Published branch (PR unconfirmed)":
-        assert "committed" not in card["now"] and "PR open" not in card["now"]
+    assert "fix PR published — awaiting merge" in card["now"] and "cleanup failed" in card["now"]
 
 
 def test_dashboard_exposes_unknown_pr_artifacts_without_claiming_an_applied_fix(monkeypatch):
@@ -144,7 +134,7 @@ def test_dashboard_exposes_unknown_pr_artifacts_without_claiming_an_applied_fix(
     monkeypatch.setattr(auth, "verify_session", lambda token: "admin")
     monkeypatch.setattr(routes, "load_config", lambda: {"dashboard_mission_control": False})
     monkeypatch.setitem(state, "processed", {
-        "o/r:1": {"status": "pending_verification", "commit_type": "Published branch (PR unconfirmed)",
+        "o/r:1": {"status": "pr_opened", "commit_type": "Published branch (PR unconfirmed)",
                   "commit": "0123456789abcdef", "branch": "ai-fix/1",
                   "timestamp": datetime.now().isoformat(),
                   "error": "<img src=x onerror=alert(1)> response lost"}})
@@ -160,7 +150,7 @@ def test_dashboard_renders_attention_with_actions_and_api(monkeypatch):
     monkeypatch.setattr(auth, "any_users", lambda: True)
     monkeypatch.setattr(auth, "verify_session", lambda token: "admin")
     monkeypatch.setitem(state, "processed", {
-        "o/lm:3": {"status": "pending_verification", "timestamp": datetime.now().isoformat(), "title": "Heartbeat"}})
+        "o/lm:3": {"status": "awaiting_human", "timestamp": datetime.now().isoformat(), "title": "Heartbeat"}})
     monkeypatch.setitem(state, "pr_reviews", {
         "o/lm#5": _pr(5, auto_merge_blocked_reason="CI is failing on head abc — needs human review")})
     monkeypatch.setitem(state, "active_tasks", {})
@@ -437,9 +427,7 @@ def test_each_open_pr_state_maps_to_its_step_and_now_text(pr, ci, step, now_text
 
 
 @pytest.mark.parametrize("status, step, now_text", [
-    ("pending_verification", None, "committed, awaiting verification"),
-    ({"status": "pending_verification", "commit_type": "Pull Request"}, "pr",
-     "fix PR published — confirm merge, then verification"),
+    ("pr_opened", "pr", "fix PR published — awaiting merge"),
     ("processing", "fix", "fixing — continues on the next scan (in 12m)"),
     ("reopened", "triage", "reopened — fixing again on the next scan (in 12m)"),
     ("awaiting_review", "review", "queued: waiting for reviewers"),
@@ -459,10 +447,6 @@ def test_a_fix_committed_without_a_pr_never_shows_a_pr_step(tasks):
     app_state.set_task_step("o/lm:4", "committed to main — updating spokes", stage="commit")
     steps = {s["key"]: (s["label"], s["state"]) for s in mission_control.task_card("o/lm:4", tasks["o/lm:4"], now=NOW)["steps"]}
     assert (steps["pr"], steps["merge"]) == (("PR", "skipped"), ("Commit", "current"))
-    card = mission_control.flight_cards({"o/lm:5": {"status": "pending_verification", "commit_type": "Direct Commit",
-                                                    "timestamp": _ago(1)}}, {}, {}, now=NOW)[0]
-    steps = {s["key"]: (s["label"], s["state"]) for s in card["steps"]}
-    assert (steps["pr"], steps["merge"]) == (("PR", "skipped"), ("Commit", "done"))
 
 
 def test_running_items_and_finished_prs_are_not_in_flight():
@@ -501,7 +485,7 @@ def test_kpis_compare_weeks_and_take_the_median_fix_time():
         "o/lm:4": {"status": "failed", "timestamp": _ago(3)},
         "o/lm:5": {"status": "fixed", "timestamp": _ago(24 * 9)},
         # Committed but not yet verified: not counted (the tile matches the Resolved filter).
-        "o/lm:6": {"status": "pending_verification", "timestamp": _ago(2)},
+        "o/lm:6": {"status": "pr_opened", "timestamp": _ago(2)},
     }
     k = mission_control.build(processed, {}, now=NOW)["kpis"]
     assert (k["fixed_7d"], k["fixed_delta"], k["failed_7d"], k["success_pct"]) == (3, 2, 1, 75)

@@ -189,8 +189,8 @@ class TestMergedFixReconciliation:
     """Fix PR records whose issue closed before the merge (ab#938 / #974, #881)."""
 
     @pytest.mark.parametrize("record", [
-        {**PR_RECORD, "status": "closed", "status_before_close": "pending_verification"},
-        {**PR_RECORD, "status": "pending_verification"},
+        {**PR_RECORD, "status": "closed", "status_before_close": "pr_opened"},
+        {**PR_RECORD, "status": "pr_opened"},
     ])
     def test_merged_pr_reconciles_an_already_closed_issue_without_touching_it(self, record):
         """Merged: the record becomes resolved; the closed issue is never reopened or edited."""
@@ -203,7 +203,7 @@ class TestMergedFixReconciliation:
 
     def test_unmerged_pr_leaves_a_closed_record_alone(self):
         """No merge yet: the closed record keeps its state and history."""
-        record = {**PR_RECORD, "status": "closed", "status_before_close": "pending_verification"}
+        record = {**PR_RECORD, "status": "closed", "status_before_close": "pr_opened"}
         _result, rec, issue, _notify = _merged_sweep(record, merged=False)
         assert rec["status"] == "closed" and not rec.get("issue_closed_at")
         issue.edit.assert_not_called()
@@ -219,7 +219,7 @@ class TestMergedFixReconciliation:
     def test_open_issue_is_closed_and_reported_fixed_on_merge(self):
         """The normal new path: the issue stayed open while the PR was reviewed."""
         result, rec, issue, notify = _merged_sweep(
-            {**PR_RECORD, "status": "pending_verification"}, issue_state="open")
+            {**PR_RECORD, "status": "pr_opened"}, issue_state="open")
         assert result == ["lbockenstedt/ab:938"] and rec["status"] == "resolved"
         issue.edit.assert_called_once_with(state="closed")
         notify.assert_called_once_with(issue)
@@ -228,11 +228,11 @@ class TestMergedFixReconciliation:
 class TestClosedUnmergedFixPr:
     """A fix PR closed without merging must not strand its open issue."""
 
-    WAITING = {**PR_RECORD, "status": "pending_verification", "commit": "abc1234",
+    WAITING = {**PR_RECORD, "status": "pr_opened", "commit": "abc1234",
                "timestamp": "2026-12-20T10:00:00"}
 
     def test_open_issue_goes_back_to_the_bounded_retry_lane(self):
-        """pending_verification + PR closed unmerged + issue open: failed/pr_closed_unmerged."""
+        """pr_opened + PR closed unmerged + issue open: failed/pr_closed_unmerged."""
         from workers import FAILED_RETRY_STATUSES, failed_retry_decision
         _result, rec, issue, notify = _merged_sweep(
             self.WAITING, issue_state="open", merged=False, pr_state="closed")
@@ -250,10 +250,10 @@ class TestClosedUnmergedFixPr:
         assert failed_retry_decision({**rec, "auto_retries": 2}, cfg, now=later) == "needs_human"
 
     def test_scanner_no_longer_skips_the_requeued_issue(self):
-        """The pending skip (pending_verification + commit) no longer applies."""
+        """After the requeue the record is in the failed lane, not awaiting its PR."""
         _result, rec, _issue, _notify = _merged_sweep(
             self.WAITING, issue_state="open", merged=False, pr_state="closed")
-        assert not (rec["status"] == "pending_verification" and rec.get("commit"))
+        assert not (rec["status"] == "pr_opened" and rec.get("commit"))
 
     @pytest.mark.parametrize("merged,pr_state,issue_state", [
         (False, "open", "open"),      # PR still under review
@@ -265,17 +265,17 @@ class TestClosedUnmergedFixPr:
         _result, rec, _issue, _notify = _merged_sweep(
             self.WAITING, issue_state=issue_state, merged=merged, pr_state=pr_state)
         assert rec.get("failure_kind") != "pr_closed_unmerged"
-        assert rec["status"] in ("pending_verification", "resolved")
+        assert rec["status"] in ("pr_opened", "resolved")
 
     def test_closed_record_with_closed_unmerged_pr_stays_closed(self):
         """A record the state sync closed is a genuine closed state; never reopened."""
-        record = {**PR_RECORD, "status": "closed", "status_before_close": "pending_verification"}
+        record = {**PR_RECORD, "status": "closed", "status_before_close": "pr_opened"}
         _result, rec, issue, _notify = _merged_sweep(
             record, issue_state="closed", merged=False, pr_state="closed")
         assert rec["status"] == "closed" and rec.get("failure_kind") is None
         issue.create_comment.assert_not_called()
 
-    @pytest.mark.parametrize("before", ["pending_verification", "pr_opened"])
+    @pytest.mark.parametrize("before", ["pr_opened"])
     def test_closed_record_awaiting_its_pr_is_requeued_when_pr_closed_unmerged(self, before):
         """State-synced closed record, awaiting status before close, PR closed unmerged, issue open: failed/pr_closed_unmerged."""
         record = {**self.WAITING, "status": "closed", "status_before_close": before}
@@ -286,7 +286,7 @@ class TestClosedUnmergedFixPr:
         issue.edit.assert_not_called()
         notify.assert_not_called()
 
-    @pytest.mark.parametrize("before", ["pending_verification", "pr_opened"])
+    @pytest.mark.parametrize("before", ["pr_opened"])
     @pytest.mark.parametrize("pr_state,issue_state", [
         ("open", "open"),      # PR still under review: no requeue
         ("closed", "closed"),  # issue already closed: left alone
@@ -310,7 +310,7 @@ class TestClosedUnmergedFixPr:
 
     def test_closed_record_changed_before_requeue_is_not_overwritten(self):
         """Compare-and-set: a closed record whose status_before_close changed after the read keeps the newer state."""
-        record = {**self.WAITING, "status": "closed", "status_before_close": "pending_verification"}
+        record = {**self.WAITING, "status": "closed", "status_before_close": "pr_opened"}
         _result, rec, issue, _notify = _merged_sweep(
             record, issue_state="open", merged=False, pr_state="closed",
             concurrent=lambda r: r.update({"status_before_close": "failed"}))
@@ -321,7 +321,7 @@ class TestClosedUnmergedFixPr:
     @pytest.mark.parametrize("change", [
         {"pr_url": "https://github.com/lbockenstedt/ab/pull/990", "timestamp": "2026-12-21T09:00:00"},
         {"status": "awaiting_human"},
-        {"status": "closed", "status_before_close": "pending_verification"},
+        {"status": "closed", "status_before_close": "pr_opened"},
         {"needs_human_at": "2026-12-21T09:00:00"},
     ])
     def test_a_newer_decision_is_never_overwritten(self, change):
@@ -341,12 +341,12 @@ class TestSweepCompareAndSet:
     @pytest.mark.parametrize("change", [
         {"pr_url": "https://github.com/lbockenstedt/ab/pull/990", "timestamp": "2026-12-21T09:00:00"},
         {"status": "failed"},
-        {"status": "closed", "status_before_close": "pending_verification"},
+        {"status": "closed", "status_before_close": "pr_opened"},
     ])
     def test_open_issue_is_not_closed_when_the_record_changed(self, change):
         """Merged PR, open issue, but the record moved on: neither the issue nor the record is touched."""
         result, rec, issue, notify = _merged_sweep(
-            {**PR_RECORD, "status": "pending_verification", "timestamp": "2026-12-20T10:00:00"},
+            {**PR_RECORD, "status": "pr_opened", "timestamp": "2026-12-20T10:00:00"},
             issue_state="open", concurrent=lambda r: r.update(change))
         assert result == []
         issue.edit.assert_not_called()
@@ -362,7 +362,7 @@ class TestSweepCompareAndSet:
     ])
     def test_reconcile_skips_a_record_that_changed(self, change):
         """Already-closed issue, merged PR: reconciliation never rewrites a changed record."""
-        record = {**PR_RECORD, "status": "closed", "status_before_close": "pending_verification"}
+        record = {**PR_RECORD, "status": "closed", "status_before_close": "pr_opened"}
         _result, rec, issue, _notify = _merged_sweep(record, concurrent=lambda r: r.update(change))
         for k, v in change.items():
             assert rec[k] == v
