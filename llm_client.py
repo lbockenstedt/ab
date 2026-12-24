@@ -3829,6 +3829,33 @@ def _lm_chat_messages(messages):
     return out
 
 
+def _lm_receipt_miss(reply):
+    """Return the miss code when a reply's receipt is unsettled or contradictory.
+
+    A reply with no request_state comes from a legacy peer and is accepted as before.
+    Only a terminal "done" state passes. "running" and "unavailable" get their own
+    codes. Unknown states and contradictory success/error envelopes fail closed as an
+    unknown outcome, so the job is never replayed.
+    """
+    code = reply.get("code")
+    if code == "dispatch_outcome_unknown":
+        return "dispatch_outcome_unknown"
+    if code in ("request_running", "request_status_unavailable"):
+        return code
+    if reply.get("status") == "SUCCESS" and code == "no_hub":
+        return "dispatch_outcome_unknown"
+    if "request_state" not in reply:
+        return None
+    state = reply.get("request_state")
+    if state == "done":
+        return None
+    if state == "running":
+        return "request_running"
+    if state == "unavailable":
+        return "request_status_unavailable"
+    return "dispatch_outcome_unknown"
+
+
 def _request_lm_pool(model, messages, *, task_id=None, tools=None):
     """Run a chat on the LM worker pool; ``model`` is the pool task.
 
@@ -3838,6 +3865,9 @@ def _request_lm_pool(model, messages, *, task_id=None, tools=None):
     a bare string when no tools were offered, else {"text", "tool_calls"}.
 
     Unlike lm_complete, a miss raises, so the picker fails over to the next entry.
+    An unsettled receipt (running, unavailable, unknown, or contradictory) raises
+    LmPoolDispatchUnknown instead, so it is never replayed on another provider.
+    A confirmed no_hub is an ordinary miss: nothing was dispatched.
     """
     chat = None
     if tools:
@@ -3860,9 +3890,17 @@ def _request_lm_pool(model, messages, *, task_id=None, tools=None):
         raise LmPoolDispatchUnknown("LM pool %s dispatch outcome unknown" % model) from e
     if not isinstance(reply, dict) or reply.get("status") != "SUCCESS":
         code = reply.get("code") or reply.get("error") if isinstance(reply, dict) else "no hub connection"
-        if code == "dispatch_outcome_unknown" or reply is None:
-            raise LmPoolDispatchUnknown("LM pool %s dispatch outcome unknown" % model)
+        # A receipt state other than done (running, unavailable, unknown or unrecognized)
+        # means the job may still be running, whatever the generic status or code says.
+        unsettled = isinstance(reply, dict) and "request_state" in reply and reply.get("request_state") != "done"
+        # These codes mean the job may still be running, so it is not a known miss.
+        if unsettled or reply is None or code in (
+                "dispatch_outcome_unknown", "request_running", "request_status_unavailable"):
+            raise LmPoolDispatchUnknown(f"LM pool {model} dispatch outcome unknown ({code})")
         raise Exception(f"LM pool {model} unavailable: {code}")
+    miss = _lm_receipt_miss(reply)
+    if miss:
+        raise LmPoolDispatchUnknown(f"LM pool {model} dispatch outcome unknown ({miss})")
     msg = reply.get("message")
     if isinstance(msg, dict):
         # Chat-format reply: {"role": "assistant", "content", "tool_calls"?}.
@@ -3916,6 +3954,10 @@ def _lm_try(target, prompt, response_format=None, request_scope=None, *, task_id
     except Exception as e:  # noqa: BLE001
         logger.info("LM %s request failed with unknown outcome: %s", target, e)
         return None, "dispatch_outcome_unknown"
+    if isinstance(reply, dict):
+        miss = _lm_receipt_miss(reply)
+        if miss:
+            return None, miss
     if isinstance(reply, dict) and reply.get("status") == "SUCCESS":
         text = reply.get("text")
         if isinstance(text, str) and text.strip():
@@ -3993,6 +4035,9 @@ def lm_complete(lm_task, prompt, system_prompt, config, defer_local=False,
         if defer_local and only and code in (
                 "no_capacity", "no_hub", "request_running", "request_status_unavailable"):
             raise LmPoolDeferred("Waiting for eligible local capacity for %s (%s)" % (target, code))
+        if code in ("request_running", "request_status_unavailable") and (not only or not request_scope):
+            # The local request may be dispatched and unresolved: never fall back or replay.
+            raise LmPoolDispatchUnknown("LM pool %s dispatch outcome unknown (%s)" % (target, code))
         if not only:
             return None
         if code == "not_configured" or time.monotonic() >= deadline:

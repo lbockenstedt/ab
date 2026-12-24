@@ -15,7 +15,7 @@ def _load(client):
     """Exec lm_complete and its map from llm_client.py with a fake hub client."""
     src = Path(__file__).resolve().parents[1].joinpath("llm_client.py").read_text(encoding="utf-8")
     segs = [ast.get_source_segment(src, n) for n in ast.parse(src).body
-            if (isinstance(n, ast.FunctionDef) and n.name in ("lm_complete", "_lm_hub_request", "_lm_try", "lm_pool_only", "_fit_lm_prompt"))
+            if (isinstance(n, ast.FunctionDef) and n.name in ("lm_complete", "_lm_hub_request", "_lm_try", "lm_pool_only", "_fit_lm_prompt", "_lm_receipt_miss"))
             or (isinstance(n, ast.ClassDef) and n.name in ("LmPoolUnavailable", "LmPoolDeferred", "LmPoolDispatchUnknown"))
             or (isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") in
                 ("LM_COMPLETE_TIMEOUT_S", "DEFAULT_LM_TASKS", "LM_PROMPT_MAX_BYTES"))]
@@ -337,12 +337,101 @@ def test_empty_and_error_responses_retry_before_succeeding():
     assert sleeps == [15.0, 15.0]
 
 
+def test_unresolved_local_request_with_pool_only_off_raises_after_one_request():
+    """running/unavailable may mean a dispatched request, so there is no fallback or replay."""
+    import pytest
+    for code in ("request_running", "request_status_unavailable"):
+        client = _Client({"status": "ERROR", "code": code})
+        fn, ns = _load(client)
+        sleeps = []
+        ns["time"].sleep = sleeps.append
+        with pytest.raises(ns["LmPoolDispatchUnknown"]):
+            fn("fix", "p", "", {"lm_pool_only": False})
+        assert len(client.sent) == 1, code
+        assert sleeps == []
+
+
+@pytest.mark.parametrize("code", ["request_running", "request_status_unavailable"])
+def test_unresolved_request_without_receipt_scope_is_not_retried(code):
+    """Without a durable scope, the same request cannot be safely polled or resent."""
+    import pytest
+    client = _Client({"status": "ERROR", "code": code})
+    fn, ns = _load(client)
+    sleeps = []
+    ns["time"].sleep = sleeps.append
+    with pytest.raises(ns["LmPoolDispatchUnknown"]):
+        fn("fix", "p", "", {"lm_pool_wait_s": 3600})
+    assert len(client.sent) == 1
+    assert sleeps == []
+
+
+def test_known_pre_dispatch_miss_still_falls_through_with_pool_only_off():
+    """A confirmed no_hub dispatched nothing, so the normal chain may run."""
+    client = _Client({"status": "ERROR", "code": "no_hub"})
+    fn, _ = _load(client)
+    assert fn("fix", "p", "", {"lm_pool_only": False}) is None
+    assert len(client.sent) == 1
+
+
 def test_missing_reply_is_unknown_not_replayed():
     import pytest
     client = _Client(None)
     fn, ns = _load(client)
     with pytest.raises(ns["LmPoolDispatchUnknown"]):
         fn("fix", "p", "", {"lm_pool_only": False})
+    assert len(client.sent) == 1
+
+
+@pytest.mark.parametrize("reply, code", [
+    ({"status": "SUCCESS", "text": "stale", "request_state": "running"}, "request_running"),
+    ({"status": "SUCCESS", "text": "stale", "request_state": "unavailable"}, "request_status_unavailable"),
+    ({"status": "SUCCESS", "text": "stale", "request_state": "unknown"}, "dispatch_outcome_unknown"),
+    ({"status": "SUCCESS", "text": "stale", "request_state": "accepted"}, "dispatch_outcome_unknown"),
+    ({"status": "SUCCESS", "text": "stale", "request_state": None}, "dispatch_outcome_unknown"),
+    ({"status": "SUCCESS", "text": "stale", "request_state": "done", "code": "dispatch_outcome_unknown"},
+     "dispatch_outcome_unknown"),
+    ({"status": "SUCCESS", "text": "stale", "code": "dispatch_outcome_unknown"}, "dispatch_outcome_unknown"),
+    ({"status": "SUCCESS", "text": "stale", "code": "no_hub"}, "dispatch_outcome_unknown"),
+    ({"status": "SUCCESS", "text": "stale", "code": "request_running"}, "request_running"),
+    ({"status": "SUCCESS", "text": "stale", "code": "request_status_unavailable"},
+     "request_status_unavailable"),
+    ({"status": "ERROR", "code": "no_hub", "request_state": "running"}, "request_running"),
+    ({"status": "ERROR", "code": "no_hub", "request_state": "unavailable"},
+     "request_status_unavailable"),
+])
+def test_success_receipt_that_is_not_settled_is_never_accepted(reply, code):
+    """A SUCCESS reply counts as a result only with a terminal done state, or none from a legacy peer."""
+    _, ns = _load(None)
+    ns["_lm_hub_request"] = lambda *args, **kwargs: reply
+    assert ns["_lm_try"]("scout", "p") == (None, code)
+
+
+def test_success_receipt_accepts_terminal_done_and_legacy_no_state():
+    """Done and an absent request_state both keep the existing text result."""
+    _, ns = _load(None)
+    for reply in ({"status": "SUCCESS", "text": "ok", "request_state": "done"},
+                  {"status": "SUCCESS", "text": "ok"}):
+        ns["_lm_hub_request"] = lambda *args, _reply=reply, **kwargs: _reply
+        assert ns["_lm_try"]("scout", "p") == ("ok", None)
+
+
+def test_running_success_receipt_is_deferred_not_returned_as_text():
+    """A running receipt with stale text is not the result: a deferrable local job waits."""
+    import pytest
+    client = _Client({"status": "SUCCESS", "text": "stale", "request_state": "running"})
+    fn, ns = _load(client)
+    with pytest.raises(ns["LmPoolDeferred"]):
+        fn("fix", "p", "", {}, defer_local=True)
+    assert len(client.sent) == 1
+
+
+def test_contradictory_success_receipt_is_unknown_and_never_replayed():
+    """SUCCESS with dispatch_outcome_unknown is unknown even with fallback on: no replay, no cloud."""
+    import pytest
+    client = _Client({"status": "SUCCESS", "text": "stale", "code": "dispatch_outcome_unknown"})
+    fn, ns = _load(client)
+    with pytest.raises(ns["LmPoolDispatchUnknown"]):
+        fn("identify_files", "p", "", {"lm_pool_only": False})
     assert len(client.sent) == 1
 
 

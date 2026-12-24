@@ -45,6 +45,47 @@ def test_hub_exception_is_unknown_not_a_retryable_provider_failure(monkeypatch):
     assert isinstance(exc.value.__cause__, ConnectionError)
 
 
+@pytest.mark.parametrize("reply", [
+    {"status": "SUCCESS", "text": "stale", "request_state": "running"},
+    {"status": "SUCCESS", "text": "stale", "request_state": "unavailable"},
+    {"status": "SUCCESS", "text": "stale", "request_state": "unknown"},
+    {"status": "SUCCESS", "text": "stale", "request_state": "accepted"},
+    {"status": "SUCCESS", "text": "stale", "request_state": "done", "code": "dispatch_outcome_unknown"},
+    {"status": "SUCCESS", "text": "stale", "code": "dispatch_outcome_unknown"},
+    {"status": "SUCCESS", "text": "stale", "code": "no_hub"},
+    {"status": "SUCCESS", "text": "stale", "code": "request_running"},
+    {"status": "SUCCESS", "text": "stale", "code": "request_status_unavailable"},
+    {"status": "ERROR", "code": "request_running"},
+    {"status": "ERROR", "code": "request_status_unavailable"},
+    {"status": "ERROR", "code": "dispatch_outcome_unknown"},
+    {"status": "ERROR", "code": "error", "request_state": "running"},
+    {"status": "ERROR", "code": "no_hub", "request_state": "unavailable"},
+    {"status": "FAILED", "request_state": "unknown"},
+    {"status": "ERROR", "code": "error", "request_state": "accepted"},
+])
+def test_request_lm_pool_raises_unknown_for_unsettled_receipts(monkeypatch, reply):
+    """A receipt that leaves the dispatch undecided raises unknown, so the picker never replays it."""
+    monkeypatch.setattr(llm_client, "_lm_hub_request", lambda *args, **kwargs: reply)
+    with pytest.raises(llm_client.LmPoolDispatchUnknown):
+        llm_client._request_lm_pool("review", [{"content": "prompt"}])
+
+
+def test_request_lm_pool_accepts_terminal_done_and_legacy_success(monkeypatch):
+    """Done and an absent request_state both return the pool text as before."""
+    for reply in ({"status": "SUCCESS", "text": "ok", "request_state": "done"},
+                  {"status": "SUCCESS", "text": "ok"}):
+        monkeypatch.setattr(llm_client, "_lm_hub_request", lambda *args, _reply=reply, **kwargs: _reply)
+        assert llm_client._request_lm_pool("review", [{"content": "prompt"}]) == "ok"
+
+
+def test_confirmed_no_hub_is_a_known_miss_so_provider_fallback_is_allowed(monkeypatch):
+    """no_hub means nothing was dispatched: an ordinary unavailable, not an unknown outcome."""
+    monkeypatch.setattr(llm_client, "_lm_hub_request", lambda *args, **kwargs: {"status": "ERROR", "code": "no_hub"})
+    with pytest.raises(Exception, match="no_hub") as exc:
+        llm_client._request_lm_pool("review", [{"content": "prompt"}])
+    assert not isinstance(exc.value, llm_client.LmPoolDispatchUnknown)
+
+
 def test_request_lm_pool_with_tools_sends_a_chat_job(monkeypatch):
     """Tools switch the job to chat format: normalized messages + OpenAI-shaped
     tool schemas go out verbatim; the hub replies with {"message": ...}."""
