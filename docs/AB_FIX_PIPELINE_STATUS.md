@@ -1,10 +1,11 @@
 # AppBuilder Autonomous Fix Pipeline — Status & Resume Runbook
 
 > **Purpose:** Durable handoff so the AB autonomous issue-fixing effort can resume after
-> this monitoring loop stops or the session is lost. Snapshot taken **2026-12-15 ~21:10
-> server time**. Last verified good state: mirror `e725911`, service `active`, zero
-> unexpected ERRORs, pool 100% success, cs:319 review→verdict→retry loop confirmed
-> working end-to-end.
+> this monitoring loop stops or the session is lost. Snapshot taken **2026-12-23 ~05:30
+> local (Central) / 11:30 UTC**. Last verified good state: `ab.service` `active`, zero
+> errors across all monitor ticks since 2026-12-22 23:03 local, classifier status
+> PROGRESS, monitor dispatch verified end-to-end after the .103 model rotation;
+> stale-issue reaper PR #1027 open awaiting merge-gate authorization.
 
 ---
 
@@ -23,7 +24,64 @@ Supporting goals already met:
 
 ---
 
-## 2. Current status (snapshot 2026-12-15 ~21:04 server)
+## 2. Current status (snapshot 2026-12-23 ~05:30 local)
+
+### System health
+- **ab.service (LM-AB):** `active`; every monitor tick since 2026-12-22 23:03 local
+  reports `errors=0` and classifier status `PROGRESS` (nvidia
+  `nemotron-3.5-super-vl-120b-a12b`): service healthy, pool tasks succeeding,
+  fix PRs open.
+- **Monitor daemon (this Mac):** running from branch `fix/monitor-resilient-remote-model`
+  (**PR #1026** open), ~31-minute ticks; probe → classify → auto-remediate. Dispatch
+  verified end-to-end twice on 2026-12-23 (manual `--once` tick and the daemon's own
+  04:45:30 local tick).
+- **Backlog stagnation** (`BACKLOG_NOT_CLOSING`, stagnant_ticks ≥ 20) root-caused,
+  two parts:
+  1. **15 open AB PRs** (14 AI-fix + #1026) all have green CI (`ab/review`,
+     `checks/rules`, `test`) but no review decisions — held at the **human merge
+     gate** by design (`pr_review` skips AB's own PRs; `feature_automerge_enabled`
+     off). Not a pipeline fault.
+  2. **Stale tail no sweep drains:** issues handed to a human that nobody acted on,
+     and issues whose fix PR was closed unmerged, never close through any sweep →
+     open count flat → stagnation alarm never clears. **PR #1027** adds the reaper
+     that drains this tail (independent review: two rounds, both APPROVE; awaiting
+     merge-gate authorization).
+
+### .103 model rotation (2026-12-22) and the monitor fix
+- `qwen4:35b-a3b` and `qwen3.6:35b-a3b-coding` are **gone** from
+  `http://172.16.1.103:11434`. Current models include: `qwen3.8-27b-64k:latest`,
+  `qwen3.8:27b-mlx`, `gemma4:12b`, `qwen3.8-27b-64k`, `muse-glimmer:30b-mlx`,
+  `mimo-v2.6:9b-nvfp4`, `qwen3.8:27b-dflash2-nvfp4`, `gemma4-12b-64k:latest`.
+- The monitor's dispatch loop (PR #1026) now tries the current coding-capable models
+  in priority order and skips "not found"/cooldown failures, falling through to the
+  next.
+- **Stale default remains:** `providers.json` still names `qwen4:35b-a3b` as the
+  ollama-remote default *agent* model — an agentic `claude -p` worker dispatched there
+  runs partially then dies with api_error 404 (observed: job `db6b26ea5a59`, 31 turns).
+  Fixing means editing `providers.json` (a secrets file) — **requires explicit user
+  approval**.
+
+### Pending user decisions (as of this snapshot)
+1. **Merge gate:** 14 green AI-fix PRs (#975, #974, #929, #925, #921, #905, #904,
+   #892, #891, #881, #874, #858, #856, #854) + #1026 (monitor fix) + #1027
+   (stale-issue reaper). *#854 was flagged "needs rework" in the historical snapshot
+   below — re-verify before merging.*
+2. **providers.json** stale ollama-remote default agent model (above).
+3. **claude seat:** non-interactive `claude -p` fails with "Not logged in · Please run
+   /login" (job `5052e0b624d4`) — the seat is unavailable for delegated review until
+   re-authenticated.
+
+### Pre-existing environmental test failures (unrelated to any current change)
+- `tests/test_self_undefined_names.py::test_ruff_is_actually_available` — ruff binary
+  absent from the system-python env; fails identically on clean `origin/dev`.
+- `tests/test_script_selftests.py::test_script_selftest[test_backmerge_covers_promotions.py]`
+  — fails identically on clean `origin/dev`.
+
+---
+
+## 2h. Historical snapshot (superseded 2026-12-23; kept for context)
+
+### Original status (snapshot 2026-12-15 ~21:04 server)
 
 ### System health
 - **VM mirror:** `/opt/ab` at HEAD `e725911` (main branch), `ab.service` = `active`.
@@ -213,17 +271,29 @@ suggestion never converted into a passing diff.
 
 ---
 
-## 6. Watch-items & tripwires (as of snapshot)
+## 6. Watch-items & tripwires (as of 2026-12-23 snapshot)
 
-- **cs:319 — RESOLVED (verdict path proven).** The ~2h51m review emitted REJECTED at
-  21:07:14 and the loop self-corrected into Fix Attempt 2. The earlier "no verdict past
-  ~22:00" tripwire is moot — no stuck path. **New watch:** Attempt 2's next verdict; if it
-  approves, expect a boundary-routed PR for the `clients/windows/common.ps1` +
-  `lm-spoke/tests/test_windows_adapter_media.py` diff.
-- **lm:2509** — exhausted; see §5. Not retrying.
+- **Monitor daemon dispatches** must keep succeeding on the current .103 model set.
+  Tripwire: `submit_failed: no coding model available on ollama-remote` in monitor.log /
+  state.json → .103 models rotated again; update `OLLAMA_REMOTE_CODING_MODELS` in
+  `scripts/ab_pipeline_monitor.py`. Cooldown/missing-model fallthrough is already
+  handled (tries each model in priority order, skips failures).
+- **Remediation job `74c3c2899e4f`** (dispatched 2026-12-23 04:45:30 local on
+  `qwen3.8-27b-64k:latest`): when done, inspect the diff (`ask-local diff 74c3c2899e4f`)
+  and decide keep/discard — it may overlap the reaper work (PR #1027).
+- **PR #1027** (stale-issue reaper): awaiting merge-gate authorization. Once merged,
+  `BACKLOG_NOT_CLOSING` should clear within a few ticks as the stale tail drains
+  (cap: 10 issues/cycle, 30-day grace, longest-idle first).
+- **claude seat credentials:** non-interactive `claude -p` → "Not logged in". Until
+  re-auth, delegated review uses nvidia (verified: two APPROVEs on 2026-12-23) or the
+  LM pool (`task:review_deep` timed out once and is in cooldown — per escalate-on-fail,
+  do not retry the same prompt on the same model; route elsewhere or wait out cooldown).
+- **lm:2509** — exhausted dead-end; see §5. Not retrying.
+- **#854** — needs rework (reviewer concerns in the PR thread) before it can merge.
 - **#2307 / #2291 / #2448 / #1910** hub-timeout recurrences — correctly deduped/suppressed.
   Root cause (hub request timeouts) is still live in the fleet but tracking is clean.
-- **#854** needs rework (reviewer concerns in §2) before it can merge.
+- **cs:319** — resolved 2026-12-15 (review→verdict→retry loop proven end-to-end); see
+  historical snapshot §2h.
 
 ---
 

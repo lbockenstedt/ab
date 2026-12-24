@@ -30,7 +30,7 @@ def page(monkeypatch):
     monkeypatch.setitem(state, "processed", {
         "o/lm:1": {"status": "failed", "timestamp": now.isoformat(), "title": "Sync drops tags", "error": "no edits"},
         "o/lm:2": {"status": "failed", "timestamp": now.isoformat(), "title": "Topology crash"},
-        "o/lm:3": {"status": "pending_verification", "timestamp": now.isoformat(), "title": "Heartbeat"},
+        "o/lm:3": {"status": "pr_opened", "timestamp": now.isoformat(), "title": "Heartbeat"},
         # Finished 30 days ago: out of the 7-day feed, so neither a row nor a count.
         "o/lm:4": {"status": "fixed", "timestamp": (now - timedelta(days=30)).isoformat(), "title": "Old fix"},
     })
@@ -57,7 +57,7 @@ def test_sidebar_counters_moved_onto_the_filter_chips(page):
     assert ">System Health<" not in html and "goFilter(" not in html
     def chip(key, label, count):
         return re.search(rf'data-filter="{key}"[^>]*>{label} <span class="act-count">{count}</span>', html)
-    assert chip("failed", "Failed", 2) and chip("pending_verification", "Pending verification", 1)
+    assert chip("failed", "Failed", 2) and chip("pr_opened", "Fix PR open", 1)
     assert chip("all", "Active", 3) and chip("pr_review", "Pending", 1)
     # A chip with nothing behind it is dimmed.
     assert re.search(r'data-filter="closed"[^>]*opacity-50', html)

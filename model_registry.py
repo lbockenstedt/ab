@@ -73,6 +73,7 @@ def is_nokey_provider(provider):
 
 # Orderings used for comparing complexity levels and cost tiers (lower first).
 COMPLEXITY_RANK = {"trivial": 0, "small": 1, "medium": 2, "large": 3}
+# unknown kinds get a rank above all known ones, so they are tried last
 COST_TIER_RANK = {"free": 0, "cheap": 1, "frontier": 2, "unknown": 3}
 
 # The capability fields copied from a rule into a resolved capability dict.

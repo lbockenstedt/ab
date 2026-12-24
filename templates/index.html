@@ -688,7 +688,7 @@
                     <span class="text-xs font-bold text-slate-500 w-24 flex-none pt-1">Issues</span>
                     <div class="flex flex-wrap items-center gap-2">
                     {{ filter_chip('all', 'Active', _fc['all'], 'Active issues (closed and resolved hidden)') }}
-                    {{ filter_chip('pending_verification', 'Pending verification', _fc['pending_verification'], 'Auto-committed, awaiting your verification') }}
+                    {{ filter_chip('pr_opened', 'Fix PR open', _fc['pr_opened'], 'Fix published as a PR, awaiting merge') }}
                     {{ filter_chip('fixed', 'Fixed', _fc['fixed'], 'AI fix pushed or PR opened') }}
                     {{ filter_chip('resolved', 'Resolved', _fc['resolved'], 'Fixed, verified, awaiting the production check, or resolved') }}
                     {{ filter_chip('failed', 'Failed', _fc['failed'], 'The fix failed') }}
@@ -732,7 +732,7 @@
                 {% endif %}
                 {% set _ = _acts.append(('resolve', 'Resolved', 'Mark as resolved: close on GitHub and move to Closed')) %}
                 {% set _ = _acts.append(('dismiss', 'Dismiss', "Dismiss: label ab-dismissed on GitHub and close (won't be re-filed)")) %}
-                {% set _primary = {'pending_verification': 'resolve', 'feature_flagged': 'reevaluate', 'feature_classify_retry': 'reevaluate', 'feature_built': 'view', 'fixed': 'reopen', 'verified': 'reopen', 'closed': 'reopen', 'resolved': 'reopen', 'awaiting_prod_verification': 'reopen', 'feature_needs_info': '', 'processing': '', 'awaiting_review': ''}.get(_st, 'retry') %}
+                {% set _primary = {'pr_opened': 'view', 'feature_flagged': 'reevaluate', 'feature_classify_retry': 'reevaluate', 'feature_built': 'view', 'fixed': 'reopen', 'verified': 'reopen', 'closed': 'reopen', 'resolved': 'reopen', 'awaiting_prod_verification': 'reopen', 'feature_needs_info': '', 'processing': '', 'awaiting_review': ''}.get(_st, 'retry') %}
                 <div class="act-row px-5 py-3 hover:bg-slate-50 last:rounded-b-lg" data-status="{{ _st }}">
                     <div class="flex items-center gap-3 min-w-0">
                         {% set _short = (_p[0].rsplit('/', 1)[-1] ~ ' #' ~ _p[2]) if _p[1] else issue_id %}
@@ -752,10 +752,10 @@
                                 <div class="text-slate-600 text-xs">
                                     {% if info.status == 'fixed' %}AI fix pushed / PR opened
                                     {% elif info.status == 'verified' %}Verified clean in production
-                                    {% elif info.status == 'pending_verification' %}
+                                    {% elif info.status == 'pr_opened' %}
                                         {% if info.commit_type == 'Published branch (PR unconfirmed)' %}Branch pushed; PR could not be confirmed. Complete publication before resolving.
-                                        {% elif info.commit_type == 'Pull Request' %}Fix PR published; confirm merge and verify before resolving.
-                                        {% else %}Pending verification — auto-committed; confirm the issue is gone, then Resolve (or Re-open){% endif %}
+                                        {% elif info.commit_type == 'Pull Request' %}Fix PR published; awaiting merge.
+                                        {% else %}Fix published; awaiting merge.{% endif %}
                                         {% if info.error %}<div class="text-orange-700">Completion incomplete: {{ info.error }}</div>{% endif %}
                                     {% elif info.status == 'resolved' %}Resolved (human-confirmed)
                                     {% elif info.status == 'closed' %}Closed on GitHub (resolved)
@@ -786,8 +786,8 @@
                                 </div>
                                 {% endif %}
                                 <div class="flex items-center flex-wrap gap-x-2 text-slate-500 text-xs italic">
-                                    {% if info.status in ('fixed', 'verified', 'closed', 'pending_verification') %}
-                                        <span class="font-semibold">{{ 'Published:' if info.status == 'pending_verification' else 'Fixed:' }}</span> {{ info.commit_msg if info.commit_msg else 'N/A' }}
+                                    {% if info.status in ('fixed', 'verified', 'closed', 'pr_opened') %}
+                                        <span class="font-semibold">{{ 'Published:' if info.status == 'pr_opened' else 'Fixed:' }}</span> {{ info.commit_msg if info.commit_msg else 'N/A' }}
                                         <span class="mx-2 text-slate-500">|</span>
                                         <span class="font-semibold">Method:</span> {{ info.commit_type if info.commit_type else 'N/A' }}
                                         <span class="mx-2 text-slate-500">|</span>
@@ -5807,10 +5807,14 @@
                 method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)
             });
             // Keep credential controls independent of unrelated submission-panel failures.
+            // Guard against overlapping refreshes completing out of order (stale UI repaint).
+            let _keysGeneration = 0;
             const refreshKeys = async () => {
+                const generation = ++_keysGeneration;
                 el('keys-message').textContent = 'Loading keys...';
                 try {
                     const keys = await call('keys');
+                    if (generation !== _keysGeneration) return;
                     const rows = keys.map(key => {
                         const row = document.createElement('tr');
                         const name = document.createElement('td');
@@ -5849,9 +5853,11 @@
                         row.append(name, status, actions, repositories);
                         return row;
                     });
+                    if (generation !== _keysGeneration) return;
                     el('keys').replaceChildren(...rows);
                     el('keys-message').textContent = keys.length ? '' : 'No code submission keys have been created.';
                 } catch (error) {
+                    if (generation !== _keysGeneration) return;
                     el('keys-message').textContent = 'Could not load existing keys: ' + error.message;
                 }
             };

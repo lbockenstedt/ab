@@ -209,7 +209,7 @@ def _run_publication(kind="direct", failure=None, store_failure=False, after_sto
 def test_outcome_is_durable_before_the_issue_is_closed(kind):
     """Even a normal completion must not close before its required history commits."""
     case = _run_publication(kind)
-    assert case.result[0] is True and case.record["status"] == "pending_verification"
+    assert case.result[0] is True and case.record["status"] == "fixed"
     assert [event[0] for event in case.events].index("stored") < [
         event[0] for event in case.events].index("close")
     assert case.record["commit"] == SHA
@@ -220,7 +220,7 @@ def test_outcome_is_durable_before_the_issue_is_closed(kind):
 def test_acknowledged_push_cleanup_does_not_repeat_or_lose_the_publication(kind):
     """A failed remote cleanup is not an unacknowledged push rejection."""
     case = _run_publication(kind, "cleanup")
-    assert case.result[0] is False and case.record["status"] == "pending_verification"
+    assert case.result[0] is False and case.record["status"] == "fixed"
     assert len(case.pushes) == 1 and not any(event[0] == "pull" for event in case.events)
     assert case.record["commit"] == SHA and SHA in case.result[1]
     assert "cleanup" in case.record["error"]
@@ -237,7 +237,7 @@ def test_rebased_acknowledgement_retains_the_actual_new_sha_without_fallback():
     """The failed initial push is distinct from a confirmed rebased push."""
     case = _run_publication("direct", "rebased_cleanup")
     assert len(case.pushes) == 2 and case.record["commit"] == REBASED_SHA
-    assert case.record["status"] == "pending_verification"
+    assert case.record["status"] == "fixed"
     assert case.record["commit_type"] == "Direct Commit"
     assert not any(event[0] in ("lookup", "create_pr", "checkout") for event in case.events)
 
@@ -246,7 +246,7 @@ def test_rebased_acknowledgement_retains_the_actual_new_sha_without_fallback():
 def test_published_topic_branch_does_not_claim_a_pr_or_become_retryable(failure):
     """An uncertain PR result is not proof of no PR, nor an excuse to regenerate."""
     case = _run_publication("topic", failure)
-    assert case.result[0] is False and case.record["status"] == "pending_verification"
+    assert case.result[0] is False and case.record["status"] == "fixed"
     assert case.record["commit"] == SHA and not case.record.get("pr_url")
     assert "PR unconfirmed" in case.record["commit_type"]
     assert "PR" in case.result[1] and SHA in case.result[1]
@@ -257,7 +257,7 @@ def test_published_topic_branch_does_not_claim_a_pr_or_become_retryable(failure)
 def test_later_completion_failure_retains_nonretryable_publication_evidence(failure):
     """Every actual post-acknowledgement failure path retains the known phase."""
     case = _run_publication("direct", failure)
-    assert case.result[0] is False and case.record["status"] == "pending_verification"
+    assert case.result[0] is False and case.record["status"] == "fixed"
     assert case.record["commit"] == SHA and case.record["branch"] == "dev"
     assert failure in case.record["error"] and SHA in case.result[1]
     assert len(case.pushes) == 1
@@ -272,7 +272,8 @@ def test_later_completion_failure_retains_nonretryable_publication_evidence(fail
 def test_non_direct_completion_errors_preserve_the_exact_published_phase(kind, failure):
     """PR and shared-branch outcomes must not collapse into an unknown topic phase."""
     case = _run_publication(kind, failure)
-    assert case.result[0] is False and case.record["status"] == "pending_verification"
+    expected = "fixed" if kind == "integration" else "pr_opened"
+    assert case.result[0] is False and case.record["status"] == expected
     assert case.record["commit"] == SHA and failure in case.record["error"]
     assert case.count == 1
     if kind == "integration":
@@ -285,7 +286,8 @@ def test_non_direct_completion_errors_preserve_the_exact_published_phase(kind, f
 def test_workspace_cleanup_after_completion_preserves_the_published_outcome(kind):
     """Even a cleanup error replacing the success return cannot erase publication."""
     case = _run_publication(kind, "workspace_cleanup")
-    assert case.result[0] is False and case.record["status"] == "pending_verification"
+    expected = "fixed" if kind in ("direct", "integration") else "pr_opened"
+    assert case.result[0] is False and case.record["status"] == expected
     assert "workspace cleanup failed" in case.record["error"]
     assert case.record["commit"] == SHA and len(case.pushes) == case.count == 1
     if kind in ("topic", "existing_pr"):
@@ -306,7 +308,7 @@ def test_unconfirmed_direct_rejections_and_422_recovery_keep_existing_success_be
 def test_lazy_metadata_is_snapshotted_before_publication():
     """A post-push getter failure must not discard a known artifact."""
     case = _run_publication("direct", "late_metadata")
-    assert case.result[0] is True and case.record["status"] == "pending_verification"
+    assert case.result[0] is True and case.record["status"] == "fixed"
     assert case.record["original_body"] == "Original issue body"
 
 
@@ -333,7 +335,7 @@ def test_unacknowledged_push_remains_a_real_failure_not_a_published_phase():
 def test_pr_publication_keeps_the_issue_open_until_the_pr_merges(kind):
     """A PR is not a landed fix: no close, "fixed" notice, closed label or "resolved" claim."""
     case = _run_publication(kind)
-    assert case.result[0] is True and case.record["status"] == "pending_verification"
+    assert case.result[0] is True and case.record["status"] == "pr_opened"
     assert case.record["pr_url"] == PR_URL and case.record["commit"] == SHA
     names = [event[0] for event in case.events]
     assert "close" not in names and "notify" not in names and "label" not in names
@@ -391,8 +393,7 @@ def _scan_twice(record, label):
 
 @pytest.mark.parametrize("label", ["bug", "critical", "automated-fix"])
 @pytest.mark.parametrize("record,expected", [
-    ({"status": "pending_verification", "commit": SHA}, 0),
-    ({"status": "pending_verification"}, 2),
+    ({"status": "pr_opened", "commit": SHA}, 0),
     ({"status": "failed"}, 2),
     ({"status": "awaiting_human"}, 0),
     ({"status": "triaged"}, 2),
@@ -400,9 +401,7 @@ def _scan_twice(record, label):
     ({"status": "awaiting_prod_verification"}, 0),
     # A recorded fix PR is reconciled by the end-of-scan sweep before any re-dispatch.
     ({"status": "pr_opened", "pr_url": PR_URL}, 0),
-    ({"status": "pending_verification", "pr_url": PR_URL}, 0),
     ({"status": "closed", "status_before_close": "pr_opened", "pr_url": PR_URL}, 0),
-    ({"status": "closed", "status_before_close": "pending_verification", "pr_url": PR_URL}, 0),
     # Missing/invalid PR, a closed issue record or a non-awaiting status keep prior behavior.
     ({"status": "pr_opened"}, 2),
     ({"status": "pr_opened", "pr_url": "https://example.com/not-a-pr"}, 2),
@@ -431,7 +430,7 @@ def test_scanner_resets_cloud_attempts_on_scheduled_failed_retry_and_preserves_o
 def test_failed_issue_closure_does_not_dispatch_another_model_on_later_scans():
     """Exercise the actual publication outcome followed by two actual scanner passes."""
     case = _run_publication("direct", "close")
-    assert case.result[0] is False and case.record["status"] == "pending_verification"
+    assert case.result[0] is False and case.record["status"] == "fixed"
     assert _scan_twice(case.record, "bug") == ([], 0)
 
 
@@ -481,10 +480,7 @@ def _real_scan(monkeypatch, record, pr_state, merged=False, on_get_pull=None):
 
 @pytest.mark.parametrize("record", [
     {"status": "pr_opened", "pr_url": PR_URL, "timestamp": "2026-01-01T00:00:00"},
-    {"status": "pending_verification", "pr_url": PR_URL, "timestamp": "2026-01-01T00:00:00"},
     {"status": "closed", "status_before_close": "pr_opened", "pr_url": PR_URL,
-     "timestamp": "2026-01-01T00:00:00"},
-    {"status": "closed", "status_before_close": "pending_verification", "pr_url": PR_URL,
      "timestamp": "2026-01-01T00:00:00"},
 ])
 def test_scan_holds_then_closed_unmerged_pr_enters_bounded_retry_without_dispatch(monkeypatch, record):
@@ -499,7 +495,7 @@ def test_scan_holds_then_closed_unmerged_pr_enters_bounded_retry_without_dispatc
     assert store["o/r:1"]["status"] == "failed" and not store["o/r:1"].get("auto_retries")
 
 
-@pytest.mark.parametrize("status,before", [("pr_opened", None), ("closed", "pending_verification")])
+@pytest.mark.parametrize("status,before", [("pr_opened", None), ("closed", "pr_opened")])
 def test_scan_keeps_a_live_open_fix_pr_pending_without_dispatch(monkeypatch, status, before):
     """An open PR is neither re-dispatched nor changed by the end-of-scan sweep."""
     record = {"status": status, "pr_url": PR_URL, "timestamp": "2026-01-01T00:00:00"}

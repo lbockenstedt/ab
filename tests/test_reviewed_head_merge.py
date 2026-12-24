@@ -241,6 +241,27 @@ def test_stale_override_never_grants(change):
     assert not env.saved and "human_override" not in env.rec
 
 
+def test_empty_findings_list_hashed_deterministically():
+    """A record with findings=[] produces a stable fingerprint that changes when findings change."""
+    env = override_env()
+    env.rec["findings"] = []
+    snapshot = env.ns["pr_override_snapshot"]("o/r", 1)
+    assert snapshot is not None
+    # Fingerprint is stable across repeated calls with the same state.
+    snapshot2 = env.ns["pr_override_snapshot"]("o/r", 1)
+    assert snapshot["fingerprint"] == snapshot2["fingerprint"]
+    # Grant succeeds with the correct fingerprint.
+    assert env.ns["approve_pr_override"](
+        "o/r", 1, head="X", fingerprint=snapshot["fingerprint"], actor="alice", reason="issue #1")
+    assert env.rec["approved"]
+    # Changing findings invalidates the fingerprint.
+    env.rec["approved"] = False
+    env.rec.pop("human_override", None)
+    env.rec["findings"] = [{"level": "error", "title": "new"}]
+    assert not env.ns["approve_pr_override"](
+        "o/r", 1, head="X", fingerprint=snapshot["fingerprint"], actor="alice", reason="issue #1")
+
+
 def test_override_storage_failure_rolls_back():
     env = override_env()
     snapshot = env.ns["pr_override_snapshot"]("o/r", 1)
