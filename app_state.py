@@ -1009,7 +1009,7 @@ FEED_BUCKETS = {
     "fixed": ("fixed",),
     "failed": ("failed",),
     "closed": ("closed",),
-    "pending_verification": ("pending_verification",),
+    "pr_opened": ("pr_opened",),
     "non-actionable": ("non-actionable",),
     "feature_flagged": ("feature_flagged", "feature_classify_retry"),
     "feature_needs_info": ("feature_needs_info",),
@@ -1038,9 +1038,6 @@ success_count = sum(1 for i in processed_init.values() if i.get("status") in _RE
 failure_count = sum(1 for i in processed_init.values() if i.get("status") == "failed")
 # Issues closed on GitHub and recorded locally as `closed` (terminal resolved state).
 closed_count = sum(1 for i in processed_init.values() if i.get("status") == "closed")
-# Auto-committed + GitHub-closed, but awaiting a HUMAN to verify the issue is gone
-# (then they click Resolved → resolved, or Re-open → reprocess).
-pending_verification_count = sum(1 for i in processed_init.values() if i.get("status") == "pending_verification")
 # Issues the triage step judged not actionable (not a real bug / can't fix from logs).
 non_actionable_count = sum(1 for i in processed_init.values() if i.get("status") == "non-actionable")
 # Feature auto-drive (feature_drive.py) — three statuses, none of them "resolved":
@@ -1100,7 +1097,6 @@ state = {
     "dismiss_jobs": {},
     # Issue outcome counters, derived from the processed store above.
     "success_count": success_count, "failure_count": failure_count, "closed_count": closed_count,
-    "pending_verification_count": pending_verification_count,
     "non_actionable_count": non_actionable_count,
     # Current circuit-breaker state for LLMs and for provider credit errors.
     "llm_circuit_breaker": _llm_cb_snapshot(),
@@ -1169,7 +1165,6 @@ def _publish_issue_counters(processed):
     vals = list(processed.values())
     state["success_count"] = sum(1 for i in vals if i.get("status") in _RESOLVED_STATUSES)
     state["closed_count"] = sum(1 for i in vals if i.get("status") == "closed")
-    state["pending_verification_count"] = sum(1 for i in vals if i.get("status") == "pending_verification")
     state["non_actionable_count"] = sum(1 for i in vals if i.get("status") == "non-actionable")
     state["failure_count"] = sum(1 for i in vals if i.get("status") == "failed")
     state["feature_flagged_count"] = sum(1 for i in vals if i.get("status") in ("feature_flagged", "feature_classify_retry"))
@@ -1188,7 +1183,6 @@ __all__ = [
     "success_count",
     "failure_count",
     "closed_count",
-    "pending_verification_count",
     "non_actionable_count",
     "feature_flagged_count",
     "feature_needs_info_count",
