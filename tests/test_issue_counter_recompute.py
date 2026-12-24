@@ -13,7 +13,7 @@ Regression guard: recompute_issue_counters() (app_state.py) is the single
 source of truth for the badge counters and its own docstring says to
 call it after "close, reopen, dismiss, delete" — but delete_issue,
 clear_history, and delete_all_issues instead hand-decremented/reset only
-success_count/failure_count, so closed_count/pending_verification_count/
+success_count/failure_count, so closed_count/pr_opened_count/
 non_actionable_count were NEVER updated by those three actions (and
 delete_issue's narrow status check missed "resolved" entirely, since
 _RESOLVED_STATUSES grew a 4th value after that check was written). The badge
@@ -75,7 +75,7 @@ def _load_ns():
         state["dismiss_jobs"][issue_id] = {"status": "done" if ok else "error", "message": msg}
 
     state = {"processed": {}, "success_count": 0, "failure_count": 0,
-              "closed_count": 0, "pending_verification_count": 0,
+              "closed_count": 0, "pr_opened_count": 0,
               "non_actionable_count": 0, "dismiss_jobs": {},
               "feature_flagged_count": 0, "feature_needs_info_count": 0,
               "feature_built_count": 0}
@@ -127,7 +127,7 @@ def main():
     seed = {
         "r/x:1": {"status": "resolved"},
         "r/x:2": {"status": "closed"},
-        "r/x:3": {"status": "pending_verification"},
+        "r/x:3": {"status": "pr_opened"},
         "r/x:4": {"status": "non-actionable"},
         "r/x:5": {"status": "failed"},
         "r/x:6": {"status": "feature_flagged"},
@@ -137,7 +137,7 @@ def main():
 
     def _counters():
         return (state["success_count"], state["closed_count"],
-                state["pending_verification_count"], state["non_actionable_count"],
+                state["pr_opened_count"], state["non_actionable_count"],
                 state["failure_count"], state["feature_flagged_count"],
                 state["feature_needs_info_count"], state["feature_built_count"])
 
@@ -184,12 +184,12 @@ def main():
                  feed_flagged == state["feature_flagged_count"] == 3)
 
     # ── the dashboard feed keeps only the last 7 days, but the badges count the
-    # whole store: an issue pending verification for 8+ days was counted
-    # ("Pending Verif. 1") yet had no row to filter to. Only finished issues
+    # whole store: an issue with a PR open for 8+ days was counted
+    # ("Fix PR open 1") yet had no row to filter to. Only finished issues
     # may age out of the feed.
     now = datetime(2026, 11, 10, 12, 0)
     old = (now - timedelta(days=30)).isoformat()
-    store = {"o/r:pv": {"status": "pending_verification", "timestamp": old},
+    store = {"o/r:pv": {"status": "pr_opened", "timestamp": old},
              "o/r:f": {"status": "failed", "timestamp": old},
              "o/r:c": {"status": "closed", "timestamp": old},
              "o/r:r": {"status": "resolved", "timestamp": old},
@@ -197,9 +197,9 @@ def main():
              "o/r:bad": {"status": "closed", "timestamp": "garbage"}}
     recompute(store)
     feed = ns["activity_feed_items"](store, now=now)
-    feed_pv = sum(1 for i in feed.values() if i.get("status") == "pending_verification")
-    ok &= _check("feed: an old pending-verification issue still has a row for its badge",
-                 feed_pv == state["pending_verification_count"] == 1)
+    feed_pv = sum(1 for i in feed.values() if i.get("status") == "pr_opened")
+    ok &= _check("feed: an old PR-opened issue still has a row for its badge",
+                 feed_pv == state["pr_opened_count"] == 1)
     ok &= _check("feed: old closed/resolved age out; active, recent and unparseable stay",
                  sorted(feed) == ["o/r:bad", "o/r:f", "o/r:new", "o/r:pv"])
 
@@ -229,7 +229,7 @@ def main():
                      re.search(r"filter_chip\('%s', '[^']+', _fc\['%s'\]" % (bucket, bucket), html) is not None)
     ok &= _check("chips: no stale state.*_count badges remain",
                  not any("{{ state.%s_count }}" % k in html for k in (
-                     "success", "failure", "closed", "pending_verification", "non_actionable",
+                     "success", "failure", "closed", "pr_opened", "non_actionable",
                      "feature_flagged", "feature_needs_info", "feature_built")))
 
     print()

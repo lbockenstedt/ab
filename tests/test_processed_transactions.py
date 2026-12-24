@@ -50,7 +50,7 @@ def assert_view():
     assert app.state["processed"] == saved
     expected = {
         "success_count": ("fixed", "verified", "awaiting_prod_verification", "resolved"),
-        "closed_count": ("closed",), "pending_verification_count": ("pending_verification",),
+        "closed_count": ("closed",), "pr_opened_count": ("pr_opened",),
         "non_actionable_count": ("non-actionable",), "failure_count": ("failed",),
         "feature_flagged_count": ("feature_flagged", "feature_classify_retry"),
         "feature_needs_info_count": ("feature_needs_info",), "feature_built_count": ("feature_built",),
@@ -369,7 +369,7 @@ def test_external_success_then_local_failure_is_truthful_and_does_not_dispatch(h
 ])
 def test_operator_action_cannot_change_an_actively_published_issue(history, monkeypatch, route):
     """A visible publication still being completed must not lose an operator action."""
-    seed({"o/r:1": {"status": "pending_verification", "commit": "published-sha"}})
+    seed({"o/r:1": {"status": "pr_opened", "commit": "published-sha"}})
     before, calls = history.read_bytes(), []
     issue = N(state="closed", create_comment=lambda body: calls.append("comment"),
               edit=lambda **kwargs: calls.append(("edit", kwargs)),
@@ -449,7 +449,7 @@ def operator_remote(monkeypatch):
 @pytest.mark.parametrize("route", ["resolve_issue", "reopen_issue", "retry_issue", "delete_issue"])
 def test_operator_alias_cannot_bypass_the_active_pipeline_claim(history, operator_remote, route):
     """The actual route must conflict with the scanner's canonical numeric identity."""
-    seed({"o/r:1": {"status": "pending_verification", "commit": "published"}})
+    seed({"o/r:1": {"status": "pr_opened", "commit": "published"}})
     before = history.read_bytes()
     assert fix_engine._claim_issue("o/r:1")
     try:
@@ -462,7 +462,7 @@ def test_operator_alias_cannot_bypass_the_active_pipeline_claim(history, operato
 
 def test_reopen_releases_its_action_claim_before_the_new_fix_starts(history, monkeypatch, operator_remote):
     """A successfully admitted Reopen cannot reject its own immediate re-fix."""
-    seed({"o/r:1": {"status": "pending_verification", "commit": "previous"}})
+    seed({"o/r:1": {"status": "pr_opened", "commit": "previous"}})
     invoked = []
     def fix(repo, number):
         """The new fix must be able to acquire the real pipeline claim."""
@@ -484,7 +484,7 @@ def test_reopen_releases_its_action_claim_before_the_new_fix_starts(history, mon
 def test_reopen_thread_failure_retains_the_recorded_intent_without_a_claim(
         history, monkeypatch, operator_remote):
     """Failure to queue after the reopen must report its real partial outcome."""
-    seed({"o/r:1": {"status": "pending_verification", "commit": "previous"}})
+    seed({"o/r:1": {"status": "pr_opened", "commit": "previous"}})
     def fail():
         """Fail before any new fix worker has started."""
         raise RuntimeError("thread unavailable")
@@ -529,7 +529,7 @@ def test_actual_publication_wait_rejects_resolve_until_all_completion_writes_fin
             resume.set()
         result = future.result(5)
     assert result.result[0] is (failure is None)
-    assert storage.load_processed()["o/r:1"]["status"] == "pending_verification"
+    assert storage.load_processed()["o/r:1"]["status"] == "fixed"
     response = asyncio.run(routes.resolve_issue(request("o/r:1")))
     assert response["status"] == "success"
     assert storage.load_processed()["o/r:1"]["status"] == "resolved"
@@ -538,7 +538,7 @@ def test_actual_publication_wait_rejects_resolve_until_all_completion_writes_fin
 def test_cancelled_resolve_keeps_its_claim_until_the_sync_workflow_finishes(
         history, monkeypatch, operator_remote):
     """Disconnecting an HTTP waiter must not admit a conflicting operator action."""
-    seed({"o/r:1": {"status": "pending_verification", "commit": "published"}})
+    seed({"o/r:1": {"status": "pr_opened", "commit": "published"}})
     entered, resume, finished = threading.Event(), threading.Event(), threading.Event()
     github, run_action = routes.Github, routes._run_issue_action
     def paused_github(token):
@@ -583,7 +583,7 @@ def test_cancelled_resolve_keeps_its_claim_until_the_sync_workflow_finishes(
 def test_operator_remote_failure_and_deleted_issue_release_the_claim(
         history, monkeypatch, operator_remote, route, error, status):
     """Every remote failure exit must allow a later operator attempt."""
-    seed({"o/r:1": {"status": "pending_verification", "commit": "published"}})
+    seed({"o/r:1": {"status": "pr_opened", "commit": "published"}})
     def failed_github(token):
         """Raise the actual error handled by the real synchronous route workflow."""
         raise error
@@ -598,7 +598,7 @@ def test_operator_remote_failure_and_deleted_issue_release_the_claim(
 @pytest.mark.parametrize("route", ["resolve_issue", "reopen_issue"])
 def test_operator_missing_token_releases_the_claim(history, monkeypatch, route):
     """Pre-network validation failure cannot strand an admitted action."""
-    seed({"o/r:1": {"status": "pending_verification", "commit": "published"}})
+    seed({"o/r:1": {"status": "pr_opened", "commit": "published"}})
     before = history.read_bytes()
     monkeypatch.setattr(routes, "load_config", dict)
     monkeypatch.delenv("GITHUB_TOKEN", raising=False)
@@ -613,7 +613,7 @@ def test_operator_missing_token_releases_the_claim(history, monkeypatch, route):
 def test_dismissal_thread_failure_reports_the_partial_clear_and_releases_all_claims(
         history, monkeypatch, route, failure):
     """Failed ownership transfer must not leave an accepted-looking background job."""
-    seed({"o/r:1": {"status": "pending_verification", "commit": "published"}})
+    seed({"o/r:1": {"status": "pr_opened", "commit": "published"}})
     def fail():
         """Model failure before the background thread has begun any work."""
         raise RuntimeError("thread unavailable")
@@ -636,7 +636,7 @@ def test_dismissal_thread_failure_reports_the_partial_clear_and_releases_all_cla
 @pytest.mark.parametrize("route", ["clear_history", "delete_all_issues"])
 def test_bulk_failed_write_releases_the_current_batch_without_clearing_it(history, monkeypatch, route):
     """Real persistence failure rolls back every reversible admission reservation."""
-    records = {"o/r:1": {"status": "pending_verification"}, "o/r:2": {"status": "failed"}}
+    records = {"o/r:1": {"status": "pr_opened"}, "o/r:2": {"status": "failed"}}
     seed(records)
     before = history.read_bytes()
     def fail(*args):
@@ -660,7 +660,7 @@ def test_bulk_failed_write_releases_the_current_batch_without_clearing_it(histor
 @pytest.mark.parametrize("route", ["clear_history", "delete_all_issues"])
 def test_busy_bulk_action_does_not_partially_claim_or_clear_the_other_rows(history, route):
     """One active row refuses the whole operation without releasing its owner."""
-    records = {"o/r:1": {"status": "resolved"}, "o/r:2": {"status": "pending_verification"}}
+    records = {"o/r:1": {"status": "resolved"}, "o/r:2": {"status": "pr_opened"}}
     seed(records)
     before = history.read_bytes()
     assert fix_engine._claim_issue("o/r:2")
@@ -682,7 +682,7 @@ def test_busy_bulk_action_does_not_partially_claim_or_clear_the_other_rows(histo
 @pytest.mark.parametrize("exhausted", [False, True])
 def test_dismissal_owns_the_issue_through_every_background_retry(history, monkeypatch, exhausted):
     """A removed history row cannot be re-fixed while its GitHub close is running."""
-    seed({"o/r:1": {"status": "pending_verification", "commit": "published"}})
+    seed({"o/r:1": {"status": "pr_opened", "commit": "published"}})
     entered, resume, released = threading.Event(), threading.Event(), threading.Event()
     attempts = []
     release = routes._release_issues
@@ -720,7 +720,7 @@ def test_dismissal_owns_the_issue_through_every_background_retry(history, monkey
 @pytest.mark.parametrize("failed", [False, True])
 def test_bulk_background_close_keeps_alias_claims_until_its_last_effect(history, monkeypatch, failed):
     """Fresh raw row IDs stay scoped while duplicate identities release only once."""
-    records = {"o/r:1": {"status": "resolved"}, "O/R:001": {"status": "pending_verification"}}
+    records = {"o/r:1": {"status": "resolved"}, "O/R:001": {"status": "pr_opened"}}
     seed(records)
     jobs, closed = [], []
     monkeypatch.setattr(routes, "threading", N(
