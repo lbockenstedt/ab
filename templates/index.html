@@ -5807,10 +5807,14 @@
                 method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)
             });
             // Keep credential controls independent of unrelated submission-panel failures.
+            // Guard against overlapping refreshes completing out of order (stale UI repaint).
+            let _keysGeneration = 0;
             const refreshKeys = async () => {
+                const generation = ++_keysGeneration;
                 el('keys-message').textContent = 'Loading keys...';
                 try {
                     const keys = await call('keys');
+                    if (generation !== _keysGeneration) return;
                     const rows = keys.map(key => {
                         const row = document.createElement('tr');
                         const name = document.createElement('td');
@@ -5849,9 +5853,11 @@
                         row.append(name, status, actions, repositories);
                         return row;
                     });
+                    if (generation !== _keysGeneration) return;
                     el('keys').replaceChildren(...rows);
                     el('keys-message').textContent = keys.length ? '' : 'No code submission keys have been created.';
                 } catch (error) {
+                    if (generation !== _keysGeneration) return;
                     el('keys-message').textContent = 'Could not load existing keys: ' + error.message;
                 }
             };
