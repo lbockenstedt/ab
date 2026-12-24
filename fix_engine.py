@@ -7122,9 +7122,17 @@ def _fix_publication_outcome(publication):
 
 
 def _record_fix_publication(issue_id, publication, context, was_reopened, error=None):
-    """Commit a known published phase without reading lazy external metadata."""
+    """Commit a known published phase without reading lazy external metadata.
+
+    A published fix lands in the counted set only once it is actually on the tree:
+    a direct commit is "fixed" right away, while a fix published as a PR is held
+    at "pr_opened" (not counted) until the merge sweep sees the PR merged and
+    flips it to "resolved". The old "pending_verification" holding pen is gone —
+    the LLM review panel does that verification inline now.
+    """
+    status = "pr_opened" if publication.get("pr_url") else "fixed"
     record = {
-        **context, **publication, "status": "pending_verification",
+        **context, **publication, "status": status,
         "timestamp": datetime.now().isoformat(),
     }
     if publication["commit_type"] != "Published branch (PR unconfirmed)":
@@ -7145,12 +7153,13 @@ def _report_fix_publication(repo_obj, issue, issue_id, commit_type, detail_msg,
                             files_list, commit_hash, awaiting_merge):
     """Tell the issue how its verified fix was published.
 
-    A direct commit is reported as resolved and the issue is closed, held in
-    Pending verification. A fix published as a pull request has NOT landed: it
-    still needs the standard PR review, the merge gate and CI. The issue stays
-    open with a "PR opened" comment; workers.close_merged_ai_fixes closes it
-    once the PR merges. Its pending_verification record (with the commit) keeps
-    the issue poller from fixing it again meanwhile.
+    A direct commit is reported as resolved, recorded "fixed" (counted) and the
+    issue is closed. A fix published as a pull request has NOT landed: it still
+    needs the standard PR review, the merge gate and CI. The issue stays open
+    with a "PR opened" comment and its record is held at "pr_opened" (not
+    counted); workers.close_merged_ai_fixes closes it and counts it once the PR
+    merges. The pr_opened record (with the commit) keeps the issue poller from
+    fixing it again meanwhile.
     """
     # Comment on the issue; a failed comment never blocks the rest.
     if awaiting_merge:
@@ -7174,8 +7183,8 @@ def _report_fix_publication(repo_obj, issue, issue_id, commit_type, detail_msg,
     # An unmerged PR is not a fix yet: no close, "fixed" notice or closed label.
     if awaiting_merge:
         return
-    # Direct commit: close on GitHub, then hold in PENDING VERIFICATION until a
-    # person confirms the problem is gone (Resolved) or clicks Re-open.
+    # Direct commit: it is already on the tree, so it is recorded "fixed"
+    # (counted) — close the issue and notify.
     issue.edit(state='closed')
     _notify_bug_fixed(issue)  # LM "File a Bug" → hub → UI shows "Fixed"
     _apply_closed_label(repo_obj, issue, issue_id)

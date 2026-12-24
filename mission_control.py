@@ -29,7 +29,6 @@ _NOT_APPLICABLE_HOLDS = ("feature_drive_enabled is off", "feature_automerge_enab
 # Issue status -> (group, label) for issues that wait on a person.
 _ISSUE_NEEDS = {
     "failed": ("failed", "Fix failed"),
-    "pending_verification": ("verify", "Pending verification"),
     "feature_flagged": ("feature", "Feature flagged"),
     "non-actionable": ("other", "Not actionable"),
     "ops-alert": ("other", "Ops alert"),
@@ -41,6 +40,7 @@ _ISSUE_NEEDS = {
 _ISSUE_WORKING = {
     "processing": "Fixing",
     "awaiting_review": "Waiting for reviewers",
+    "pr_opened": "Fix PR open, awaiting merge",
     "feature_classify_retry": "Re-classifying",
     # feature_drive re-classifies it every cycle; the requester answers on GitHub.
     "feature_needs_info": "Waiting on requester",
@@ -48,7 +48,7 @@ _ISSUE_WORKING = {
     "feature_built": "Feature built, PR open",
 }
 # A fix that is done: verified or resolved, the set the Resolved filter shows
-# (pending_verification is NOT in it: a commit nobody has checked yet). Fixed · 7d,
+# (pr_opened is NOT in it: a PR nobody has merged yet). Fixed · 7d,
 # success % and Median fix time all count this same set.
 _FIX_LANDED = {"fixed", "verified", "awaiting_prod_verification", "resolved"}
 _ISSUE_DONE = {
@@ -97,14 +97,6 @@ def _repo_and_number(key, sep):
 def _issue_why(info):
     """Why an issue is waiting on a person, in one line."""
     status = info.get("status")
-    if status == "pending_verification":
-        if info.get("commit_type") == "Published branch (PR unconfirmed)":
-            why = "Branch pushed; PR could not be confirmed. Complete publication before resolving."
-        elif info.get("commit_type") == "Pull Request":
-            why = "Fix PR published. Confirm merge and verify before resolving."
-        else:
-            why = "Fix is committed. Confirm the problem is gone, then Resolve, or Reopen to retry."
-        return why + (" Completion incomplete: " + _short(info["error"]) if info.get("error") else "")
     if status == "failed":
         why = info.get("error") or "AppBuilder could not find a fix it could verify."
         if info.get("failure_kind") == "qa_failed":
@@ -550,13 +542,8 @@ def flight_cards(processed, pr_reviews, active_tasks=None, ci_seen=None, next_po
             continue
         attempts = "attempt %s/%s" % (info["attempts"], info.get("max_attempts") or "?") if info.get("attempts") else ""
         flight = {
-            "pending_verification": (
-                ("pr", {"triage", "fix", "tests", "review"}, "branch pushed; PR unconfirmed — needs manual completion")
-                if info.get("commit_type") == "Published branch (PR unconfirmed)" else (
-                    ("pr", {"triage", "fix", "tests", "review"}, "fix PR published — confirm merge, then verification")
-                    if info.get("commit_type") == "Pull Request"
-                    else ("", {"triage", "fix", "tests", "review", "commit"},
-                          "committed, awaiting verification"))),
+            "pr_opened": ("pr", {"triage", "fix", "tests", "review"},
+                          "fix PR published — awaiting merge"),
             "processing": ("fix", {"triage"}, "fixing — continues on the next scan" + (" (%s)" % poll if poll else "")),
             "awaiting_review": ("review", {"triage", "fix"}, "queued: waiting for reviewers"),
             "reopened": ("triage", set(), "reopened — fixing again on the next scan" + (" (%s)" % poll if poll else "")),
@@ -567,7 +554,7 @@ def flight_cards(processed, pr_reviews, active_tasks=None, ci_seen=None, next_po
         if not flight:
             continue
         stage, done, text = flight
-        if status == "pending_verification" and info.get("error"):
+        if status == "pr_opened" and info.get("error"):
             text += ": " + _short(info["error"])
         repo, number = _repo_and_number(key, ":")
         since = _when(info.get("timestamp"))

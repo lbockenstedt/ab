@@ -1177,7 +1177,7 @@ def restart_worker():
 # to closed so the local state reflects GitHub reality automatically.
 _GITHUB_SYNC_STATUSES = (
     "failed",
-    "pending_verification",
+    "pr_opened",
     "non-actionable",
     "ops-alert",
     "awaiting_human",
@@ -1553,9 +1553,11 @@ def close_shipped_features(gh_current, config, limit=SHIPPED_CHECK_PER_CYCLE, sh
 
 
 # Record statuses of a published AI Fix whose PR merge closes (or resolves) the issue.
-_AI_FIX_PR_STATUSES = ("pending_verification", "fixed", "resolved", "pr_opened")
+# "pending_verification" is gone: the LLM review panel verifies inline now, so a
+# published fix is "pr_opened" (PR, not yet merged) or "fixed" (direct commit).
+_AI_FIX_PR_STATUSES = ("pr_opened", "fixed", "resolved")
 # Of those, the states that still wait on the PR: one closed unmerged goes back to retry.
-_AI_FIX_PR_AWAITING = ("pending_verification", "pr_opened")
+_AI_FIX_PR_AWAITING = ("pr_opened",)
 # Fields that identify a record's decision. The sweep reads the record, then talks to
 # GitHub; it changes the record only if none of these moved meanwhile (a new
 # publication, an operator's decision or the state sync), so a newer decision wins.
@@ -1572,7 +1574,7 @@ def close_merged_ai_fixes(gh_current, config, limit=SHIPPED_CHECK_PER_CYCLE, sha
     """Close open GitHub issues for merged AI Fix PRs and reconcile resolved zombies.
 
     Finds two candidate sets without issue_closed_at:
-      (a) Records with status in (pending_verification, fixed, resolved, pr_opened)
+      (a) Records with status in (pr_opened, fixed, resolved)
           and pr_url matching _PR_URL_RE, where PR is merged to dev or deployed branch.
           Also records whose status is "closed" by the GitHub state sync while the
           fix PR was still open (status_before_close is one of those statuses).
@@ -1583,7 +1585,7 @@ def close_merged_ai_fixes(gh_current, config, limit=SHIPPED_CHECK_PER_CYCLE, sha
     reconciled to "resolved", because the merged PR is what fixed it.
     A PR closed WITHOUT merging, on a record still waiting for it with its issue
     open, sends the record back to the failed-retry lane ("pr_closed_unmerged"):
-    the scanner would otherwise skip the issue forever (pending_verification with a
+    the scanner would otherwise skip the issue forever (pr_opened with a
     commit), and failed_retry_decision bounds the retries and hands it to a human.
     For (b): fetch issue, close if open with comment.
 
@@ -1612,8 +1614,17 @@ def close_merged_ai_fixes(gh_current, config, limit=SHIPPED_CHECK_PER_CYCLE, sha
         elif status == "resolved" and not pr_url:
             candidates.append((issue_id, dict(rec), "zombie"))
 
-    # Sort by oldest unset fix_close_checked_at first
-    candidates.sort(key=lambda x: x[1].get("fix_close_checked_at") or "")
+    # Sort PR-based candidates ahead of zombies, then by oldest unset
+    # fix_close_checked_at within each group. A pr_based record is waiting on its
+    # merged PR to close its issue; a zombie is already resolved with no PR. When
+    # the candidate count exceeds the per-cycle limit, stamping the checked records
+    # (fix_close_checked_at) re-sorts them to the back, so a flat age sort can
+    # starve a pr_based record forever behind older zombies/zombies it already
+    # checked (netbox:350/354, ab:1016 sat at idx 53-56 of 57 while their PRs sat
+    # merged and unclosed). Prioritising pr_based guarantees a merged-PR close is
+    # never starved; zombies are revisited once the pr_based group drains.
+    candidates.sort(key=lambda x: (0 if x[2] == "pr_based" else 1,
+                                   x[1].get("fix_close_checked_at") or ""))
 
     closed_issues = []
     reconciled = []
@@ -1857,7 +1868,7 @@ def scan_repo_issues(gh_current, config, processed):
                                 retrying.add(issue_id)
                             elif status in ["fixed", "awaiting_prod_verification", "awaiting_human"]:
                                 continue
-                            elif status == "pending_verification" and processed[issue_id].get("commit"):
+                            elif status == "pr_opened" and processed[issue_id].get("commit"):
                                 continue
                             else:
                                 # Hold a record whose fix PR is still awaiting reconciliation.
