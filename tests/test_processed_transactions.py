@@ -2,19 +2,24 @@
 import ast
 import asyncio
 import builtins
-import copy
 import contextlib
+import copy
 import json
+import os
+import select
 import subprocess
+import sys
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
-import threading
 from types import SimpleNamespace as N
 
 import pytest
 
 import main  # noqa: F401 -- preserve production import/re-export order
+
+# isort: split
 import app_state as app
 import config_store as storage
 import feature_build
@@ -29,6 +34,7 @@ import workers
 def history(tmp_path, monkeypatch):
     """Use the imported production store and publisher, never an in-memory saver."""
     monkeypatch.chdir(tmp_path)
+    (tmp_path / "persistent").mkdir()
     monkeypatch.setattr(storage, "STATE_FILE", str(tmp_path / "persistent" / "processed_issues.json"))
     monkeypatch.setattr(app, "state", {})
     storage.save_processed({})
@@ -87,6 +93,72 @@ def test_concurrent_updates_keep_cross_records_fields_and_increments(history):
         "status": "failed", "auto_retries": 2, "field1": 1, "field2": 2}
     assert set(storage.load_processed()) == {"o/r:0", "o/r:1", "o/r:2"}
     assert_view()
+
+
+def test_processes_commit_history_without_lost_updates(history):
+    """Separate interpreters must serialize the complete read-modify-write."""
+    script = """
+import logging, sys, time, types
+sys.path.insert(0, sys.argv[2])
+sys.modules["main"] = types.SimpleNamespace(logger=logging.getLogger("test"))
+import config_store
+config_store.STATE_FILE = sys.argv[1]
+print("ready", flush=True)
+sys.stdin.readline()
+for _ in range(20):
+    def update(current):
+        record = current.setdefault("count", {"value": 0})
+        value = record["value"]
+        time.sleep(0.002)
+        record["value"] = value + 1
+    config_store._update_processed(update)
+"""
+    children = []
+    try:
+        for _ in range(3):
+            children.append(subprocess.Popen(
+                [sys.executable, "-c", script, str(history), str(Path(__file__).resolve().parents[1])],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True, env={**os.environ, "AB_DISABLE_WORKERS": "1"}))
+        for child in children:
+            assert select.select([child.stdout], [], [], 30)[0], "child did not start"
+            assert child.stdout.readline().strip() == "ready"
+        for child in children:
+            child.stdin.write("go\n")
+            child.stdin.flush()
+        for child in children:
+            _, stderr = child.communicate(timeout=30)
+            assert child.returncode == 0, stderr
+        assert storage.load_processed()["count"]["value"] == 60
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+                child.communicate()
+
+
+def test_history_root_is_created_for_first_write(tmp_path, monkeypatch):
+    """The lock must not remove the atomic writer's first-run mkdir behavior."""
+    root = Path(os.path.realpath(tmp_path)) / "new-root"
+    monkeypatch.setattr(storage, "STATE_FILE", str(root / "processed_issues.json"))
+    monkeypatch.chdir(tmp_path)
+    storage.save_processed({"new": {}})
+    assert json.loads((root / "processed_issues.json").read_text()) == {"new": {}}
+
+
+def test_process_lock_is_acquired_before_shared_lock(history, monkeypatch):
+    """Direct saves follow the same lock order as app_state.update_processed."""
+    original = storage.state_lock.StateLock.acquire
+    observed = []
+
+    def acquire(lock, *args, **kwargs):
+        observed.append(storage._processed_lock._is_owned())
+        return original(lock, *args, **kwargs)
+
+    monkeypatch.setattr(storage.state_lock.StateLock, "acquire", acquire)
+    storage.save_processed({"new": {}})
+    app.update_processed(lambda current: current.update({"another": {}}))
+    assert observed == [True, True]
 
 
 def test_publication_is_inside_transaction_lock_and_cannot_regress(history, monkeypatch):
@@ -156,22 +228,28 @@ def test_unreadable_primary_is_not_treated_as_missing(history, monkeypatch):
     assert not Path("processed_issues.json").exists()
 
 
-def test_cwd_authority_is_preserved_when_primary_fails_then_migrates(history, monkeypatch):
+def test_uncoordinated_cwd_authority_fails_closed_without_touching_either_file(history):
+    """With the primary absent, a cwd file outside the lock root is never used or replaced."""
     history.unlink()
-    Path("processed_issues.json").write_text('{"old": {"note": "keep"}}')
-    original = storage._atomic_write_json
-    def cwd_only(path, data, **kwargs):
-        if path == str(history):
-            raise PermissionError("primary unavailable")
-        return original(path, data, **kwargs)
-    monkeypatch.setattr(storage, "_atomic_write_json", cwd_only)
+    cwd = Path("processed_issues.json")
+    cwd.write_text('{"old": {"note": "keep"}}')
+    calls = []
+    with pytest.raises(storage.ProcessedFallbackUncoordinated):
+        app.update_processed(lambda c: calls.append(True) or c.update({"new": {}}))
+    with pytest.raises(storage.ProcessedFallbackUncoordinated):
+        storage.save_processed({})
+    with pytest.raises(storage.ProcessedFallbackUncoordinated):
+        app.recompute_issue_counters()
+    assert not calls and not history.exists()
+    assert cwd.read_text() == '{"old": {"note": "keep"}}'
+
+
+def test_cwd_in_the_lock_root_keeps_the_absent_primary_path(history, monkeypatch):
+    """Where cwd IS the lock root the fallback file is the primary: coordinated, so it works."""
+    history.unlink()
+    monkeypatch.chdir(history.parent)
     app.update_processed(lambda c: c.update({"new": {}}))
-    assert not history.exists()
-    assert json.loads(Path("processed_issues.json").read_text()) == {"old": {"note": "keep"}, "new": {}}
-    monkeypatch.setattr(storage, "_atomic_write_json", original)
-    app.update_processed(lambda c: c["old"].update(note="updated"))
-    assert json.loads(history.read_text()) == {"old": {"note": "updated"}, "new": {}}
-    assert_view()
+    assert json.loads(history.read_text()) == {"new": {}}
 
 
 def test_existing_primary_failure_never_writes_ignored_fallback(history, monkeypatch):
@@ -197,7 +275,7 @@ def test_both_missing_and_both_write_failures_propagate(history, monkeypatch):
     monkeypatch.setattr(storage, "_atomic_write_json", fail)
     with pytest.raises(storage.ProcessedStoreError):
         app.update_processed(lambda c: c.update({"new": {}}))
-    assert writes == [str(history), "processed_issues.json"]
+    assert writes == [str(history)]
 
 
 def test_callback_serialization_replace_failures_leave_disk_and_view(history, monkeypatch):

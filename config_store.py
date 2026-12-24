@@ -16,12 +16,16 @@ main module's file instead.
 """
 # os builds paths and swaps files; json reads/writes the stores; git reads the running
 # commit for the startup stamp; datetime timestamps records.
-import os
+import contextlib
 import copy
 import json
+import os
 import threading
-import git
 from datetime import datetime
+
+import git
+
+import state_lock
 
 # Shared AppBuilder logger (main defines it before importing this module).
 from main import logger
@@ -444,9 +448,58 @@ class ProcessedUnreadableError(ProcessedStoreError):
     """The authoritative history exists but cannot safely be read."""
 
 
-# Single-interpreter coordination, not a process-shared/file lock. The application
-# layer holds this same RLock through committed feed/counter publication.
+class ProcessedFallbackUncoordinated(ProcessedUnreadableError):
+    """The primary history is absent and the cwd fallback cannot be coordinated.
+
+    A cwd file outside the shared lock root cannot be protected from another
+    process, so nothing is read for authority or written; neither file changes."""
+
+
+# The application layer holds this lock through committed feed/counter publication.
+# Always acquire it before the cross-process lock.
 _processed_lock = threading.RLock()
+
+
+def _state_root():
+    """Directory that holds the authoritative history, and so the shared lock."""
+    return os.path.dirname(STATE_FILE)
+
+
+@contextlib.contextmanager
+def _processed_transaction():
+    """Lock the history root across a short local read-modify-write transaction."""
+    root = _state_root()
+    try:
+        os.makedirs(root, exist_ok=True)
+        lock = state_lock.StateLock(root)
+        lock.acquire()
+    except (state_lock.StateLockError, OSError) as e:
+        raise ProcessedStoreError(f"Shared state lock unavailable for {root}: {e}") from e
+    try:
+        yield
+    except BaseException:
+        _release_shared(lock)  # a cleanup failure is raised, chained to the body's error
+        raise
+    _release_shared(lock)
+
+
+def _release_shared(lock):
+    """Release one level; uncertain cleanup is an explicit store error, never success."""
+    try:
+        lock.release()
+    except state_lock.StateLockError as e:
+        raise ProcessedStoreError(f"Shared state lock cleanup uncertain: {e}") from e
+
+
+def _fallback_coordinated():
+    """True only when the cwd history is the same directory as the lock root.
+
+    Any other cwd file is outside the shared lock and cannot be demonstrably
+    coordinated with every other process's cwd, so it is never used for authority."""
+    try:
+        return os.path.realpath(os.getcwd()) == os.path.realpath(_state_root())
+    except OSError:
+        return False
 
 
 def _read_processed_file(path):
@@ -472,14 +525,19 @@ def _validate_processed(data):
 
 
 def _read_processed_authority():
-    """Return (fresh history, primary exists); only absence permits cwd authority."""
+    """Return (fresh history, primary exists); an existing primary always wins.
+
+    With the primary absent, a cwd file is authority only when it is in the lock
+    root (see _fallback_coordinated). Otherwise it cannot be coordinated across
+    processes, so fail closed without reading, creating or changing either file."""
     try:
         return _read_processed_file(STATE_FILE), True
     except FileNotFoundError:
-        try:
-            return _read_processed_file("processed_issues.json"), False
-        except FileNotFoundError:
-            return {}, False
+        if os.path.lexists("processed_issues.json") and not _fallback_coordinated():
+            raise ProcessedFallbackUncoordinated(
+                "primary history is absent and the cwd processed_issues.json is outside "
+                f"the shared lock root {_state_root()}; refusing to use or replace it")
+        return {}, False
 
 
 def load_processed():
@@ -504,7 +562,8 @@ def _write_processed(processed, primary_exists):
         try:
             _atomic_write_json(STATE_FILE, processed)
         except OSError:
-            if primary_exists:
+            # The cwd fallback is only usable where every process can lock it.
+            if primary_exists or not _fallback_coordinated():
                 raise
             _atomic_write_json("processed_issues.json", processed)
     except Exception as e:
@@ -516,8 +575,10 @@ def _update_processed(mutator):
 
     Callbacks do local dictionary work only: no network, application-state changes
     or nested transactions. RLock reentrancy is for the application/storage layers.
+    The cross-process shared-store lock is held from the fresh read through the
+    write, so another process cannot lose or interleave an update.
     """
-    with _processed_lock:
+    with _processed_lock, _processed_transaction():
         current, primary_exists = _read_processed_authority()
         before = copy.deepcopy(current)
         result = mutator(current)
@@ -537,7 +598,7 @@ def save_processed(processed):
     Production writers use app_state.update_processed. Even this compatibility
     writer refuses to overwrite an unreadable primary OR cwd-only authority.
     """
-    with _processed_lock:
+    with _processed_lock, _processed_transaction():
         _, primary_exists = _read_processed_authority()
         _write_processed(processed, primary_exists)
 
@@ -794,6 +855,7 @@ __all__ = [
     "load_processed",
     "save_processed",
     "ProcessedStoreError",
+    "ProcessedFallbackUncoordinated",
     "ProcessedUnreadableError",
     "load_pr_reviews",
     "save_pr_reviews",

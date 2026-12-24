@@ -1,14 +1,17 @@
 """Real disk history/publication helpers for isolated AST and imported-module tests."""
 import ast
+import contextlib
 import copy
 import json
 import logging
 import os
-from pathlib import Path
 import tempfile
 import threading
 from collections.abc import MutableMapping
 from datetime import datetime
+from pathlib import Path
+
+import state_lock
 
 
 class DiskHistory(MutableMapping):
@@ -42,15 +45,18 @@ def bind_history(ns=None):
     root = Path(__file__).resolve().parents[1]
     names = {
         "config_store.py": {
-            "ProcessedStoreError", "ProcessedUnreadableError", "_atomic_write_json",
+            "ProcessedStoreError", "ProcessedUnreadableError", "ProcessedFallbackUncoordinated",
+            "_state_root", "_processed_transaction", "_release_shared", "_fallback_coordinated",
+            "_atomic_write_json",
             "_read_processed_file", "_validate_processed", "_read_processed_authority",
             "load_processed", "_write_processed", "_update_processed", "save_processed",
         },
         "app_state.py": {"update_processed", "recompute_issue_counters", "_publish_issue_counters"},
     }
     tmp = tempfile.TemporaryDirectory(prefix="ab-history-test-")
-    ns.update(os=os, json=json, copy=copy, threading=threading, datetime=datetime,
-              STATE_FILE=str(Path(tmp.name) / "processed_issues.json"),
+    ns.update(os=os, json=json, contextlib=contextlib, state_lock=state_lock,
+              copy=copy, threading=threading, datetime=datetime,
+              STATE_FILE=str(Path(os.path.realpath(tmp.name)) / "processed_issues.json"),
               _processed_lock=threading.RLock(), _history_tmp=tmp,
               _RESOLVED_STATUSES=("fixed", "verified", "awaiting_prod_verification", "resolved"))
     ns.setdefault("state", {})

@@ -6,3 +6,15 @@ the test run."""
 import os
 
 os.environ["AB_DISABLE_WORKERS"] = "1"
+import sys
+
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def isolated_state_root(tmp_path, monkeypatch):
+    """Point imported history storage at a private canonical directory per test."""
+    store = sys.modules.get("config_store")
+    if store is not None:
+        monkeypatch.setattr(store, "STATE_FILE",
+                            os.path.join(os.path.realpath(tmp_path), "processed_issues.json"))
