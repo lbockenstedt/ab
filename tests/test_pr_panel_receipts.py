@@ -1355,3 +1355,220 @@ def test_run_panel_keeps_receipts_when_the_checkpoint_save_fails(store, journal)
     with pytest.raises(pp.ReviewPersistenceError):
         pp.run_panel(REPO, NUM, 1, "ident", runner)
     assert len(local_requests.pending(scope)) == 1
+
+
+def test_review_one_cached_scan_keeps_dissent_stats_and_remediation_sees_them(
+        store, journal, panel_review, monkeypatch):
+    """A fresh review with a dissenting and an unrated seat, then a cached scan: no panel reruns,
+    both panels' stored dissent stats survive, and should_remediate still sees the concern."""
+    import pr_remediate
+    dissent = dict(VERDICT, confidence=0.99, reviews=[
+        {"verdict": "Approve", "confidence": 0.99}, {"verdict": "Deny", "confidence": 0.3}, {}])
+    hub = FakeHub()
+    calls = panel_review(hub, verdict=dissent)
+    _use_hub(monkeypatch, hub)
+    h, pr = Harness(monkeypatch), ReviewPR()
+    h.scan(pr)
+    keys = ("panel_dissents", "panel_rated", "panel_unrated", "panel_min_reviewer_confidence",
+            "panel2_dissents", "panel2_rated", "panel2_unrated", "panel2_min_reviewer_confidence")
+    fresh = {k: _rec()[k] for k in keys}
+    assert fresh["panel_dissents"] == fresh["panel2_dissents"] == 1
+    assert fresh["panel_unrated"] == fresh["panel2_unrated"] == 1
+    assert len(calls) == 2 and hub.dispatches == 2
+    # Cached scan: same head, identity and comment.
+    h.scan(pr)
+    assert len(calls) == 2 and hub.dispatches == 2
+    assert {k: _rec()[k] for k in keys} == fresh
+    assert _rec()["panel_verdict"] == _rec()["panel2_verdict"] == "Approve"
+    should, reason, _deficit = pr_remediate.should_remediate(_rec(), {})
+    assert should, reason
+
+
+REGRESSION = {"level": "error", "title": "1 test(s) newly failing on this PR's branch (not failing on base)",
+              "detail": "- `tests/test_x.py::test_y`"}
+REGRESSION_CONFIG = dict(CONFIG, pr_test_regression_enabled=True)
+
+
+class RegressionRun:
+    """A counting stand-in for check_test_regressions that returns the queued findings."""
+
+    def __init__(self, monkeypatch, result):
+        self.result, self.runs = result, 0
+        monkeypatch.setattr(pr_review, "check_test_regressions", self)
+
+    def __call__(self, repo, pr, config, token):
+        """Count the suite run and return the queued findings."""
+        self.runs += 1
+        # Like the real check: nothing is run or found while the opt-in switch is off.
+        return list(self.result) if pr_review._regression_check_enabled(config) else []
+
+
+def _scan(pr, config=REGRESSION_CONFIG):
+    """Run the real _review_one once with the given config."""
+    pr_review._review_one(None, FakeRepo(), pr, config)
+
+
+def _regression_setup(store, journal, panel_review, monkeypatch, result=(REGRESSION,)):
+    """Fake hub, panels, harness and regression check; returns (calls, check, pr)."""
+    hub = FakeHub()
+    calls = panel_review(hub)
+    _use_hub(monkeypatch, hub)
+    harness = Harness(monkeypatch)             # first: it stubs the check, which RegressionRun replaces
+    check = RegressionRun(monkeypatch, result)
+    check.harness = harness
+    return calls, check, ReviewPR()
+
+
+def test_review_one_regression_error_persists_across_cached_polls_and_restart(
+        store, journal, panel_review, monkeypatch):
+    """A fresh regression error stays on the record on cached polls: no panel rerun, no suite rerun."""
+    calls, check, pr = _regression_setup(store, journal, panel_review, monkeypatch)
+    _scan(pr)
+    assert _rec()["errors"] == 1 and _rec()["test_regression_findings"][0]["title"] == REGRESSION["title"]
+    assert (check.runs, len(calls)) == (1, 2)
+    # A restart reloads the record from its saved image; the cached polls then still carry the error.
+    app_state.state["pr_reviews"][KEY] = copy.deepcopy(store.saved[-1][KEY])
+    for _ in range(2):
+        _scan(pr)
+        assert _rec()["errors"] == 1 and _rec()["test_regression_findings"] == [REGRESSION]
+    assert (check.runs, len(calls)) == (1, 2)
+
+
+def test_review_one_regression_result_is_not_carried_to_a_new_head_or_identity(
+        store, journal, panel_review, monkeypatch):
+    """A changed head or changed title/body re-runs the check and never inherits the old result."""
+    calls, check, pr = _regression_setup(store, journal, panel_review, monkeypatch)
+    _scan(pr)
+    check.result = []
+    pr.body = "A different description."                  # same comment object, new review identity
+    _scan(pr)
+    assert check.runs == 2 and _rec()["errors"] == 0 and _rec()["test_regression_findings"] == []
+    check.result = [REGRESSION]
+    _scan(pr)                                              # cached: the held empty result is kept
+    assert check.runs == 2 and _rec()["errors"] == 0
+    pr.head.sha = "b" * 40
+    _scan(pr)
+    assert check.runs == 3 and _rec()["head"] == "b" * 40 and _rec()["errors"] == 1
+
+
+def _make_legacy(rec, capped=True):
+    """Turn a saved record into one written before the field existed (no key, items capped at 20)."""
+    del rec["test_regression_findings"]
+    if capped:
+        rec["items"] = [{"level": "error", "title": "other %d" % i, "detail": ""} for i in range(20)]
+
+
+@pytest.mark.parametrize("config", [REGRESSION_CONFIG, CONFIG])
+def test_review_one_legacy_record_with_errors_is_held_untouched(
+        store, journal, panel_review, monkeypatch, caplog, config):
+    """A legacy record with errors is left exactly as saved, on or off, restart included:
+    no rebuild, remediation, merge, suite run or panel run, even with new static errors present."""
+    calls, check, pr = _regression_setup(store, journal, panel_review, monkeypatch)
+    _scan(pr)
+    h = check.harness
+    _make_legacy(_rec())
+    legacy = copy.deepcopy(_rec())
+    monkeypatch.setattr(pr_review, "check_secrets",
+                        lambda files: [{"level": "error", "title": "new secret", "detail": "d"}])
+    before = (check.runs, len(calls), len(h.remediated), len(h.merged), len(store.saved))
+    for _ in range(2):
+        _scan(pr, config)
+        # Restart: the in-memory record is replaced by a copy of the same stored image.
+        app_state.state["pr_reviews"][KEY] = copy.deepcopy(legacy)
+    assert _rec() == legacy
+    assert (check.runs, len(calls), len(h.remediated), len(h.merged), len(store.saved)) == before
+    assert "cannot be attributed" in caplog.text
+    # Re-enabling the check changes nothing: still held.
+    _scan(pr)
+    assert _rec() == legacy and check.runs == before[0]
+
+
+def test_review_one_legacy_record_without_errors_is_not_held_and_gets_the_key(
+        store, journal, panel_review, monkeypatch):
+    """A legacy record with no errors proceeds: no suite or panel run, key stored as None."""
+    calls, check, pr = _regression_setup(store, journal, panel_review, monkeypatch, result=())
+    _scan(pr)
+    del _rec()["test_regression_findings"]
+    _scan(pr)
+    assert (check.runs, len(calls)) == (1, 2)
+    assert _rec()["test_regression_findings"] is None and _rec()["errors"] == 0
+    assert len(check.harness.remediated) == 2
+
+
+def test_review_one_new_disabled_record_with_static_error_is_not_held(
+        store, journal, panel_review, monkeypatch):
+    """A newly saved record from a disabled check has the key (None), so a positive static error
+    never triggers the legacy hold; with the check on later the check runs once (see the
+    disabled-to-enabled test), and here its stub returns [] so no pass is claimed or error added."""
+    calls, check, pr = _regression_setup(store, journal, panel_review, monkeypatch)
+    monkeypatch.setattr(pr_review, "check_secrets",
+                        lambda files: [{"level": "error", "title": "secret", "detail": "d"}])
+    h = check.harness
+    _scan(pr, CONFIG)
+    assert _rec()["errors"] == 1 and _rec()["test_regression_findings"] is None
+    _scan(pr, CONFIG)
+    assert _rec()["errors"] == 1 and _rec()["test_regression_findings"] is None
+    check.result = []
+    _scan(pr)                                              # enabled: the one run returns []
+    assert _rec()["errors"] == 1 and _rec()["test_regression_findings"] == []
+    assert len(h.remediated) == 3 and len(h.merged) == 3
+    assert (check.runs, len(calls)) == (2, 2)
+
+
+def test_review_one_disabled_check_holds_nothing_for_a_fresh_review(store, journal, panel_review, monkeypatch):
+    """A fresh review with the check off holds no result and a cached poll while off adds nothing;
+    a fresh review while off never carries the previous identity's held result."""
+    calls, check, pr = _regression_setup(store, journal, panel_review, monkeypatch)
+    _scan(pr, CONFIG)
+    assert _rec()["test_regression_findings"] is None
+    _scan(pr, CONFIG)                                      # cached, still off
+    assert check.runs == 1 and _rec()["errors"] == 0 and _rec()["test_regression_findings"] is None
+    _scan(pr)                                              # on: the one run holds the error
+    assert check.runs == 2 and _rec()["errors"] == 1
+    pr.body = "A third description."                      # fresh review while off drops it
+    _scan(pr, CONFIG)
+    assert _rec()["errors"] == 0 and _rec()["test_regression_findings"] is None
+
+
+def test_review_one_toggle_off_then_on_keeps_the_held_error_at_the_same_identity(
+        store, journal, panel_review, monkeypatch):
+    """Off: the cached poll ignores the error but keeps it on the record. On again: it is re-attached."""
+    calls, check, pr = _regression_setup(store, journal, panel_review, monkeypatch)
+    _scan(pr)
+    assert _rec()["errors"] == 1
+    _scan(pr, CONFIG)                                      # switch off, same head and identity
+    assert _rec()["errors"] == 0 and _rec()["test_regression_findings"] == [REGRESSION]
+    _scan(pr, CONFIG)
+    assert _rec()["test_regression_findings"] == [REGRESSION]
+    _scan(pr)                                              # switch back on
+    assert _rec()["errors"] == 1 and _rec()["test_regression_findings"] == [REGRESSION]
+    assert (check.runs, len(calls)) == (1, 2)
+    # A genuinely fresh review while off (changed identity) drops the old result.
+    pr.body = "Changed."
+    _scan(pr, CONFIG)
+    assert _rec()["test_regression_findings"] is None and _rec()["errors"] == 0
+
+
+def test_review_one_disabled_then_enabled_cached_scan_runs_the_check_once(
+        store, journal, panel_review, monkeypatch):
+    """Saved while off (None), then enabled at the same input: one check run, its error attached and
+    held for later polls, no extra panel run; an earlier held list is never re-run."""
+    calls, check, pr = _regression_setup(store, journal, panel_review, monkeypatch)
+    _scan(pr, CONFIG)
+    assert _rec()["test_regression_findings"] is None and check.runs == 1
+    _scan(pr, CONFIG)                                      # still off: nothing runs
+    assert check.runs == 1
+    for _ in range(3):                                     # on: runs once, then the held list is used
+        _scan(pr)
+        assert _rec()["errors"] == 1 and _rec()["test_regression_findings"] == [REGRESSION]
+    assert (check.runs, len(calls)) == (2, 2)
+    # Off then on again: the held error is kept and re-attached with no further run.
+    _scan(pr, CONFIG)
+    assert _rec()["errors"] == 0
+    _scan(pr)
+    assert _rec()["errors"] == 1 and (check.runs, len(calls)) == (2, 2)
+    # A changed head is a fresh review and runs its own check.
+    check.result = []
+    pr.head.sha = "b" * 40
+    _scan(pr)
+    assert check.runs == 3 and _rec()["errors"] == 0 and _rec()["test_regression_findings"] == []

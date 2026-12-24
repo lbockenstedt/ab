@@ -1598,7 +1598,7 @@ def _automerge_decision(rec, changed_paths, config, pr_meta, state_flags=None, c
     # A durable hold or an in-flight local fix means the outcome is not settled.
     if rec.get("local_hold") or rec.get("local_in_flight"):
         return False, "local remediation has not completed"
-    # An undispatched local wait (awaiting_local) only holds the head it was started
+    # A local capacity wait (awaiting_local) only holds the head it was started
     # on: when its origin (auto_remediate_local_head) and the PR's current head are
     # both known and differ, it cannot block this newer head. Unknown dispatch and
     # local_unavailable hold across head changes, as before.
@@ -2133,17 +2133,25 @@ def _maybe_auto_merge(gh, repo, pr, config):
 
 
 def _maybe_auto_remediate(gh, repo, pr, config):
-    """Best-effort; returns True only when a remediation commit was actually
-    pushed (which moves the head and invalidates everything computed above)."""
+    """Best-effort; returns True (defer the auto-merge) when a remediation commit
+    was pushed, or when the PR may have been changed (a push or description edit
+    may have landed, the fix raised, or the wrapper failed), because that moves
+    the head or text and invalidates the review computed above, or when the fix
+    refused because the head had moved (review_invalidated). False only when
+    nothing could have changed."""
+    outcome = {}
     try:
         # Hand off to pr_remediate.
         import pr_remediate
-        pushed, _reason = pr_remediate.maybe_auto_remediate(gh, repo, pr, config)
-        return bool(pushed)
-    # Errors mean nothing was pushed.
-    except Exception as e:
-        logger.exception("pr_review: auto-remediate failed for %s#%s: %s", repo.full_name, pr.number, e)
-        return False
+        pushed, _reason = pr_remediate.maybe_auto_remediate(gh, repo, pr, config, outcome=outcome)
+        return bool(pushed) or bool(outcome.get("mutation_possible")
+                                    or outcome.get("indeterminate")
+                                    or outcome.get("review_invalidated"))
+    # An error may have followed a mutation: defer rather than approve a stale review.
+    except Exception:
+        logger.exception("pr_review: auto-remediate failed for %s#%s; deferring",
+                         repo.full_name, pr.number)
+        return True
 
 
 _LOCAL_REVIEW_RE = re.compile(r"<!--\s*ab-local-review:\s*(\{.*?\})\s*-->", re.DOTALL)
@@ -2327,6 +2335,11 @@ def _attestation_still_holds(prior, pr, head_sha, config, repo):
     return _local_review(pr, head_sha, config, repo) is not None
 
 
+def _regression_check_enabled(config):
+    """True when the opt-in test-regression check would actually run (same switches as the check)."""
+    return bool(config.get("qa_enabled", True) and config.get("pr_test_regression_enabled", False))
+
+
 def _review_one(gh, repo, pr, config, force=False):
     """force=True (the "Reprocess" button) bypasses the already-current cache
     check below and regenerates the comment + panel(s) even when the head SHA
@@ -2484,6 +2497,38 @@ def _review_one(gh, repo, pr, config, force=False):
             # persists — this recovery is the fix, not just a null-init, so a cache hit
             # re-persists the SAME panel verdict instead of erasing it to blank.
             _prior = (state.get("pr_reviews") or {}).get("%s#%s" % (repo.full_name, pr.number)) or {}
+            # Keep the regression result obtained for this same head and identity (already_current
+            # guarantees both) on the record, and re-attach it to the active findings only while
+            # the check is switched on; no suite run. A legacy record holds no result (None):
+            # nothing is invented and nothing is re-run.
+            # LEGACY HOLD: a record saved before this field existed has no key, and its positive
+            # error count may include a regression error whose detail was never stored (items are
+            # capped). Rebuilding it would erase that evidence, so leave it exactly as it is and
+            # skip remediation and merge, whatever the check switch says now. Cost: such a record
+            # may also hold non-regression errors until a fresh review or changed inputs. No model
+            # call, no panel run, no cap reset.
+            if "test_regression_findings" not in _prior and int(_prior.get("errors") or 0) > 0:
+                logger.warning(
+                    "pr_review: %s PR #%s held: cached record predates stored test-regression "
+                    "results and has %s error finding(s) that cannot be attributed. Push a new "
+                    "commit, edit the PR inputs or click Reprocess to re-review it.",
+                    repo.full_name, pr.number, _prior.get("errors"))
+                return
+            # A schema-aware record saved with the check off holds None. Once the check is on, run
+            # it ONCE for this same input and hold what it returns, so later polls re-attach it.
+            # An empty list stays ambiguous (the check also returns [] when inconclusive), never
+            # a pass. No panel runs and no review cap changes. A record with no key at all
+            # (legacy, no errors) is not run: it only gains the key now.
+            _held_regressions = None
+            if isinstance(_prior.get("test_regression_findings"), list):
+                _held_regressions = list(_prior["test_regression_findings"])
+                if _regression_check_enabled(config):
+                    findings += _held_regressions
+            elif "test_regression_findings" in _prior and _regression_check_enabled(config):
+                _step("running test-regression check (enabled since the last review)", stage="tests")
+                _held_regressions = list(check_test_regressions(
+                    repo, pr, config, config.get("GITHUB_TOKEN") or os.environ.get("GITHUB_TOKEN", "")))
+                findings += _held_regressions
             review = ({"status": _prior["panel_status"]} if _prior.get("panel_status") else
                       {"verdict": _prior.get("panel_verdict"), "confidence": _prior.get("panel_confidence"),
                        "critique": _prior.get("panel_critique"),
@@ -2509,7 +2554,10 @@ def _review_one(gh, repo, pr, config, force=False):
             # The Tests step only when the (default-off) regression check really runs.
             _step("running test-regression check",
                   stage="tests" if config.get("pr_test_regression_enabled", False) else None)
-            findings += check_test_regressions(repo, pr, config, token)
+            _regressions = check_test_regressions(repo, pr, config, token)
+            findings += _regressions
+            # Held for the record only when the check is on, so a disabled check stores no result.
+            _held_regressions = list(_regressions) if _regression_check_enabled(config) else None
             # LLM change summary and both review panels.
             _step("summarising the change (LLM)", stage="review")
             summary = _summarize_changes(pr, files, config, repo=repo)
@@ -2583,7 +2631,9 @@ def _review_one(gh, repo, pr, config, force=False):
                          summary=summary, review=review, review2=state_review,
                          base_ref=getattr(getattr(pr, "base", None), "ref", "") or "",
                          head_ref=_head_ref, config=config, strict=True,
-                         review_identity=_review_identity)
+                         review_identity=_review_identity,
+                         reuse_dissent_stats=already_current,
+                         test_regression_findings=_held_regressions)
         # Log the outcome unless it was a cache hit.
         if action != "cached":
             logger.info("pr_review: %s PR #%s reviewed (%d findings, comment %s)",
@@ -2615,7 +2665,7 @@ def _review_one(gh, repo, pr, config, force=False):
     # a full review, and the merge is reconsidered against the new head.
     _step("checking whether the findings need an automatic fix")
     if _maybe_auto_remediate(gh, repo, pr, config):
-        logger.info("pr_review: %s #%s — remediation pushed a fix; deferring the auto-merge "
+        logger.info("pr_review: %s #%s — remediation pushed or may have changed the PR; deferring the auto-merge "
                     "decision to the re-review of the new head", repo.full_name, pr.number)
         return
     # Nothing pushed: consider merging.
@@ -2737,7 +2787,8 @@ def fix_pr_description(repo_full_name, number, config=None, used_model_out=None)
 fix_pr_description = fix_update_guard.track(fix_pr_description)
 
 
-def _fix_pr_description_locked(repo_full_name, number, config=None, used_model_out=None):
+def _fix_pr_description_locked(repo_full_name, number, config=None, used_model_out=None,
+                               expected_head=None):
     """Repair a PR's DESCRIPTION when that is what the panel is objecting to.
 
     The skeptical panel is asked to judge the description against the diff, so
@@ -2753,6 +2804,11 @@ def _fix_pr_description_locked(repo_full_name, number, config=None, used_model_o
     (True, message) on an edit, (False, reason) on any refusal — an ordinary
     refusal is a return value, not an exception. Raises only on setup failure
     (bad token/repo/PR number), matching reprocess_one_pr's contract.
+
+    ``expected_head`` (automatic remediation only): the head the panel critique was
+    reviewed at. The fix is refused, before any model call, unless both the freshly
+    fetched PR and the stored review are still at that head; the refusal sets
+    ``head_admission_blocked`` so the caller does not charge an attempt.
     """
     # Imported here to avoid import cycles.
     from github import Github
@@ -2777,6 +2833,11 @@ def _fix_pr_description_locked(repo_full_name, number, config=None, used_model_o
     # The saved panel critique must be about the description.
     key = "%s#%s" % (repo_full_name, number)
     rec = (state.get("pr_reviews") or {}).get(key) or {}
+    # Automatic: the critique and the PR just fetched must both be the reviewed head.
+    if expected_head is not None and (pr.head.sha != expected_head
+                                      or rec.get("head") != expected_head):
+        used_model_out["head_admission_blocked"] = True
+        return False, fix_failures.STALE_HEAD
     critique = rec.get("panel_critique") or ""
     if not _panel_objects_to_description(critique):
         return False, "The panel's objection is not about the PR description."
@@ -2832,6 +2893,7 @@ def _fix_pr_description_locked(repo_full_name, number, config=None, used_model_o
         new_body = _LOCAL_REVIEW_RE.sub("", new_body)
         # An interrupt or error from the edit leaves the marker set: the outer handler marks it
         # uncertain, because the edit may have landed and must not be replayed.
+        used_model_out["mutation_possible"] = True  # set before the edit, never cleared
         pr.edit(body=new_body)
         # The edit is confirmed: count it against this head's budget before clearing the marker.
         budget[head_sha] = done + 1
@@ -2897,7 +2959,7 @@ def _rework_brief(rounds):
 
 
 def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_model_out=None, rework=False,
-               automatic=False):
+               automatic=False, expected_head=None):
     """Run a PR fix from the UI's Fix button or automatic remediation:
 
       0. If the persisted panel critique objects to the PR's DESCRIPTION
@@ -2921,6 +2983,11 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
 
     ``rework``: one consolidated rework of the code (see _rework_brief).
     ``automatic``: refuse a human override after acquiring the shared fix claim.
+    ``expected_head`` (automatic only): the head the stored critique was reviewed at.
+    An automatic fix starts, description or code, only while the stored review and
+    the freshly fetched PR (and its checkout) are still at that head; otherwise, or
+    when it is missing, it is refused before any model call or mutation with
+    ``used_model_out["head_admission_blocked"]`` set, which the caller does not charge.
 
     Returns (True, message) on a pushed fix, (False, message) on any refusal/
     rejection (surfaced to the UI, not an error). Raises only on setup failure
@@ -2958,6 +3025,7 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
     used_model_out.pop("local_dispatch_head", None)
     used_model_out.pop("local_admission_blocked", None)
     used_model_out.pop("override_admission_blocked", None)
+    used_model_out.pop("head_admission_blocked", None)
     marker = _FixMarker(repo_full_name, number, used_model_out)
     try:
         # A description-level objection cannot be answered by editing files, so
@@ -2968,11 +3036,17 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
         if automatic and _rec.get("human_override"):
             used_model_out["override_admission_blocked"] = True
             return False, "human review override awaits a separate merge"
+        # Automatic: the stored critique must be the one reviewed at the expected head.
+        # A missing head cannot be verified, so it is refused too.
+        if automatic and (not expected_head or _rec.get("head") != expected_head):
+            used_model_out["head_admission_blocked"] = True
+            return False, fix_failures.STALE_HEAD
         if not rework and _panel_objects_to_description(_rec.get("panel_critique") or ""):
             try:
                 # The claim is already held: use the locked variant, never fix_pr_description.
-                _ok, _msg = _fix_pr_description_locked(repo_full_name, number, config=config,
-                                                       used_model_out=used_model_out)
+                _ok, _msg = _fix_pr_description_locked(
+                    repo_full_name, number, config=config, used_model_out=used_model_out,
+                    **({"expected_head": expected_head} if automatic else {}))
             except Exception as e:  # noqa: BLE001
                 _ok, _msg = False, "description fix failed: %s" % e
                 if used_model_out.get("local_dispatch_head"):
@@ -2988,8 +3062,10 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
                     logger.warning("fix_one_pr: post-description-fix reprocess failed "
                                    "for %s#%s: %s", repo_full_name, number, e)
                 return True, _msg
-            # Admission refused (hold, marker, no record, failed save): no code fallback.
-            if used_model_out.get("local_admission_blocked"):
+            # Admission refused (hold, marker, no record, failed save, stale head): no
+            # code fallback.
+            if (used_model_out.get("local_admission_blocked")
+                    or used_model_out.get("head_admission_blocked")):
                 return False, _msg
             # A local outcome stops here: falling through would start a second generation.
             if used_model_out.get("local_dispatch_status") in _LOCAL_OUTCOME_STATUSES:
@@ -3010,6 +3086,10 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
         # The commit and branch to fix.
         head_sha = pr.head.sha
         branch = pr.head.ref
+        # Automatic: the PR just fetched must still be at the reviewed head.
+        if automatic and head_sha != expected_head:
+            used_model_out["head_admission_blocked"] = True
+            return False, fix_failures.STALE_HEAD
 
         # A promotion/backmerge branch must carry EXACTLY what its source
         # branch has. pr_remediate.auto_remediate_pr already refuses these
@@ -3057,6 +3137,11 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
 
         # The saved critiques from both panels.
         rec = (state.get("pr_reviews") or {}).get("%s#%s" % (repo_full_name, number)) or {}
+        # Automatic: a review recorded since admission may describe another head; the
+        # prompt is built only from a review of the head about to be fixed.
+        if automatic and rec.get("head") != expected_head:
+            used_model_out["head_admission_blocked"] = True
+            return False, fix_failures.STALE_HEAD
         panel_critique = (rec.get("panel_critique") or "").strip()
         # The SECOND (state-logic / control-flow) panel's critique used to be
         # persisted for the UI and then dropped on the floor here — only panel 1
@@ -3529,6 +3614,9 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
             commit_msg = "AppBuilder: fix PR #%s review findings" % pr.number
             repo_git.git.add(A=True)
             repo_git.index.commit(commit_msg)
+            # Flag the possible remote mutation first and never clear it: even if the push
+            # raises or later bookkeeping fails, the caller must not trust the old review.
+            used_model_out["mutation_possible"] = True
             with _authenticated_remote(repo_git.remotes.origin, repo.clone_url, token):
                 push_or_raise(repo_git.remotes.origin, "HEAD:%s" % branch)
 

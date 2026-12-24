@@ -504,6 +504,134 @@ _DESC_CRITIQUE = (
     "value.")
 
 
+@pytest.mark.parametrize("critique", [_DESC_CRITIQUE, "The retry budget is wrong."])
+def test_automatic_fix_refuses_critique_for_an_old_head(critique, monkeypatch):
+    import main  # noqa: F401, I001 -- load real dependencies before the harness installs fakes
+    import fix_outcomes
+
+    monkeypatch.setattr(fix_outcomes, "record", lambda *args, **kwargs: None)
+
+    h = Harness(parse_results=[True], reviews=[APPROVE], panel_critique=critique,
+                desc_fix=(True, "description changed"))
+    namespace = h._namespace
+
+    def stale_namespace():
+        ns = namespace()
+        ns["state"]["pr_reviews"]["o/r#7"]["head"] = "old-head"
+        return ns
+
+    h._namespace = stale_namespace
+    result = {}
+    ok, _ = h.run(automatic=True, used_model_out=result)
+    assert not ok
+    assert not h.desc_fix_calls and not h.error_contexts
+
+
+def _headed(h, stored_head):
+    """Give the harness's stored review a head (the PR under fix is at deadbeef)."""
+    namespace = h._namespace
+
+    def with_head():
+        ns = namespace()
+        ns["state"]["pr_reviews"]["o/r#7"]["head"] = stored_head
+        return ns
+
+    h._namespace = with_head
+    return h
+
+
+@pytest.fixture
+def quiet_outcomes(monkeypatch):
+    import main  # noqa: F401, I001 -- load real dependencies before the harness installs fakes
+    import fix_outcomes
+    monkeypatch.setattr(fix_outcomes, "record", lambda *args, **kwargs: None)
+
+
+def test_automatic_code_fix_at_the_reviewed_head_runs(quiet_outcomes):
+    h = _headed(Harness(parse_results=[True], reviews=[APPROVE]), "deadbeef")
+    out = {}
+    ok, _ = h.run(automatic=True, expected_head="deadbeef", used_model_out=out)
+    assert ok is True and len(h.error_contexts) == 1
+    assert "head_admission_blocked" not in out
+
+
+@pytest.mark.parametrize(("stored", "expected"), [
+    ("old", "old"),            # the PR moved on: the fresh fetch is at deadbeef
+    ("deadbeef", "old"),       # the stored review is not the one remediation judged
+    ("deadbeef", None),        # no reviewed head to verify against
+    (None, "deadbeef"),        # the stored review has no head
+])
+def test_automatic_code_fix_off_the_reviewed_head_is_refused_before_any_model(
+        quiet_outcomes, stored, expected):
+    h = _headed(Harness(parse_results=[True], reviews=[APPROVE]), stored)
+    out = {}
+    ok, msg = h.run(automatic=True, expected_head=expected, used_model_out=out)
+    assert (ok, msg) == (False, fix_failures.STALE_HEAD)
+    assert out["head_admission_blocked"] is True
+    assert h.error_contexts == [] and h.hold.calls == [] and h.rec == []
+    assert h.claims[-1] == ("release", "pr-fix:o/r#7")
+
+
+def test_manual_fix_ignores_the_head_admission(quiet_outcomes):
+    h = _headed(Harness(parse_results=[True], reviews=[APPROVE]), "old")
+    out = {}
+    ok, _ = h.run(used_model_out=out)
+    assert ok is True and "head_admission_blocked" not in out
+
+
+def test_automatic_description_fix_is_given_the_reviewed_head(quiet_outcomes):
+    h = _headed(Harness(parse_results=[True], reviews=[APPROVE], panel_critique=_DESC_CRITIQUE,
+                        desc_fix=(True, "description changed")), "deadbeef")
+    ok, _ = h.run(automatic=True, expected_head="deadbeef", used_model_out={})
+    assert ok is True and h.desc_fix_calls[0][1]["expected_head"] == "deadbeef"
+    assert h.error_contexts == []
+
+
+def test_manual_description_fix_keeps_its_old_call(quiet_outcomes):
+    h = Harness(parse_results=[True], reviews=[APPROVE], panel_critique=_DESC_CRITIQUE,
+                desc_fix=(True, "description changed"))
+    ok, _ = h.run(used_model_out={})
+    assert ok is True and "expected_head" not in h.desc_fix_calls[0][1]
+
+
+def test_description_head_refusal_does_not_fall_through_to_code(quiet_outcomes):
+    class Stale(Harness):
+        def _fix_pr_description(self, *a, **kw):
+            self.desc_fix_calls.append((a, kw))
+            kw["used_model_out"]["head_admission_blocked"] = True
+            return False, fix_failures.STALE_HEAD
+
+    h = _headed(Stale(parse_results=[True], reviews=[APPROVE], panel_critique=_DESC_CRITIQUE),
+                "deadbeef")
+    out = {}
+    ok, msg = h.run(automatic=True, expected_head="deadbeef", used_model_out=out)
+    assert (ok, msg) == (False, fix_failures.STALE_HEAD)
+    assert h.error_contexts == [] and out["head_admission_blocked"] is True
+
+
+@pytest.mark.parametrize(("stored", "expected", "admitted"), [
+    ("freshsha", "freshsha", True),
+    ("freshsha", "old", False),     # the PR fetched now is not the reviewed head
+    ("old", "freshsha", False),     # the stored critique is for another head
+    (None, None, True),             # manual call: no head admission
+])
+def test_locked_description_fix_checks_the_reviewed_head_before_the_model(
+        monkeypatch, stored, expected, admitted):
+    from test_pr_fix_local_admission import _locked_desc
+    hold, called = FakeHold(), []
+    fn, _ = _locked_desc(monkeypatch, lambda *a, **kw: called.append(1) or "", hold)
+    fn.__globals__["fix_failures"] = fix_failures
+    fn.__globals__["state"]["pr_reviews"]["o/r#7"]["head"] = stored
+    out = {}
+    kw = {"expected_head": expected} if expected else {}
+    ok, msg = fn("o/r", 7, {"GITHUB_TOKEN": "t"}, out, **kw)
+    if admitted:
+        assert called == [1] and "head_admission_blocked" not in out
+    else:
+        assert (ok, msg) == (False, fix_failures.STALE_HEAD)
+        assert called == [] and hold.calls == [] and out["head_admission_blocked"] is True
+
+
 def test_description_objection_short_circuits_the_code_fix():
     """The real production stall: the panel said 'needs a PR-body edit, not
     code' and the loop spent every attempt editing files anyway."""

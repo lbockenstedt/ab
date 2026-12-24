@@ -3694,6 +3694,12 @@ def _lm_hub_request(task, prompt=None, response_format=None, request_scope=None,
     from workers import _get_hub_agent_client
     client = _get_hub_agent_client()
     if not client:
+        # A scoped receipt may already be dispatched: report it unresolved rather than no_hub
+        # (read-only; journal errors propagate so the caller fails closed).
+        if request_scope:
+            import local_requests
+            if local_requests.reconcile(request_scope, None) == "unavailable":
+                return {"status": "ERROR", "code": "request_status_unavailable"}
         return {"status": "ERROR", "code": "no_hub"}
     if chat is not None:
         payload = {"task": task, "format": "chat", "chat": chat}
@@ -3858,6 +3864,12 @@ def _request_lm_pool(model, messages, *, task_id=None, tools=None):
             reply = _lm_hub_request(model, prompt, **opts)
     except Exception as e:
         raise LmPoolDispatchUnknown("LM pool %s dispatch outcome unknown" % model) from e
+    # A running or unresolved request may still be computing, even beside a SUCCESS body:
+    # never accept it or fail over to a second provider.
+    if isinstance(reply, dict) and (reply.get("request_state") in ("running", "unknown")
+                                    or reply.get("code") in ("request_running", "request_status_unavailable",
+                                                             "dispatch_outcome_unknown")):
+        raise LmPoolDispatchUnknown("LM pool %s dispatch outcome unknown" % model)
     if not isinstance(reply, dict) or reply.get("status") != "SUCCESS":
         code = reply.get("code") or reply.get("error") if isinstance(reply, dict) else "no hub connection"
         if code == "dispatch_outcome_unknown" or reply is None:
@@ -3916,13 +3928,17 @@ def _lm_try(target, prompt, response_format=None, request_scope=None, *, task_id
     except Exception as e:  # noqa: BLE001
         logger.info("LM %s request failed with unknown outcome: %s", target, e)
         return None, "dispatch_outcome_unknown"
+    # A running or unresolved request may already be computing: it is never a capacity miss,
+    # and a conflicting SUCCESS body is not a completed result.
+    if isinstance(reply, dict) and (reply.get("request_state") in ("running", "unknown")
+                                    or reply.get("code") in ("request_running", "request_status_unavailable",
+                                                             "dispatch_outcome_unknown")):
+        return None, "dispatch_outcome_unknown"
     if isinstance(reply, dict) and reply.get("status") == "SUCCESS":
         text = reply.get("text")
         if isinstance(text, str) and text.strip():
             return text, None
         return None, "empty"
-    if isinstance(reply, dict) and reply.get("request_state") == "unknown":
-        return None, "dispatch_outcome_unknown"
     return None, (reply.get("code") or "error") if isinstance(reply, dict) else "dispatch_outcome_unknown"
 
 
@@ -3990,8 +4006,7 @@ def lm_complete(lm_task, prompt, system_prompt, config, defer_local=False,
             return text
         if code == "dispatch_outcome_unknown":
             raise LmPoolDispatchUnknown("LM pool %s dispatch outcome unknown" % target)
-        if defer_local and only and code in (
-                "no_capacity", "no_hub", "request_running", "request_status_unavailable"):
+        if defer_local and only and code in ("no_capacity", "no_hub"):
             raise LmPoolDeferred("Waiting for eligible local capacity for %s (%s)" % (target, code))
         if not only:
             return None

@@ -13,6 +13,9 @@ import sys
 import types
 import pytest
 
+# main first: importing model_selection before it breaks the import cycle, and
+# pr_remediate then refuses to run without the real app_state binding.
+import main  # noqa: F401
 from model_selection import LlmRequirements
 import pr_remediate
 from pr_remediate import (
@@ -204,6 +207,7 @@ def test_auto_remediate_respects_max_attempt_ceiling():
     repo = MockRepo("lbockenstedt/nw")
     files = [MockFile("src/clean.py", "+ def clean(): pass")]
     pr = MockPR(title="Remediation PR", body="Attempts", number=99, files=files)
+    pr.head = types.SimpleNamespace(sha="h1")  # the limit notice needs a proven head
 
     pr_remediate.state["pr_reviews"] = {
         "lbockenstedt/nw#99": {
@@ -214,6 +218,8 @@ def test_auto_remediate_respects_max_attempt_ceiling():
             # ...and its consolidated rework (pr_remediate_rework_limit, default 1).
             "remediation_reworks": 1,
             "panel_critique": "Issue persists",
+            "review_identity": "I1",
+            "head": "h1",
         }
     }
     config = {"pr_auto_remediate_max_attempts": 3}

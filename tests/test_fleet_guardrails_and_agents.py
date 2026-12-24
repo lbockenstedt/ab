@@ -320,6 +320,9 @@ def test_auto_remediate_guardrail_violation_posts_concierge_guidance():
     repo = MockRepo("lbockenstedt/nw")
     files = [MockFile("WebUI/package.json", "+ {}")]
     pr = MockPR(title="Add npm", number=77, files=files)
+    pr.head = type("Head", (), {"sha": "h1"})()  # the banner needs a proven head
+    pr_remediate.state["pr_reviews"] = {
+        "lbockenstedt/nw#77": {"head": "h1", "review_identity": "I1"}}
 
     success, msg = auto_remediate_pr(None, repo, pr, {})
     assert success is False
@@ -336,9 +339,11 @@ def test_auto_remediate_exhausted_attempts_posts_concierge_guidance():
     repo = MockRepo("lbockenstedt/nw")
     files = [MockFile("src/clean.py", "+ def clean(): pass")]
     pr = MockPR(title="Exhausted PR", number=88, files=files)
+    pr.head = type("Head", (), {"sha": "h1"})()  # the notice needs a proven head
 
     pr_remediate.state["pr_reviews"] = {
         "lbockenstedt/nw#88": {
+            "head": "h1", "review_identity": "I1",
             "remediation_attempts": 3,
             # Exhausted now means the ordinary budget AND the single premium
             # escalation attempt are both spent (pr_remediate.premium_turn_available).

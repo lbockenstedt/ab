@@ -36,18 +36,27 @@ try:
 except Exception:
     _COMPLEXITY_RANK_ORDER = ("trivial", "small", "medium", "large")
 
+# The review state this module reads and writes must be app_state's own, never a
+# private copy. _STATE_BOUND records whether that import worked; when it did not
+# (an import-order cycle, e.g. model_selection imported before main), the stand-ins
+# below keep the pure guardrail helpers importable but every state-reading or
+# state-writing entry point refuses (see _state_unavailable).
 try:
     from app_state import _task_state_lock, state, update_pr_review
-except Exception:  # pragma: no cover
+    _STATE_BOUND = True
+    _STATE_IMPORT_ERROR = None
+except Exception as _state_import_error:  # pragma: no cover - exercised in a subprocess test
+    _STATE_BOUND = False
+    _STATE_IMPORT_ERROR = repr(_state_import_error)
+    logging.getLogger("pr_remediate").error(
+        "pr_remediate: app_state could not be imported (%s); PR remediation is disabled "
+        "in this process and will not touch review state", _STATE_IMPORT_ERROR)
     state = {}
     _task_state_lock = threading.Lock()
 
     def update_pr_review(repo, number, **fields):
-        """Fallback: merge fields into the in-memory PR review record."""
-        key = f"{repo}#{number}"
-        rec = state.setdefault("pr_reviews", {}).setdefault(key, {})
-        rec.update(fields)
-        return True
+        """Stand-in used only when app_state is unavailable: it never persists."""
+        return False
 
 # Logger for this module.
 logger = logging.getLogger("pr_remediate")
@@ -1263,6 +1272,143 @@ _remediating = set()
 _remediating_lock = threading.Lock()
 
 
+# Local fix outcomes. The fix marker (pr_local_hold) owns them; only it or a
+# person clears them.
+_LOCAL_STATUSES = ("awaiting_local",) + _NO_FIX_STATUSES
+# Statuses a remediation outcome never replaces: the attempt-limit latch and the
+# local outcomes. Only a hold status (an unknown or unavailable dispatch, which
+# must never be forgotten) may be written over them.
+_PROTECTED_STATUSES = ("exhausted_human_review",) + _LOCAL_STATUSES
+
+
+def _head_relation(current, origin, start_head=None):
+    """How a review record's head relates to the head an outcome came from.
+
+    "same": both are known and equal; or one is unknown but the record's head is
+    still the one this run started from (``start_head``), so no review of
+    another head has replaced it since (a legacy record that never had a head).
+    "changed": both are known and differ, so a newer review owns the record.
+    "unverified": otherwise; the outcome cannot be attributed to the record.
+    """
+    head = (current or {}).get("head")
+    if origin and head:
+        return "same" if head == origin else "changed"
+    return "same" if head == start_head else "unverified"
+
+
+def _review_relation(current, origin, start_head, start_identity):
+    """_head_relation, plus proof that the record is still the SAME review.
+
+    A re-review can replace the record at the same head with a different title,
+    body or base (a different ``review_identity``). Equal heads are then not
+    enough: only the identity captured at the start of the run, equal to the
+    record's CURRENT identity, proves the outcome belongs to this review.
+    "same" needs a known origin head and record head, equal, and both identities
+    known and equal; a missing one is "unverified" (fail closed), a different
+    one "changed". A head relation other than
+    "same" is returned as is. ``start_identity`` is an immutable string snapshot,
+    never read back from the live record.
+    """
+    head = (current or {}).get("head")
+    if not origin or not head:
+        return "unverified"  # unlike the standalone helper, two unknown heads prove nothing
+    relation = _head_relation(current, origin, start_head)
+    if relation != "same":
+        return relation
+    identity = (current or {}).get("review_identity")
+    if not start_identity or not identity:
+        return "unverified"
+    return "same" if identity == start_identity else "changed"
+
+
+def _status_writable(current, status):
+    """True when an outcome may write ``status`` (and its failure details).
+
+    A local fix marker or hold (local_in_flight / local_hold) owns the record's
+    outcome fields until it is finished or acknowledged, so nothing is written
+    under it. A hold status (an unknown or unavailable dispatch, which must not
+    be forgotten) may replace any other status but an existing hold status.
+    Otherwise a human override, the attempt-limit latch and the local statuses
+    keep theirs. Spend is charged separately and is never gated by this.
+    """
+    current = current or {}
+    if current.get("local_hold") or current.get("local_in_flight"):
+        return False
+    if status in _NO_FIX_STATUSES:
+        return current.get("auto_remediate_status") not in _NO_FIX_STATUSES
+    if current.get("human_override"):
+        return False
+    return current.get("auto_remediate_status") not in _PROTECTED_STATUSES
+
+
+class ReviewSaveError(RuntimeError):
+    """A remediation reservation or outcome was applied in memory but not saved.
+
+    The in-memory record keeps it (a protective count, hold or latch stays in
+    force while this process runs), but nothing that depends on it surviving a
+    restart -- a fix, a comment, a reported success -- may follow.
+    """
+
+
+def _state_unavailable(outcome=None):
+    """Refusal text when the authoritative PR state is not bound, else "".
+
+    The private stand-in state is never read, mutated or saved. Not being able to
+    consult the real state also means unresolved holds and approvals cannot be
+    verified, so a caller-owned ``outcome`` is marked indeterminate: the
+    auto-merge must be deferred, not treated as a safe no-op."""
+    if _STATE_BOUND:
+        return ""
+    if outcome is not None:
+        outcome["indeterminate"] = True
+    return ("PR review state is unavailable (app_state import failed: %s); "
+            "remediation and the merge are deferred" % _STATE_IMPORT_ERROR)
+
+
+def _review_transaction(repo_full_name, number, decide):
+    """Apply one remediation outcome to the PR's CURRENT review record atomically.
+
+    ``decide(current)`` runs under the review lock with the record now in the
+    store (None when it is missing) and returns ``(fields, result)``. The fields
+    are merged and saved in the same critical section, so no review recorded
+    meanwhile can be overwritten by values computed from an older snapshot.
+    ``decide`` must be pure: no network, model call, claim or update_pr_review
+    (the lock is not reentrant). Returns ``result``.
+
+    Fails closed: when the save fails the in-memory record keeps the update (so a
+    reservation or hold still protects this process) and ReviewSaveError is
+    raised after the lock is released, so the caller cannot act on an
+    unpersisted decision.
+    """
+    if not _STATE_BOUND:  # never save the private stand-in over the real store
+        raise ReviewSaveError(_state_unavailable())
+    try:
+        import app_state as store  # lazy: the store pulls in the web app
+    except ImportError as e:
+        # No store means nothing can be persisted: refuse, never succeed in memory only.
+        logger.error("auto_remediate_pr: app_state is unavailable for %s#%s: %s",
+                     repo_full_name, number, e)
+        raise ReviewSaveError(f"PR review store is unavailable: {e}") from e
+    store.require_pr_state_owner()
+    key = f"{repo_full_name}#{number}"
+    failure = None
+    with _task_state_lock:
+        current = (state.get("pr_reviews") or {}).get(key)
+        fields, result = decide(current)
+        if current is not None and fields:
+            before = dict(current)
+            current.update(fields)
+            store._stamp_pr_state(current, before)
+            try:
+                store.save_pr_reviews(state["pr_reviews"], durable=True)
+            except Exception as e:  # noqa: BLE001 - re-raised typed below, outside the lock
+                failure = e
+    if failure is not None:
+        logger.error("auto_remediate_pr: could not save remediation state for %s: %s", key, failure)
+        raise ReviewSaveError(f"remediation state for {key} could not be saved: {failure}")
+    return result
+
+
 def auto_remediate_pr(
     gh: Any,
     repo: Any,
@@ -1271,6 +1417,7 @@ def auto_remediate_pr(
     fix_fn: Optional[Any] = None,
     deficit: float = 0.0,
     rework: bool = False,
+    outcome: dict[str, Any] | None = None,
 ) -> Tuple[bool, str]:
     """Execute automated closed-loop remediation for an open PR with review findings.
 
@@ -1289,13 +1436,16 @@ def auto_remediate_pr(
     worker's reservation: it returns as contended, uncharged, and the next
     scan looks again.
     """
+    refusal = _state_unavailable(outcome)
+    if refusal:
+        return False, refusal
     key = f"{getattr(repo, 'full_name', str(repo))}#{pr.number}"
     with _remediating_lock:
         if key in _remediating:
             return False, fix_failures.CONTENDED_LOCK
         _remediating.add(key)
     try:
-        return _remediate(gh, repo, pr, config, fix_fn, deficit, rework)
+        return _remediate(gh, repo, pr, config, fix_fn, deficit, rework, outcome)
     finally:
         with _remediating_lock:
             _remediating.discard(key)
@@ -1305,8 +1455,12 @@ def auto_remediate_pr(
 auto_remediate_pr = fix_update_guard.track(auto_remediate_pr)
 
 
-def _remediate(gh, repo, pr, config, fix_fn, deficit, rework):
-    """auto_remediate_pr's work, run while it holds the PR's claim."""
+def _remediate(gh, repo, pr, config, fix_fn, deficit, rework, outcome=None):
+    """auto_remediate_pr's work, run while it holds the PR's claim.
+
+    ``outcome`` (optional, caller-owned) gets ``mutation_possible`` when the fix may
+    have changed the PR, ``indeterminate`` when fix_fn raised, and
+    ``review_invalidated`` when the fix refused because the head moved."""
     # Identify the PR and get (or create) its review record.
     config = config or {}
     repo_full_name = getattr(repo, "full_name", str(repo))
@@ -1314,6 +1468,10 @@ def _remediate(gh, repo, pr, config, fix_fn, deficit, rework):
 
     with _task_state_lock:
         rec = state.setdefault("pr_reviews", {}).setdefault(key, {})
+        # Immutable snapshot of the review this run started from, taken under the lock;
+        # outcomes are attributed to the record only while it still matches it.
+        start_head = rec.get("head")
+        start_identity = str(rec.get("review_identity") or "")
     if rec.get("human_override"):
         return False, "human review override awaits a separate merge"
 
@@ -1329,7 +1487,7 @@ def _remediate(gh, repo, pr, config, fix_fn, deficit, rework):
     if rework and not rework_available(rec, config, head_sha):
         return False, "consolidated rework already taken"
 
-    def _post_once(marker: str, body: str, **fields) -> None:
+    def _post_once(marker: str, body: str, **fields) -> bool:
         """Post a notice at most ONCE per (marker, head) pair.
 
         The scan re-runs every poll cycle, and both the guardrail banner and the
@@ -1339,16 +1497,34 @@ def _remediate(gh, repo, pr, config, fix_fn, deficit, rework):
         reason actually changes" guard pr_review._maybe_auto_merge already uses.
         """
         # A stamp of this notice and head; post only if it differs from the last one.
+        # The stamp is reserved on the CURRENT record under the review lock and the
+        # comment posted after it, so a review of another head recorded since this
+        # run started is never written over and never gets this head's notice.
+        # Returns False, writing and posting nothing, when the record is gone, can
+        # no longer be shown to belong to this head, or is now held or overridden. Raises ReviewSaveError,
+        # posting nothing, when the reservation could not be saved.
         stamp = "%s@%s" % (marker, head_sha or "?")
-        if rec.get("auto_remediate_notice") != stamp:
+
+        def reserve(current):
+            if (current is None
+                    or _review_relation(current, head_sha, start_head, start_identity) != "same"
+                    or remediation_hold_reason(current)):
+                return None, None
+            out = dict(fields)
+            post = current.get("auto_remediate_notice") != stamp
+            if post:
+                # Remember the stamp either way, even if the post below fails.
+                out["auto_remediate_notice"] = stamp
+            return out, post
+
+        post = _review_transaction(repo_full_name, pr.number, reserve)
+        if post:
             try:
                 pr.create_issue_comment(body)
             except Exception as e:  # noqa: BLE001
                 logger.warning("auto_remediate_pr: failed to post %s comment on %s: %s",
                                marker, key, e)
-            # Remember the stamp and save the record either way.
-            fields["auto_remediate_notice"] = stamp
-        update_pr_review(repo_full_name, pr.number, **fields)
+        return post is not None
 
     # lm's synced files are fixed in lm (rule 2.7); never remediate the copy.
     # maybe_auto_remediate checks first; this covers direct callers.
@@ -1420,9 +1596,12 @@ def _remediate(gh, repo, pr, config, fix_fn, deficit, rework):
             "**Action**: This PR has been locked from automated fixes and requires mandatory human review.\n\n"
             f"{guidance}"
         )
-        _post_once("guardrail", banner, guardrail_violation=violation,
-                   auto_remediate_blocked=True, auto_remediate_blocked_head=head_sha,
-                   auto_remediate_reason=f"Guardrail violation: {violation}")
+        try:
+            _post_once("guardrail", banner, guardrail_violation=violation,
+                       auto_remediate_blocked=True, auto_remediate_blocked_head=head_sha,
+                       auto_remediate_reason=f"Guardrail violation: {violation}")
+        except ReviewSaveError as e:
+            return False, f"Guardrail violation: {violation} ({e})"
         return False, f"Guardrail violation: {violation}"
 
     # Attempt ceiling check (strict 3-turn cloud cap; free/local rounds tracked separately).
@@ -1489,9 +1668,12 @@ def _remediate(gh, repo, pr, config, fix_fn, deficit, rework):
             f"AppBuilder attempted to remediate review findings {attempts} times but was unable to resolve all critiques{note}. Leaving for human review.\n\n"
             f"{guidance}"
         )
-        _post_once("exhausted", exhausted_comment,
-                   auto_remediate_status="exhausted_human_review",
-                   auto_remediate_reason="Remediation attempt limit reached" + note)
+        try:
+            _post_once("exhausted", exhausted_comment,
+                       auto_remediate_status="exhausted_human_review",
+                       auto_remediate_reason="Remediation attempt limit reached" + note)
+        except ReviewSaveError as e:
+            return False, f"Remediation attempt limit reached{note} ({e})"
         return False, "Remediation attempt limit reached" + note
 
     # A consolidated rework: count it BEFORE the fix runs, so a restart or a
@@ -1500,138 +1682,189 @@ def _remediate(gh, repo, pr, config, fix_fn, deficit, rework):
     # snapshot is current because only the run holding the PR's claim
     # (auto_remediate_pr) writes these fields.
     undo_rework = {}
+
+    def _refund_rework(current):
+        """The rework fields to restore, when the reservation is still this attempt's."""
+        if (undo_rework and current is not None
+                and current.get("remediation_rework_head") == head_sha
+                # Equal head is not enough: a newer review of it owns its own reservation.
+                and start_identity and current.get("review_identity") == start_identity
+                and int(current.get("remediation_reworks") or 0)
+                == undo_rework["remediation_reworks"] + 1):
+            return dict(undo_rework)
+        return {}
+
+    def _refund_only(current):
+        return _refund_rework(current), None
+
+    def _abandon(message):
+        """Stop before dispatch, giving back this attempt's rework reservation.
+
+        Only a reservation that is still this attempt's (same head, count one
+        above the one it replaced) is restored; the PR's claim keeps any other
+        run from reserving meanwhile, and a review recorded since carries the
+        reservation forward. Never a success: a refund that cannot be saved is
+        reported, and its in-memory state kept.
+        """
+        if undo_rework:
+            try:
+                _review_transaction(repo_full_name, pr.number, _refund_only)
+            except ReviewSaveError as e:
+                return False, f"{message}; the rework refund was not saved ({e})"
+        return False, message
+
     if rework:
         undo_rework = {"remediation_reworks": int(rec.get("remediation_reworks") or 0),
                        "remediation_rework_head": rec.get("remediation_rework_head")}
-        _post_once("rework", _rework_comment(rec, config, head_sha),
-                   remediation_reworks=undo_rework["remediation_reworks"] + 1,
-                   remediation_rework_head=head_sha)
-
-    # From here on AppBuilder is improving the PR: show it on the Working on now card.
-    try:
-        from app_state import set_task_step
-        step = ("reworking: one end-to-end pass on %d round(s) of panel findings"
-                % len(review_progress.rework_rounds(rec, head_sha)) if rework
-                else "improving: attempt %d/%d on the panel findings" % (attempts + 1, max_attempts))
-        set_task_step("PRReview", step, stage="fix")
-    except Exception:  # noqa: BLE001 - progress lines are cosmetic
-        pass
-
-    # Twin-parity detection and auto-mirroring on pxmx
-    mirrored_list = None
-    if "pxmx" in repo_full_name.lower():
-        # Record each twin file that drifted, with the mirrored content from the source.
-        drifts = twin_sync.detect_twin_drift(repo_full_name, files)
-        if drifts:
-            mirrored_list = []
-            for d in drifts:
-                src_path = d.get("source")
-                tgt_path = d.get("twin")
-                src_f = next((f for f in files if getattr(f, "filename", "") == src_path), None)
-                src_content = getattr(src_f, "patch", "") if src_f else ""
-                mirror_data = twin_sync.mirror_twin_content(src_path, tgt_path, src_content)
-                mirrored_list.append(mirror_data)
-
-    # Wire contract & Performance hotpath audits
-    # Run the wire-contract and hot-path performance audits.
-    contract_warnings = contract_guard.audit_wire_contract(files)
-    perf_warnings = perf_auditor.audit_performance_hotpaths(files)
-    # NOTE: in the persisted review record (app_state.record_pr_review) "findings"
-    # is the finding COUNT (an int) and "items" is the finding LIST. This block
-    # used to `rec["findings"].extend(...)`, which raised
-    # AttributeError: 'int' object has no attribute 'extend' and aborted
-    # remediation for every PR that tripped a contract/perf audit.
-    audit_items = list(contract_warnings or []) + list(perf_warnings or [])
-    # Other PR writes serialize the entire store, so never expose partial audit counts.
-    with _task_state_lock:
-        if (state.get("pr_reviews") or {}).get(key) is not rec:
-            return False, "PR review changed during remediation; no fix started"
-        if mirrored_list is not None:
-            rec["mirrored_twins"] = mirrored_list
-        if audit_items:
-            merged_items = list(rec.get("items") or [])
-            merged_items.extend(audit_items)
-            counts = {}
-            for _w in audit_items:
-                _field = _LEVEL_COUNT_FIELD.get((_w.get("level") or "warning").lower())
-                if _field:
-                    counts[_field] = int(counts.get(_field, rec.get(_field)) or 0) + 1
-            rec["items"] = merged_items
-            rec["findings"] = len(merged_items)
-            for _field, count in counts.items():
-                rec[_field] = count
-
-    # Assess complexity & requirements
-    # Collect the panel critiques and any dissent feedback (read from the PR if missing).
-    critique = "\n".join(c for c in (rec.get("panel_critique"), rec.get("panel2_critique")) if c)
-    dissent_feedback = rec.get("dissent_feedback") or ""
-    if not dissent_feedback:
         try:
-            import pr_review_score
-            report, body = pr_review_score.read_pr_review(pr)
-            dissent_feedback = pr_review_score.dissent_feedback(report, body).strip()
-        except Exception:
+            reserved = _post_once("rework", _rework_comment(rec, config, head_sha),
+                                  remediation_reworks=undo_rework["remediation_reworks"] + 1,
+                                  remediation_rework_head=head_sha)
+        except ReviewSaveError as e:
+            # Counted in memory only: a restart would forget it and run it again.
+            # The in-memory count stays, so this process cannot repeat it either.
+            return False, f"Rework reservation could not be saved; no fix started ({e})"
+        if not reserved:
+            # Not reserved on this head's record: running it would be uncounted.
+            return False, "PR review changed or held during remediation; no fix started"
+
+    # A rework reserved above is given back on every exit before the fix is
+    # dispatched: the review replaced under the audit, or an exception.
+    try:
+        # From here on AppBuilder is improving the PR: show it on the Working on now card.
+        try:
+            from app_state import set_task_step
+            step = ("reworking: one end-to-end pass on %d round(s) of panel findings"
+                    % len(review_progress.rework_rounds(rec, head_sha)) if rework
+                    else "improving: attempt %d/%d on the panel findings" % (attempts + 1, max_attempts))
+            set_task_step("PRReview", step, stage="fix")
+        except Exception:  # noqa: BLE001 - progress lines are cosmetic
             pass
 
-    # "items" (not "findings") is the finding list — see the audit block above.
-    findings = rec.get("items") or []
-    assessed_complexity = assess_fix_complexity(critique, dissent_feedback, findings, files)
+        # Twin-parity detection and auto-mirroring on pxmx
+        mirrored_list = None
+        if "pxmx" in repo_full_name.lower():
+            # Record each twin file that drifted, with the mirrored content from the source.
+            drifts = twin_sync.detect_twin_drift(repo_full_name, files)
+            if drifts:
+                mirrored_list = []
+                for d in drifts:
+                    src_path = d.get("source")
+                    tgt_path = d.get("twin")
+                    src_f = next((f for f in files if getattr(f, "filename", "") == src_path), None)
+                    src_content = getattr(src_f, "patch", "") if src_f else ""
+                    mirror_data = twin_sync.mirror_twin_content(src_path, tgt_path, src_content)
+                    mirrored_list.append(mirror_data)
 
-    # A large approval deficit means the panel doubts the change itself, not its
-    # spelling. assess_fix_complexity only reads the critique TEXT and the file
-    # count, so a one-file diff that both panels flatly denied was being sent to
-    # a "small" model — the cheapest model asked to solve the hardest objection.
-    # Floor the tier by how far under target the PR actually sits.
-    if deficit >= 0.30 and _COMPLEXITY_RANK_ORDER.index(assessed_complexity) < _COMPLEXITY_RANK_ORDER.index("large"):
-        assessed_complexity = "large"
-    elif deficit >= 0.10 and _COMPLEXITY_RANK_ORDER.index(assessed_complexity) < _COMPLEXITY_RANK_ORDER.index("medium"):
-        assessed_complexity = "medium"
+        # Wire contract & Performance hotpath audits
+        # Run the wire-contract and hot-path performance audits.
+        contract_warnings = contract_guard.audit_wire_contract(files)
+        perf_warnings = perf_auditor.audit_performance_hotpaths(files)
+        # NOTE: in the persisted review record (app_state.record_pr_review) "findings"
+        # is the finding COUNT (an int) and "items" is the finding LIST. This block
+        # used to `rec["findings"].extend(...)`, which raised
+        # AttributeError: 'int' object has no attribute 'extend' and aborted
+        # remediation for every PR that tripped a contract/perf audit.
+        audit_items = list(contract_warnings or []) + list(perf_warnings or [])
+        # Other PR writes serialize the entire store, so never expose partial audit counts.
+        with _task_state_lock:
+            # A replaced review is refunded below, outside the lock (it is not reentrant).
+            replaced = (state.get("pr_reviews") or {}).get(key) is not rec
+            if not replaced:
+                if mirrored_list is not None:
+                    rec["mirrored_twins"] = mirrored_list
+                if audit_items:
+                    merged_items = list(rec.get("items") or [])
+                    merged_items.extend(audit_items)
+                    counts = {}
+                    for _w in audit_items:
+                        _field = _LEVEL_COUNT_FIELD.get((_w.get("level") or "warning").lower())
+                        if _field:
+                            counts[_field] = int(counts.get(_field, rec.get(_field)) or 0) + 1
+                    rec["items"] = merged_items
+                    rec["findings"] = len(merged_items)
+                    for _field, count in counts.items():
+                        rec[_field] = count
+        if replaced:
+            return _abandon("PR review changed during remediation; no fix started")
 
-    # Requirements class, plus the previous attempt's tier and model.
-    from model_selection import LlmRequirements as _ReqClass
-    prev_complexity = rec.get("last_remediation_complexity")
-    last_tried_model = rec.get("last_remediation_model")
+        # Assess complexity & requirements
+        # Collect the panel critiques and any dissent feedback (read from the PR if missing).
+        critique = "\n".join(c for c in (rec.get("panel_critique"), rec.get("panel2_critique")) if c)
+        dissent_feedback = rec.get("dissent_feedback") or ""
+        if not dissent_feedback:
+            try:
+                import pr_review_score
+                report, body = pr_review_score.read_pr_review(pr)
+                dissent_feedback = pr_review_score.dissent_feedback(report, body).strip()
+            except Exception:
+                pass
 
-    # A retry: step up from the previous tier and exclude the model that failed.
-    if attempts > 0 and prev_complexity:
-        prev_reqs = _ReqClass(
-            complexity=prev_complexity,
-            needs_structured_output=True,
-            exclude_models=tuple(rec.get("excluded_models") or []),
-        )
-        reqs = next_remediation_requirements(prev_reqs, failure_kind="retry", tried_key=last_tried_model, config=config, attempts=attempts, premium=premium_turn)
-    # First attempt: apply the premium/cost exclusions only.
-    else:
-        reqs = next_remediation_requirements(
-            _ReqClass(complexity=assessed_complexity, needs_structured_output=True),
-            config=config, attempts=attempts, premium=premium_turn)
-        # next_remediation_requirements steps the complexity up a rung; on the
-        # FIRST attempt there is nothing to step away from, so keep the tier
-        # assessed from the diff and take only the premium/cost pool split.
-        reqs = _ReqClass(
-            complexity=assessed_complexity,
-            needs_structured_output=True,
-            exclude_models=getattr(reqs, "exclude_models", ()),
-        )
-    # A rework must resolve every round's objections in one pass, the hardest
-    # job remediation does, so whatever the attempt count it runs with
-    # _rework_requirements: the top tier, the Opus-class models
-    # (pr_remediate_last_turn_model_allowlist) while one can run it, and never
-    # a premium model. It excludes the models that could not produce a fix,
-    # but not the last model tried, whose fix the panels judged: a rework is
-    # a new job, not a retry of the last point fix. must_escalate_to_human
-    # stops the picker falling back to its safety floor (the first configured
-    # model, premium or not) if the pool empties before the call; fix_one_pr
-    # then reports fix_failures.NO_MODEL and the rework is given back below.
-    if rework:
-        reqs = rework_reqs
+        # "items" (not "findings") is the finding list — see the audit block above.
+        findings = rec.get("items") or []
+        assessed_complexity = assess_fix_complexity(critique, dissent_feedback, findings, files)
 
-    # Invoke fix_one_pr
-    # Use fix_one_pr unless a fix function was passed in (e.g. by tests).
-    automatic_fix = fix_fn is None
-    if automatic_fix:
-        from pr_review import fix_one_pr as default_fix_fn
-        fix_fn = default_fix_fn
+        # A large approval deficit means the panel doubts the change itself, not its
+        # spelling. assess_fix_complexity only reads the critique TEXT and the file
+        # count, so a one-file diff that both panels flatly denied was being sent to
+        # a "small" model — the cheapest model asked to solve the hardest objection.
+        # Floor the tier by how far under target the PR actually sits.
+        if deficit >= 0.30 and _COMPLEXITY_RANK_ORDER.index(assessed_complexity) < _COMPLEXITY_RANK_ORDER.index("large"):
+            assessed_complexity = "large"
+        elif deficit >= 0.10 and _COMPLEXITY_RANK_ORDER.index(assessed_complexity) < _COMPLEXITY_RANK_ORDER.index("medium"):
+            assessed_complexity = "medium"
+
+        # Requirements class, plus the previous attempt's tier and model.
+        from model_selection import LlmRequirements as _ReqClass
+        prev_complexity = rec.get("last_remediation_complexity")
+        last_tried_model = rec.get("last_remediation_model")
+
+        # A retry: step up from the previous tier and exclude the model that failed.
+        if attempts > 0 and prev_complexity:
+            prev_reqs = _ReqClass(
+                complexity=prev_complexity,
+                needs_structured_output=True,
+                exclude_models=tuple(rec.get("excluded_models") or []),
+            )
+            reqs = next_remediation_requirements(prev_reqs, failure_kind="retry", tried_key=last_tried_model, config=config, attempts=attempts, premium=premium_turn)
+        # First attempt: apply the premium/cost exclusions only.
+        else:
+            reqs = next_remediation_requirements(
+                _ReqClass(complexity=assessed_complexity, needs_structured_output=True),
+                config=config, attempts=attempts, premium=premium_turn)
+            # next_remediation_requirements steps the complexity up a rung; on the
+            # FIRST attempt there is nothing to step away from, so keep the tier
+            # assessed from the diff and take only the premium/cost pool split.
+            reqs = _ReqClass(
+                complexity=assessed_complexity,
+                needs_structured_output=True,
+                exclude_models=getattr(reqs, "exclude_models", ()),
+            )
+        # A rework must resolve every round's objections in one pass, the hardest
+        # job remediation does, so whatever the attempt count it runs with
+        # _rework_requirements: the top tier, the Opus-class models
+        # (pr_remediate_last_turn_model_allowlist) while one can run it, and never
+        # a premium model. It excludes the models that could not produce a fix,
+        # but not the last model tried, whose fix the panels judged: a rework is
+        # a new job, not a retry of the last point fix. must_escalate_to_human
+        # stops the picker falling back to its safety floor (the first configured
+        # model, premium or not) if the pool empties before the call; fix_one_pr
+        # then reports fix_failures.NO_MODEL and the rework is given back below.
+        if rework:
+            reqs = rework_reqs
+
+        # Invoke fix_one_pr
+        # Use fix_one_pr unless a fix function was passed in (e.g. by tests).
+        automatic_fix = fix_fn is None
+        if automatic_fix:
+            from pr_review import fix_one_pr as default_fix_fn
+            fix_fn = default_fix_fn
+    except BaseException:
+        try:
+            _abandon("remediation setup failed")
+        except Exception as e:  # noqa: BLE001 - the original error is re-raised
+            logger.error("auto_remediate_pr: %s — could not give back the rework: %s", key, e)
+        raise
 
     # Run the fix, catching any failure as an unsuccessful attempt.
     used_model_out: Dict[str, Any] = {}
@@ -1644,53 +1877,114 @@ def _remediate(gh, repo, pr, config, fix_fn, deficit, rework):
             requirements=reqs,
             used_model_out=used_model_out,
             **({"rework": True} if rework else {}),
-            **({"automatic": True} if automatic_fix else {}),
+            **({"automatic": True, "expected_head": head_sha} if automatic_fix else {}),
         )
     except Exception as e:
         success = False
         msg = f"Fix invocation failed: {e}"
+        # An injected fix may have mutated the PR before raising.
+        if outcome is not None:
+            outcome["indeterminate"] = True
+    finally:
+        # Runs for BaseException too, which still propagates.
+        if outcome is not None and used_model_out.get("mutation_possible"):
+            outcome["mutation_possible"] = True
+        # A refused head means the PR moved since the scan: the old review is stale.
+        if outcome is not None and used_model_out.get("head_admission_blocked"):
+            outcome["review_invalidated"] = True
 
     # Which model actually ran.
     used_model = used_model_out.get("model") or used_model_out.get("key")
 
+    # Every outcome below is applied by _review_transaction to the record AS IT IS
+    # NOW, not to the snapshot read before the fix: a newer review may have
+    # replaced it while the fix ran (record_pr_review resets the head-scoped
+    # remediation_fail_streak and remediation_barren for a new head). So:
+    #   * per-PR spend (remediation_attempts, local_remediation_attempts,
+    #     premium_attempts) is added as a delta to the current counters, so a
+    #     spent call is always charged and no counter is ever reset;
+    #   * the failure streak, the barren allowance, failure statuses and the
+    #     failed-loop notice apply only while the record is still at the head
+    #     this attempt came from (origin), never to a newer head's allowance;
+    #   * the attempt-limit latch and marker-owned local statuses are never
+    #     replaced, and local_hold / local_in_flight / human_override are never
+    #     written, so an acknowledged hold cannot come back;
+    #   * a rework reservation is refunded only while it is still this attempt's.
+    # origin is the head fix_one_pr fetched and marked just before dispatch, else
+    # the reviewed head this run verified at its start. A missing origin cannot
+    # be attributed ("unverified"): it is charged, but changes no head state.
+    origin = used_model_out.get("local_dispatch_head") or head_sha
+
+
+    def _unsaved(e):
+        """The result when this attempt's outcome could not be saved: never a success."""
+        what = ("the fix was pushed but" if success else "the attempt ran but")
+        return False, (f"Remediation outcome not saved: {what} its accounting is in memory only "
+                       f"({e}). {msg or ''}")
+
     if not success and (used_model_out.get("local_admission_blocked")
-                        or used_model_out.get("override_admission_blocked")):
-        if undo_rework:
-            update_pr_review(repo_full_name, pr.number, **undo_rework)
+                        or used_model_out.get("override_admission_blocked")
+                        or used_model_out.get("head_admission_blocked")):
+        # Refused before any model call (a hold or marker, a human override, or a
+        # head that is no longer the reviewed one): nothing was spent.
+        try:
+            _review_transaction(repo_full_name, pr.number, _refund_only)
+        except ReviewSaveError as e:
+            return _unsaved(e)
         return False, msg
 
     local_status = used_model_out.get("local_dispatch_status")
-    if not success and local_status in ("awaiting_local", "dispatch_outcome_unknown", "local_unavailable"):
+    if not success and local_status in _LOCAL_STATUSES:
         if used_model_out.get("local_hold_managed"):
             # The outcome was persisted under the claim. A later write could
             # resurrect an acknowledged hold or an obsolete capacity wait.
-            update_pr_review(repo_full_name, pr.number, remediation_attempts=attempts, **undo_rework)
+            # A capacity wait may follow completed turns in this same attempt.
             return False, msg
         # The head this attempt ran against, as reported by fix_one_pr from the PR it
         # freshly fetched. The scan's pr was fetched earlier and may be stale, so it is
-        # never used here. Missing origin falls back to None (fails closed).
-        update_pr_review(
-            repo_full_name, pr.number, remediation_attempts=attempts,
-            auto_remediate_status=local_status, auto_remediate_failure=msg,
-            auto_remediate_local_head=used_model_out.get("local_dispatch_head"),
-            **undo_rework)
+        # never used here. Missing origin stays None (fails closed: never cleared).
+        local_head = used_model_out.get("local_dispatch_head")
+
+        def _record_local(current):
+            # The outcome alone does not prove that the entire attempt was undispatched.
+            out = {}
+            if current is None:
+                return out, None
+            # A capacity wait is discarded only on positive evidence that it belongs
+            # to a different known head or review; an unverified one is kept.
+            stale_wait = (local_status == "awaiting_local"
+                          and _review_relation(current, local_head, start_head,
+                                               start_identity) == "changed")
+            if not stale_wait and _status_writable(current, local_status):
+                out.update(auto_remediate_status=local_status, auto_remediate_failure=msg,
+                           auto_remediate_local_head=local_head)
+            return out, None
+
+        try:
+            _review_transaction(repo_full_name, pr.number, _record_local)
+        except ReviewSaveError as e:
+            return _unsaved(e)
         return False, msg
 
     # Contention is not an attempt. fix_one_pr bailed on the per-PR lock before
     # selecting a model or touching a checkout, so there is no work to charge
     # and no model to blame -- and charging it anyway burned both the
     # remediation budget and (on an escalation turn) the premium budget on a
-    # scan that did nothing. Returned before new_attempts is computed so no
+    # scan that did nothing. Returned before any spend is computed so no
     # counter can be incremented on this path by accident.
     if not success and fix_failures.is_contended_failure(msg):
-        update_pr_review(
-            repo_full_name,
-            pr.number,
-            remediation_attempts=attempts,
-            auto_remediate_status="contended",
-            auto_remediate_failure=msg,
-            **undo_rework,
-        )
+        def _record_contended(current):
+            out = _refund_rework(current)
+            if (current is not None
+                    and _review_relation(current, origin, start_head, start_identity) == "same"
+                    and _status_writable(current, "contended")):
+                out.update(auto_remediate_status="contended", auto_remediate_failure=msg)
+            return out, None
+
+        try:
+            _review_transaction(repo_full_name, pr.number, _record_contended)
+        except ReviewSaveError as e:
+            return _unsaved(e)
         logger.info(
             "auto_remediate_pr: %s — another fix is already in flight for this PR; "
             "not charged to the remediation budget, retrying next scan", key)
@@ -1702,8 +1996,8 @@ def _remediate(gh, repo, pr, config, fix_fn, deficit, rework):
     import fix_progress as _fp
     _used_is_free = _fp.is_free_provider(
         used_model_out.get("provider"), used_model, used_model_out.get("cost_tier"))
-    new_attempts = attempts if _used_is_free else attempts + 1
-    new_local_attempts = local_attempts + 1 if _used_is_free else local_attempts
+    paid_spent = 0 if _used_is_free else 1
+    local_spent = 1 if _used_is_free else 0
 
     # Charge the premium budget when the premium TURN IS TAKEN, whatever model
     # ended up answering. "turn granted" and "premium call made" used to be
@@ -1721,121 +2015,180 @@ def _remediate(gh, repo, pr, config, fix_fn, deficit, rework):
     # (non-escalation) turn.
     try:
         import fix_engine as _fe
-        _premium_used = int(rec.get("premium_attempts") or 0)
-        _premium_charged = False
-        if premium_turn:
-            _premium_used += 1
-            _premium_charged = True
-        elif used_model and _fe.is_premium_fix_model(used_model, config):
-            _premium_used += 1
-            _premium_charged = True
-        if _premium_charged:
-            logger.info("auto_remediate_pr: %s — premium escalation attempt %d/%d used (%s)",
-                        key, _premium_used, _premium_budget(config), used_model or "no model recorded")
+        premium_spent = 1 if (premium_turn or (
+            used_model and _fe.is_premium_fix_model(used_model, config))) else 0
+        if premium_spent:
+            logger.info("auto_remediate_pr: %s — premium escalation attempt used (budget %d, %s)",
+                        key, _premium_budget(config), used_model or "no model recorded")
     except Exception:  # noqa: BLE001 -- accounting must never break the fix path
         # Fail SAFE for the budget: a bookkeeping error must not hand out an
         # unlimited supply of premium turns.
-        _premium_used = int(rec.get("premium_attempts") or 0) + (1 if premium_turn else 0)
+        premium_spent = 1 if premium_turn else 0
 
-    # Success: record the attempt, the tier and the model used.
+    def _spend(current, charge_attempt=True):
+        """This attempt's spend, added to the record's CURRENT per-PR counters."""
+        out = {"premium_attempts": int(current.get("premium_attempts") or 0) + premium_spent}
+        if charge_attempt:
+            out["remediation_attempts"] = int(current.get("remediation_attempts") or 0) + paid_spent
+            out["local_remediation_attempts"] = (
+                int(current.get("local_remediation_attempts") or 0) + local_spent)
+        return out
+
+    def _unrecorded():
+        """The result when the review record vanished while the fix ran: never a success.
+
+        record_pr_review trims unprotected records past its cap, so the record can
+        be gone by the time the outcome is written. The spend has no record to be
+        charged to, and rebuilding one from this run's snapshot would write stale
+        review state, so nothing is written; the loss is reported and logged.
+        """
+        what = ("the fix was pushed but" if success else "the attempt ran but")
+        spent = (f"{paid_spent} paid, {local_spent} free/local, {premium_spent} premium")
+        logger.error("auto_remediate_pr: %s — review record gone before the outcome was "
+                     "written; spend not charged to any record (%s): %s", key, spent, msg)
+        return False, (f"Remediation outcome not recorded: {what} the review record for {key} "
+                       f"is gone (evicted?), so its spend ({spent}) is not charged to it. "
+                       f"{msg or ''}")
+
+    # Success: record the attempt, the tier and the model used. A successful fix
+    # re-reviews the head it pushed before returning, so the record may already be
+    # at that new head: the spend and the outcome still count, while the streak
+    # (already fresh for a new head) is reset only at the origin head.
     if success:
-        update_pr_review(
-            repo_full_name,
-            pr.number,
-            remediation_attempts=new_attempts,
-            local_remediation_attempts=new_local_attempts,
-            premium_attempts=_premium_used,
-            remediation_fail_streak=0,
-            auto_remediate_status="success",
-            last_remediation_complexity=reqs.complexity,
-            last_remediation_model=used_model,
-        )
+        def _record_success(current):
+            if current is None:
+                return None, "missing"
+            out = _spend(current)
+            out.update(last_remediation_complexity=reqs.complexity,
+                       last_remediation_model=used_model)
+            relation = _review_relation(current, origin, start_head, start_identity)
+            if relation == "same":
+                out["remediation_fail_streak"] = 0
+            # Only a proven same review is stamped: otherwise the spend counts, but
+            # this success says nothing about the record's current review.
+            if relation == "same" and _status_writable(current, "success"):
+                out["auto_remediate_status"] = "success"
+            return out, None
+
+        try:
+            recorded = _review_transaction(repo_full_name, pr.number, _record_success)
+        except ReviewSaveError as e:
+            return _unsaved(e)
+        if recorded == "missing":
+            return _unrecorded()
         logger.info("auto_remediate_pr: remediation succeeded for %s: %s", key, msg)
         return True, msg
-    else:
-        # A barren reply -- empty, no JSON, unparseable JSON -- tells us nothing
-        # about the fix, only that the model failed to speak. Charging it to the
-        # remediation budget let three prose replies exhaust all 3 attempts
-        # having made zero real fix attempts, and excluding the model on top of
-        # that permanently shrank the pool over a fault that was never the
-        # model's competence. fix_one_pr already grants these a separate barren
-        # allowance; this path never got the same lesson. No model able to run
-        # the fix (fix_failures.NO_MODEL, a rework whose pool emptied after it
-        # was judged) generated nothing either, so it is given back within the
-        # same allowance; past it the attempt counts, so a pool that stays
-        # empty cannot hold the PR forever.
-        no_model = fix_failures.is_no_model_failure(msg)
-        if no_model or fix_failures.is_barren_failure(msg):
-            barren_done = int(rec.get("remediation_barren") or 0)
-            max_barren = max(0, min(
-                int(config.get("pr_remediate_max_barren_retries", 2) or 0), 3))
-            if barren_done < max_barren:
-                update_pr_review(
-                    repo_full_name,
-                    pr.number,
-                    remediation_attempts=attempts,
-                    remediation_barren=barren_done + 1,
-                    premium_attempts=_premium_used,
-                    auto_remediate_status="no_model" if no_model else "barren",
-                    auto_remediate_failure=msg,
-                    last_remediation_complexity=reqs.complexity,
-                    last_remediation_model=used_model,
-                    **undo_rework,
-                )
-                logger.warning(
-                    "auto_remediate_pr: %s %s attempt (%s/%s) not charged to the "
-                    "remediation budget: %s", key, "no-model" if no_model else "barren",
-                    barren_done + 1, max_barren, msg)
-                return False, msg
 
-        # A real failure: record it and exclude the model that failed from the next try.
-        excluded = list(rec.get("excluded_models") or [])
+    # A barren reply -- empty, no JSON, unparseable JSON -- tells us nothing
+    # about the fix, only that the model failed to speak. Charging it to the
+    # remediation budget let three prose replies exhaust all 3 attempts
+    # having made zero real fix attempts, and excluding the model on top of
+    # that permanently shrank the pool over a fault that was never the
+    # model's competence. fix_one_pr already grants these a separate barren
+    # allowance; this path never got the same lesson. No model able to run
+    # the fix (fix_failures.NO_MODEL, a rework whose pool emptied after it
+    # was judged) generated nothing either, so it is given back within the
+    # same allowance; past it the attempt counts, so a pool that stays
+    # empty cannot hold the PR forever.
+    #
+    # The allowance applies only when the current record still has the known
+    # origin head. Otherwise the reply is charged without spending another
+    # head's allowance.
+    no_model = fix_failures.is_no_model_failure(msg)
+    barren = no_model or fix_failures.is_barren_failure(msg)
+    max_barren = max(0, min(int(config.get("pr_remediate_max_barren_retries", 2) or 0), 3))
+    # Loop guard: fixes that keep failing before a push never score a head, so
+    # the stall rule cannot see them. After pr_remediate_fail_limit in a row
+    # the PR is parked as failed; nothing here is written by a person, so
+    # "human review" means a CLI session that investigates it.
+    limit = review_progress.fail_limit(config)
+
+    def _record_failure(current):
+        if current is None:
+            return None, ("missing", None, False)
+        relation = _review_relation(current, origin, start_head, start_identity)
+        out = {"last_remediation_complexity": reqs.complexity,
+               "last_remediation_model": used_model}
+        if barren:
+            # The allowance is the CURRENT head's counter, used only when the origin and
+            # current heads are both known and equal (even if the review identity changed,
+            # since a re-review at the same head carries the counter). Otherwise this is
+            # charged as an actual attempt and no other head's allowance is touched.
+            head = current.get("head")
+            used = (int(current.get("remediation_barren") or 0)
+                    if origin and head and origin == head else None)
+            if used is not None and used < max_barren:
+                out.update(_spend(current, charge_attempt=False))
+                out.update(_refund_rework(current))
+                out["remediation_barren"] = used + 1
+                # Status describes the review: written only while it is the same review.
+                status = "no_model" if no_model else "barren"
+                if relation == "same" and _status_writable(current, status):
+                    out.update(auto_remediate_status=status, auto_remediate_failure=msg)
+                return out, ("barren", used + 1, False)
+        # A real failure: charge it and exclude the model that failed from the next try.
+        out.update(_spend(current))
+        excluded = list(current.get("excluded_models") or [])
         if used_model and used_model not in excluded:
             excluded.append(used_model)
-        # Loop guard: fixes that keep failing before a push never score a head, so
-        # the stall rule cannot see them. After pr_remediate_fail_limit in a row
-        # the PR is parked as failed; nothing here is written by a person, so
-        # "human review" means a CLI session that investigates it.
-        fail_streak = int(rec.get("remediation_fail_streak") or 0) + 1
-        limit = review_progress.fail_limit(config)
+        out["excluded_models"] = excluded
+        if relation != "same":
+            return out, ("stale", relation, False)
+        fail_streak = int(current.get("remediation_fail_streak") or 0) + 1
+        out["remediation_fail_streak"] = fail_streak
+        # The failure details go with a status this outcome may write; a newer hold,
+        # override or latch keeps its own.
+        if not _status_writable(current, "failed"):
+            return out, ("failed", None, False)
+        out["auto_remediate_failure"] = msg
         if limit and fail_streak >= limit:
             note = ("Remediation failed %d times in a row without a usable fix (last: %s)"
                     % (fail_streak, (msg or "no reason recorded")[:300]))
-            logger.warning("auto_remediate_pr: %s — %s; parked as failed for a CLI session", key, note)
-            _post_once(
-                "failed_loop",
-                "🤖 **AppBuilder — Remediation Failed, Needs a CLI Session**\n\n"
-                f"{note}. AppBuilder has stopped retrying this PR so it does not keep spending on "
-                "fixes that do not land. Open a CLI session on this PR to find out why the fixes "
-                "are rejected (read the panel critiques and the last failure above), then push a "
-                "fix or close the PR.",
-                remediation_attempts=new_attempts,
-                local_remediation_attempts=new_local_attempts,
-                premium_attempts=_premium_used,
-                remediation_fail_streak=fail_streak,
-                auto_remediate_failure=msg,
-                last_remediation_complexity=reqs.complexity,
-                last_remediation_model=used_model,
-                excluded_models=excluded,
-                auto_remediate_status="exhausted_human_review",
-                auto_remediate_reason=note + " — needs a CLI session",
-            )
-            return False, note
-        update_pr_review(
-            repo_full_name,
-            pr.number,
-            remediation_attempts=new_attempts,
-            local_remediation_attempts=new_local_attempts,
-            premium_attempts=_premium_used,
-            remediation_fail_streak=fail_streak,
-            auto_remediate_status="failed",
-            auto_remediate_failure=msg,
-            last_remediation_complexity=reqs.complexity,
-            last_remediation_model=used_model,
-            excluded_models=excluded,
-        )
-        logger.warning("auto_remediate_pr: remediation failed for %s: %s", key, msg)
+            stamp = f"failed_loop@{origin or '?'}"
+            post = current.get("auto_remediate_notice") != stamp
+            if post:
+                out["auto_remediate_notice"] = stamp
+            out.update(auto_remediate_status="exhausted_human_review",
+                       auto_remediate_reason=note + " — needs a CLI session")
+            return out, ("parked", note, post)
+        out["auto_remediate_status"] = "failed"
+        return out, ("failed", None, False)
+
+    try:
+        kind, detail, post = _review_transaction(repo_full_name, pr.number, _record_failure)
+    except ReviewSaveError as e:
+        # No failed-loop comment either: its notice stamp was not saved.
+        return _unsaved(e)
+    if kind == "missing":
+        return _unrecorded()
+    if kind == "barren":
+        logger.warning(
+            "auto_remediate_pr: %s %s attempt (%s/%s) not charged to the "
+            "remediation budget: %s", key, "no-model" if no_model else "barren",
+            detail, max_barren, msg)
         return False, msg
+    if kind == "stale":
+        logger.warning("auto_remediate_pr: %s — fix for head %s failed after the review "
+                       "record moved on (%s); spend charged, no head state changed: %s",
+                       key, (origin or "an unknown head")[:12], detail, msg)
+        return False, msg
+    if kind == "parked":
+        logger.warning("auto_remediate_pr: %s — %s; parked as failed for a CLI session", key, detail)
+        if post:
+            # Reserved under the lock above; posted after it, best effort.
+            try:
+                pr.create_issue_comment(
+                    "🤖 **AppBuilder — Remediation Failed, Needs a CLI Session**\n\n"
+                    f"{detail}. AppBuilder has stopped retrying this PR so it does not keep spending on "
+                    "fixes that do not land. Open a CLI session on this PR to find out why the fixes "
+                    "are rejected (read the panel critiques and the last failure above), then push a "
+                    "fix or close the PR.")
+            except Exception as e:  # noqa: BLE001
+                logger.warning("auto_remediate_pr: failed to post failed_loop comment on %s: %s",
+                               key, e)
+        return False, detail
+    logger.warning("auto_remediate_pr: remediation failed for %s: %s", key, msg)
+    return False, msg
 
 
 def maybe_auto_remediate(
@@ -1843,6 +2196,7 @@ def maybe_auto_remediate(
     repo: Any,
     pr: Any,
     config: Optional[Dict[str, Any]] = None,
+    outcome: dict[str, Any] | None = None,
 ) -> Tuple[bool, str]:
     """Entry point called from pr_review._review_one when PR is open, not merged,
     and auto-merge did not merge the PR.
@@ -1857,6 +2211,10 @@ def maybe_auto_remediate(
     DENY that AppBuilder chose not to act on is visible in the UI instead of
     being an invisible no-op.
     """
+    # Without the authoritative state nothing can be read, dispatched or saved.
+    refusal = _state_unavailable(outcome)
+    if refusal:
+        return False, refusal
     # Identify the PR.
     config = config or {}
     repo_full_name = getattr(repo, "full_name", str(repo))
@@ -1982,5 +2340,6 @@ def maybe_auto_remediate(
                      auto_remediate_deficit=deficit)
 
     # Go ahead and remediate.
-    return auto_remediate_pr(gh, repo, pr, config, deficit=deficit, rework=rework)
+    return auto_remediate_pr(gh, repo, pr, config, deficit=deficit, rework=rework,
+                             outcome=outcome)
 

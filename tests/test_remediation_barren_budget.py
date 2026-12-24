@@ -61,7 +61,9 @@ def _run(rec, failure_msg, config=None, model="gemini-3.8-flash"):
     repo = MockRepo("lbockenstedt/nw")
     files = [MockFile("src/clean.py", "+ def clean(): pass")]
     pr = MockPR(title="Remediation PR", body="Body", number=99, files=files)
-    pr_remediate.state["pr_reviews"] = {"lbockenstedt/nw#99": dict(rec)}
+    pr.head = type("Head", (), {"sha": "h1"})()  # a known head the review record matches
+    # A normal attributed outcome: the record is at the PR's head and carries an identity.
+    pr_remediate.state["pr_reviews"] = {"lbockenstedt/nw#99": {"head": "h1", "review_identity": "I1", **rec}}
 
     def dummy_fix(*args, **kwargs):
         out = kwargs.get("used_model_out")

@@ -38,7 +38,9 @@ class _Repo:
 def _run(rec, ok=False, msg="Fix rejected by the pre-push review", config=None):
     """Drive auto_remediate_pr once with a fix_fn that fails (or succeeds)."""
     pr = _PR()
-    pr_remediate.state["pr_reviews"] = {"lbockenstedt/nw#99": dict(rec)}
+    pr.head = type("Head", (), {"sha": "h1"})()  # a known head the review record matches
+    pr_remediate.state["pr_reviews"] = {
+        "lbockenstedt/nw#99": {"head": "h1", "review_identity": "I1", **rec}}
 
     def fix(*a, **k):
         if k.get("used_model_out") is not None:

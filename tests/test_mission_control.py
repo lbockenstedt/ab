@@ -627,4 +627,4 @@ def test_a_cached_pr_rescan_records_the_review_and_pr_stages():
     stages = [k.value.value for n in ast.walk(ast.Module(body=cached.body, type_ignores=[]))
               if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "_step"
               for k in n.keywords if k.arg == "stage"]
-    assert stages == ["review", "pr"]
+    assert stages == ["review", "pr", "tests"]

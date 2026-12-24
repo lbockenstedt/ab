@@ -35,6 +35,62 @@ def test_call_provider_sends_the_task_as_model_and_raises_on_a_miss(monkeypatch)
         llm_client._call_provider("lm_pool", "scout", "", "", msgs, None, False, None, {})
 
 
+@pytest.mark.parametrize("reply", [
+    {"status": "ERROR", "code": "request_running"},
+    {"status": "ERROR", "code": "request_status_unavailable"},
+    {"status": "ERROR", "request_state": "running"},
+    {"status": "ERROR", "request_state": "unknown"},
+    {"status": "SUCCESS", "text": "late", "request_state": "running"},
+    {"status": "SUCCESS", "text": "late", "request_state": "unknown"},
+    {"status": "SUCCESS", "text": "late", "code": "dispatch_outcome_unknown"},
+    {"status": "SUCCESS", "text": "late", "code": "dispatch_outcome_unknown", "request_state": "done"}])
+def test_request_lm_pool_running_or_unresolved_is_unknown_not_failover(monkeypatch, reply):
+    monkeypatch.setattr(llm_client, "_lm_hub_request", lambda *a, **k: reply)
+    with pytest.raises(llm_client.LmPoolDispatchUnknown):
+        llm_client._request_lm_pool("review", [{"content": "prompt"}])
+
+
+@pytest.mark.parametrize("reply", [
+    {"status": "ERROR", "code": "request_running"},
+    {"status": "ERROR", "request_state": "unknown"},
+    {"status": "SUCCESS", "text": "late", "request_state": "running"},
+    {"status": "SUCCESS", "text": "late", "code": "dispatch_outcome_unknown", "request_state": "done"}])
+def test_uncertain_lm_response_stops_provider_chain_before_second_candidate(monkeypatch, reply):
+    """The real picker loop and _request_lm_pool: a second candidate is never dispatched."""
+    import types
+    cands = [{"provider": p, "model": m, "base_url": "", "api_key": "", "key": (p, "", m), "caps": {}}
+             for p, m in (("lm_pool", "coding"), ("openai", "gpt-x"))]
+    monkeypatch.setattr(llm_client, "_enumerate_candidates", lambda cfg: cands)
+    monkeypatch.setattr(llm_client, "_apply_capability_floor", lambda c, cfg: c)
+    monkeypatch.setattr(llm_client, "get_llm_perf_snapshot", lambda: {})
+    monkeypatch.setattr(llm_client.model_selection, "select_model", lambda *a, **k: types.SimpleNamespace(
+        key=cands[0]["key"], alternatives=[cands[1]]))
+    monkeypatch.setattr(llm_client, "_lm_hub_request", lambda *a, **k: reply)
+    second = []
+
+    def provider(prov, model, *args, **kwargs):
+        """Route lm_pool to the real request path; record any other provider."""
+        if prov == "lm_pool":
+            return llm_client._request_lm_pool(model, args[2], task_id=None, tools=None)
+        second.append(prov)
+        return "second provider answer"
+
+    monkeypatch.setattr(llm_client, "_call_provider_timed", provider)
+    reqs = types.SimpleNamespace(batch_ok=False, must_escalate_to_human=False)
+    with pytest.raises(llm_client.LmPoolDispatchUnknown):
+        llm_client._call_llm_with_requirements(reqs, "p", "s", None, None, False, None, {})
+    assert second == []
+
+
+@pytest.mark.parametrize("code", ["no_capacity", "no_hub"])
+def test_request_lm_pool_admission_refusal_is_retryable(monkeypatch, code):
+    monkeypatch.setattr(llm_client, "_lm_hub_request",
+                        lambda *a, **k: {"status": "ERROR", "code": code})
+    with pytest.raises(Exception, match=code) as exc:
+        llm_client._request_lm_pool("review", [{"content": "prompt"}])
+    assert not isinstance(exc.value, llm_client.LmPoolDispatchUnknown)
+
+
 def test_hub_exception_is_unknown_not_a_retryable_provider_failure(monkeypatch):
     def failed_request(*args):
         raise ConnectionError("connection lost after dispatch")

@@ -162,7 +162,8 @@ def pr_state(monkeypatch):
     (update_pr_review updates it in place)."""
     def install(**fields):
         rec = {"panel_verdict": "Deny", "panel_confidence": 0.72, "panel2_verdict": "Deny",
-               "panel2_confidence": 0.72, "review_history": HISTORY, **fields}
+               "panel2_confidence": 0.72, "review_history": HISTORY,
+               "review_identity": "I1", "head": "h1", **fields}
         monkeypatch.setitem(pr_remediate.state, "pr_reviews", {KEY: rec})
         return rec
     return install
@@ -215,6 +216,7 @@ def test_only_a_rework_gets_the_top_tier(pr_state):
     pr_state(remediation_attempts=0)
     fix = _Fix()
     pr_remediate.auto_remediate_pr(None, _Repo(), _PR(), CAP, fix_fn=fix)
+    pr_remediate.state["pr_reviews"][KEY]["head"] = "h2"  # the re-review of h2
     pr_remediate.auto_remediate_pr(None, _Repo(), _PR("h2"), CAP, fix_fn=fix, rework=True)
     assert [c["requirements"].complexity == "large" for c in fix.calls] == [False, True]
     assert "rework" not in fix.calls[0]
@@ -228,6 +230,7 @@ def test_a_rework_runs_on_the_opus_pool_whatever_the_attempt_count(pr_state):
     pr_state(remediation_attempts=0)
     fix = _Fix(model="c/claude-opus-5.5")
     pr_remediate.auto_remediate_pr(None, _Repo(), _PR(), CAP, fix_fn=fix)
+    pr_remediate.state["pr_reviews"][KEY]["head"] = "h2"  # the re-review of h2
     pr_remediate.auto_remediate_pr(None, _Repo(), _PR("h2"), CAP, fix_fn=fix, rework=True)
     ordinary, rework = (set(c["requirements"].exclude_models) for c in fix.calls)
     assert ordinary == {"c/claude-fable-5"}
@@ -316,6 +319,28 @@ def test_a_rework_that_did_no_work_is_given_back(pr_state, msg):
     assert len(pr.comments) == 1
 
 
+def _local_outcome_fix(status, managed):
+    """A fix_fn that reports a local dispatch outcome (managed: persisted under the claim)."""
+    def fix(repo, number, **kw):
+        kw["used_model_out"].update(local_dispatch_status=status, local_dispatch_head="h1",
+                                    **({"local_hold_managed": True} if managed else {}))
+        return False, "local request"
+    return fix
+
+
+@pytest.mark.parametrize("managed", [False, True])
+@pytest.mark.parametrize("status", [
+    "awaiting_local", "dispatch_outcome_unknown", "local_unavailable",
+])
+def test_local_outcomes_keep_the_rework_reservation(pr_state, status, managed):
+    rec = pr_state(remediation_attempts=2, remediation_stalls=2)
+    pr_remediate.auto_remediate_pr(None, _Repo(), _PR(), CAP,
+                                   fix_fn=_local_outcome_fix(status, managed), rework=True)
+    assert (rec["remediation_reworks"], rec["remediation_rework_head"]) == (1, "h1")
+    if not managed:
+        assert rec["auto_remediate_status"] == status, "the hold itself is still recorded"
+
+
 def test_a_given_back_rework_is_announced_once_across_a_rescan(pr_state, monkeypatch):
     """Every scan rebuilds the record (record_pr_review). The notice stamp
     must survive that, or a rework given back is announced again on the
@@ -331,7 +356,8 @@ def test_a_given_back_rework_is_announced_once_across_a_rescan(pr_state, monkeyp
     before = pr_remediate.state["pr_reviews"][KEY]
     app_state.record_pr_review("o/r", 7, "t", "u", [], "h1",
                                review={"verdict": "Reject", "confidence": 0.72},
-                               review2={"verdict": "Reject", "confidence": 0.72})
+                               review2={"verdict": "Reject", "confidence": 0.72},
+                               review_identity="I1")
     rec = pr_remediate.state["pr_reviews"][KEY]
     assert rec is not before and rec["remediation_attempts"] == 2
     fix = _Fix()
@@ -352,6 +378,7 @@ def test_a_stall_at_the_cap_never_hands_off_an_unused_premium_turn(pr_state, mon
                                 "can run a consolidated rework)")
     assert rec.get("auto_remediate_status") is None and rec["premium_attempts"] == 0
     assert fix.calls == []
+    pr_remediate.state["pr_reviews"][KEY]["head"] = "h2"  # the re-review of h2
     ok, _ = pr_remediate.auto_remediate_pr(None, _Repo(), _PR("h2"), CAP, fix_fn=fix)
     assert ok is True and len(fix.calls) == 1 and rec["premium_attempts"] == 1
     assert rec["remediation_attempts"] == 3
@@ -449,6 +476,7 @@ def test_a_deferred_rework_waits_a_bounded_time(pr_state, monkeypatch):
     assert pr_remediate.auto_remediate_pr(None, _Repo(), pr, CAP, fix_fn=fix, rework=True) == (
         False, "remediation stalled" + why)
     assert stalled.get("auto_remediate_status") is None
+    pr_remediate.state["pr_reviews"][KEY]["head"] = "h2"  # the re-review of h2
     assert pr_remediate.auto_remediate_pr(None, _Repo(), _PR("h2"), CAP, fix_fn=fix,
                                           rework=True) == deferred
     assert stalled["remediation_rework_deferred"]["head"] == "h2"
@@ -810,3 +838,109 @@ def test_a_rework_with_no_model_stops_at_once_and_says_so():
     ok, msg = h.run()
     assert ok is False and fix_failures.is_no_model_failure(msg)
     assert "No candidate satisfies requirements" in msg and len(h.prompts) == 1
+
+
+# -- a rework reservation is durable before the fix, and given back only by its owner
+
+def _replace_review_during_audit(monkeypatch, **changes):
+    """Replace the review record (as record_pr_review does, carrying the
+    reservation forward) while the run audits the PR, after the reservation."""
+    def audit(files):
+        old = pr_remediate.state["pr_reviews"][KEY]
+        pr_remediate.state["pr_reviews"][KEY] = {**old, **changes}
+        return []
+    monkeypatch.setattr(pr_remediate.contract_guard, "audit_wire_contract", audit)
+
+
+def _failing_save(monkeypatch):
+    import app_state
+
+    def save(*args, **kwargs):
+        raise OSError("disk full")
+    monkeypatch.setattr(app_state, "save_pr_reviews", save)
+
+
+def test_an_unsaved_rework_reservation_starts_no_fix_and_posts_nothing(pr_state, monkeypatch):
+    rec = pr_state(remediation_attempts=2, remediation_stalls=2)
+    _failing_save(monkeypatch)
+    fix, pr = _Fix(), _PR()
+    ok, msg = pr_remediate.auto_remediate_pr(None, _Repo(), pr, CAP, fix_fn=fix, rework=True)
+    assert ok is False and "could not be saved" in msg and "no fix started" in msg
+    assert fix.calls == [] and pr.comments == []
+    # Kept in memory, so this process cannot run the rework either.
+    assert (rec["remediation_reworks"], rec["remediation_rework_head"]) == (1, "h1")
+
+
+def test_a_review_replaced_after_the_reservation_gives_the_rework_back(pr_state, monkeypatch):
+    pr_state(remediation_attempts=2, remediation_stalls=2)
+    _replace_review_during_audit(monkeypatch)
+    fix = _Fix()
+    ok, msg = pr_remediate.auto_remediate_pr(None, _Repo(), _PR(), CAP, fix_fn=fix, rework=True)
+    assert (ok, msg) == (False, "PR review changed during remediation; no fix started")
+    rec = pr_remediate.state["pr_reviews"][KEY]
+    assert fix.calls == []
+    assert (rec["remediation_reworks"], rec["remediation_rework_head"]) == (0, None)
+    assert rec["remediation_attempts"] == 2
+
+
+def test_a_rework_is_not_given_back_to_a_newer_review_at_the_same_head(pr_state, monkeypatch):
+    """Equal head is not enough: a different review identity owns the reservation now."""
+    pr_state(remediation_attempts=2, remediation_stalls=2)
+    _replace_review_during_audit(monkeypatch, review_identity="I2")
+    fix = _Fix()
+    pr_remediate.auto_remediate_pr(None, _Repo(), _PR(), CAP, fix_fn=fix, rework=True)
+    rec = pr_remediate.state["pr_reviews"][KEY]
+    assert fix.calls == []
+    assert (rec["remediation_reworks"], rec["remediation_rework_head"]) == (1, "h1")
+
+
+def test_a_reservation_that_is_no_longer_this_runs_is_not_given_back(pr_state, monkeypatch):
+    pr_state(remediation_attempts=2, remediation_stalls=2)
+    _replace_review_during_audit(monkeypatch, remediation_reworks=2)
+    pr_remediate.auto_remediate_pr(None, _Repo(), _PR(), CAP, fix_fn=_Fix(), rework=True)
+    rec = pr_remediate.state["pr_reviews"][KEY]
+    assert (rec["remediation_reworks"], rec["remediation_rework_head"]) == (2, "h1")
+
+
+def test_an_unsaved_rework_refund_is_reported_and_starts_no_fix(pr_state, monkeypatch):
+    import app_state
+    pr_state(remediation_attempts=2, remediation_stalls=2)
+    saves = []
+
+    def save(*args, **kwargs):
+        saves.append(1)
+        if len(saves) > 1:     # the reservation saves; the refund does not
+            raise OSError("disk full")
+    monkeypatch.setattr(app_state, "save_pr_reviews", save)
+    _replace_review_during_audit(monkeypatch)
+    fix = _Fix()
+    ok, msg = pr_remediate.auto_remediate_pr(None, _Repo(), _PR(), CAP, fix_fn=fix, rework=True)
+    assert ok is False and "refund was not saved" in msg and fix.calls == []
+
+
+def test_an_error_before_dispatch_gives_the_rework_back(pr_state, monkeypatch):
+    rec = pr_state(remediation_attempts=2, remediation_stalls=2)
+
+    def audit(files):
+        raise RuntimeError("audit crashed")
+    monkeypatch.setattr(pr_remediate.contract_guard, "audit_wire_contract", audit)
+    fix = _Fix()
+    with pytest.raises(RuntimeError):
+        pr_remediate.auto_remediate_pr(None, _Repo(), _PR(), CAP, fix_fn=fix, rework=True)
+    assert fix.calls == [] and rec["remediation_reworks"] == 0
+
+
+def test_a_rework_is_not_reserved_on_a_record_held_since_the_scan(pr_state, monkeypatch):
+    """A hold recorded after the run's own hold check: nothing is reserved or posted."""
+    rec = pr_state(remediation_attempts=2, remediation_stalls=2)
+    real = pr_remediate._rework_comment
+
+    def comment(*args, **kwargs):
+        rec["local_hold"] = {"id": "h", "head": "h1", "status": "dispatch_outcome_unknown"}
+        return real(*args, **kwargs)
+    monkeypatch.setattr(pr_remediate, "_rework_comment", comment)
+    fix, pr = _Fix(), _PR()
+    ok, msg = pr_remediate.auto_remediate_pr(None, _Repo(), pr, CAP, fix_fn=fix, rework=True)
+    assert ok is False and "no fix started" in msg
+    assert fix.calls == [] and pr.comments == [] and "remediation_reworks" not in rec
+    assert rec["local_hold"]["id"] == "h"

@@ -291,7 +291,8 @@ def _panel_final(review):
 
 
 def record_pr_review(repo, number, title, url, findings, head_sha, summary="", review=None, review2=None,
-                     base_ref="", head_ref="", config=None, strict=False, *, review_identity=None):
+                     base_ref="", head_ref="", config=None, strict=False, *, review_identity=None,
+                     reuse_dissent_stats=False, test_regression_findings=None):
     """Persist a PR pre-review result so the UI can list/filter 'PRs Reviewed'.
     Trims eligible terminal records toward _PR_REVIEWS_MAX; protected records may exceed it.
     findings = list of {level,...} dicts.
@@ -314,7 +315,18 @@ def record_pr_review(repo, number, title, url, findings, head_sha, summary="", r
     of the inputs this review ran on (head, title, body, base sha/ref). Persisted on
     the record. When given, a per-panel retry count only carries over if the stored
     identity matches, so a changed input starts a fresh retry budget. None (legacy
-    callers) keeps the head-only carry."""
+    callers) keeps the head-only carry.
+
+    ``reuse_dissent_stats`` (keyword-only, default False): set only by a cached re-scan,
+    whose ``review`` dicts carry no per-reviewer list. The stored per-panel dissent/rated/
+    unrated/min-confidence values are then kept, provided the stored head and non-empty
+    review identity match; otherwise they are computed from ``review``/``review2``.
+
+    ``test_regression_findings`` (keyword-only, default None): the findings the opt-in
+    test-regression check actually returned for THIS head and review identity (this record's),
+    stored so a cached re-scan can re-attach them. None means no result is held (check
+    disabled or not run); it is still stored as null, so a newly saved record is told apart
+    from a legacy one that has no key. An empty list is a held result with no findings. [] is not proof the suite ran: the check also returns [] when inconclusive."""
     require_pr_state_owner()
     # The shared progress rule; imported here so this function stays loadable on its own.
     import review_progress
@@ -440,6 +452,19 @@ def record_pr_review(repo, number, title, url, findings, head_sha, summary="", r
             before = dict(state["pr_reviews"])
             # The previous record (if any) supplies fields that must survive a re-scan.
             prev = state["pr_reviews"].get(key) or {}
+            # A cached re-scan rebuilds `review` without its per-reviewer list, so the stats
+            # computed above are zeros. Keep the stored ones, but only for the very review they
+            # describe (same head AND same non-empty identity); anything else computes its own.
+            if (reuse_dissent_stats and review_identity and prev.get("head") == head_sha
+                    and prev.get("review_identity") == review_identity):
+                panel_dissents = prev.get("panel_dissents", panel_dissents)
+                panel_rated = prev.get("panel_rated", panel_rated)
+                panel_unrated = prev.get("panel_unrated", panel_unrated)
+                panel_min_conf = prev.get("panel_min_reviewer_confidence", panel_min_conf)
+                panel2_dissents = prev.get("panel2_dissents", panel2_dissents)
+                panel2_rated = prev.get("panel2_rated", panel2_rated)
+                panel2_unrated = prev.get("panel2_unrated", panel2_unrated)
+                panel2_min_conf = prev.get("panel2_min_reviewer_confidence", panel2_min_conf)
             # Per-panel "panel unavailable" retries at this head; any pass where
             # neither panel queued resets both. An identity-aware caller also resets
             # them when the stored review identity differs (title/body/base changed,
@@ -541,6 +566,14 @@ def record_pr_review(repo, number, title, url, findings, head_sha, summary="", r
                 "panel2_unrated": panel2_unrated,
                 "panel2_min_reviewer_confidence": panel2_min_conf,
                 "panel_avg_confidence": panel_avg_confidence,
+                # Always present on a newly saved record: a list (even []) is a result obtained for
+                # this head and identity, None means the check did not run. A record with NO such
+                # key predates this field (see pr_review._review_one's legacy hold).
+                "test_regression_findings": (
+                    [{"level": f.get("level"), "title": str(f.get("title") or "")[:300],
+                      "detail": str(f.get("detail") or "")[:4000]}
+                     for f in test_regression_findings[:20] if isinstance(f, dict)]
+                    if isinstance(test_regression_findings, list) else None),
                 "composite_verdict": composite_verdict,
                 # Cap on automatic "panel unavailable" retries (pr_review_retry.
                 # is_queued_for_retry_stale reads this). Increments only while the

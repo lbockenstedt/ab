@@ -99,3 +99,48 @@ def test_rescan_preserves_spent_budget(monkeypatch):
             rec["local_remediation_attempts"], rec["remediation_reworks"]) == (2, 1, 1, 1)
     assert rec["excluded_models"] == ["model-a"]
     assert rec["auto_remediate_status"] == "exhausted_human_review"
+
+
+def _approve_with_dissent():
+    """An Approve panel whose second seat dissented and whose third seat was unrated."""
+    return {"verdict": "Approve", "confidence": 0.99, "reviews": [
+        {"verdict": "Approve", "confidence": 0.99},
+        {"verdict": "Deny", "confidence": 0.3},
+        {}]}
+
+
+def test_cached_rescan_keeps_dissent_stats_so_remediation_still_sees_them(monkeypatch):
+    """A cached scan rebuilds `review` with no reviewer list; the stored stats must survive."""
+    import pr_remediate
+    monkeypatch.setitem(app_state.state, "pr_reviews", {})
+    app_state.record_pr_review("o/r", 1, "t", "url", [], "h1", review=_approve_with_dissent(),
+                               review2=_approve_with_dissent(), review_identity="id1", strict=True)
+    fresh = dict(app_state.state["pr_reviews"]["o/r#1"])
+    assert fresh["panel_dissents"] == 1 and fresh["panel_unrated"] == 1
+    # What pr_review._review_one rebuilds on an already_current scan: no reviewer list.
+    cached = {"verdict": "Approve", "confidence": 0.99, "critique": "", "attested": False}
+    app_state.record_pr_review("o/r", 1, "t", "url", [], "h1", review=cached, review2=dict(cached),
+                               review_identity="id1", strict=True, reuse_dissent_stats=True)
+    rec = app_state.state["pr_reviews"]["o/r#1"]
+    for key in ("panel_dissents", "panel_rated", "panel_unrated", "panel_min_reviewer_confidence",
+                "panel2_dissents", "panel2_rated", "panel2_unrated", "panel2_min_reviewer_confidence"):
+        assert rec[key] == fresh[key], key
+    should, reason, _deficit = pr_remediate.should_remediate(rec, {})
+    assert should, reason
+
+
+def test_changed_review_never_inherits_old_dissent_stats(monkeypatch):
+    """A new head, a changed identity or a non-cached call computes its own stats."""
+    monkeypatch.setitem(app_state.state, "pr_reviews", {})
+    app_state.record_pr_review("o/r", 1, "t", "url", [], "h1", review=_approve_with_dissent(),
+                               review_identity="id1", strict=True)
+    clean = {"verdict": "Approve", "confidence": 0.99,
+             "reviews": [{"verdict": "Approve", "confidence": 0.99}]}
+    for head, ident, reuse in (("h2", "id1", True), ("h1", "id2", True), ("h1", "id1", False)):
+        app_state.record_pr_review("o/r", 1, "t", "url", [], head, review=clean,
+                                   review_identity=ident, strict=True, reuse_dissent_stats=reuse)
+        rec = app_state.state["pr_reviews"]["o/r#1"]
+        assert (rec["panel_dissents"], rec["panel_unrated"], rec["panel_rated"]) == (0, 0, 1)
+        # Restore the dissenting record for the next variant.
+        app_state.record_pr_review("o/r", 1, "t", "url", [], head, review=_approve_with_dissent(),
+                                   review_identity=ident, strict=True)

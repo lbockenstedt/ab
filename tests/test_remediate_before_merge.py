@@ -326,3 +326,12 @@ def test_pending_gate_is_bounded_by_the_attempt_ceiling(attempts, expected):
            "remediation_reworks": 1}
     pending, reason = remediation_pending(rec, {"pr_auto_remediate_max_attempts": 3})
     assert pending is expected, reason
+
+
+def test_fix_one_pr_flags_a_possible_mutation_before_each_remote_write():
+    """mutation_possible is set before the code push and the description edit, never cleared."""
+    src = _SRC.splitlines()
+    for target in ("push_or_raise(repo_git.remotes.origin", "pr.edit(body=new_body)"):
+        line = next(i for i, text in enumerate(src) if target in text)
+        assert 'used_model_out["mutation_possible"] = True' in "\n".join(src[line - 6:line]), target
+    assert '"mutation_possible", None' not in _SRC and 'pop("mutation_possible"' not in _SRC

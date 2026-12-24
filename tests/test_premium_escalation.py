@@ -245,7 +245,11 @@ def _auto_remediate_source():
 
 def test_every_record_write_persists_the_counter():
     body = _auto_remediate_source()
-    assert body.count("premium_attempts=_premium_used") == 4, (
+    # Every charged outcome (success, barren within the allowance, real failure)
+    # adds the spend through _spend, which always carries the premium delta.
+    assert '"premium_attempts": int(current.get("premium_attempts") or 0) + premium_spent' in body
+    # The definition plus its three callers.
+    assert body.count("_spend(current") == 4, (
         "a write path that omits the counter lets the premium attempt go unrecorded")
 
 

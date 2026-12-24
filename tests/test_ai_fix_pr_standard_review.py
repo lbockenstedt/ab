@@ -347,3 +347,59 @@ def test_failing_ci_without_evidence_dispatches_no_coder_and_holds(merge_env, mo
     run(pr2)
     assert len(calls) == 4 and _rec()["head"] == NEW_HEAD and coder == []
     assert pr2.merges == [{"sha": NEW_HEAD}] and approvals == ["ab-auto"]
+
+
+def _remediation_with(monkeypatch, fix):
+    """Run the real _maybe_auto_remediate and auto_remediate_pr with ``fix`` as the coder."""
+    monkeypatch.setattr(pr_review, "_maybe_auto_remediate", _REAL_MAYBE_AUTO_REMEDIATE)
+    monkeypatch.setattr(pr_remediate, "_fleet_owned_reason", lambda *a, **k: "")
+    real = pr_remediate.auto_remediate_pr
+    monkeypatch.setattr(pr_remediate, "maybe_auto_remediate",
+                        lambda gh, repo, pr, config=None, outcome=None:
+                        real(gh, repo, pr, config, fix_fn=fix, outcome=outcome))
+
+
+def _scan(merge_env, monkeypatch, fix):
+    """One real scan with ``fix`` as the coder; returns (pr, approvals, fix calls, merge calls)."""
+    run, approvals, _hub, _calls = merge_env
+    fixes, merges = [], []
+
+    def coder(*args, **kwargs):
+        fixes.append(1)
+        return fix(*args, **kwargs)
+    _remediation_with(monkeypatch, coder)
+    real = pr_review._maybe_auto_merge
+    monkeypatch.setattr(pr_review, "_maybe_auto_merge",
+                        lambda *a, **k: merges.append(1) or real(*a, **k))
+    pr = FixPR()
+    run(pr)
+    return pr, approvals, fixes, merges
+
+
+@pytest.mark.parametrize("mutated", [True, "raises"])
+def test_possibly_mutated_remediation_blocks_the_auto_merge(merge_env, monkeypatch, mutated):
+    """A fix that may have pushed or edited the PR defers the merge of the stale approval."""
+    def fix(*args, used_model_out=None, **kwargs):
+        used_model_out["mutation_possible"] = True
+        if mutated == "raises":
+            raise RuntimeError("push outcome unknown")
+        return False, "Fix pushed, but the local fix marker could not be cleared"
+    pr, approvals, fixes, merges = _scan(merge_env, monkeypatch, fix)
+    assert fixes == [1], "the fix must really run"
+    assert merges == [] and pr.merges == [] and approvals == []
+
+
+def test_head_admission_refusal_blocks_the_auto_merge(merge_env, monkeypatch):
+    """The fix refused because the PR moved since the scan: the old approval must not merge."""
+    def fix(*args, used_model_out=None, **kwargs):
+        used_model_out["head_admission_blocked"] = True
+        return False, "stale head"
+    pr, approvals, fixes, merges = _scan(merge_env, monkeypatch, fix)
+    assert fixes == [1] and merges == [] and pr.merges == [] and approvals == []
+
+
+def test_known_no_mutation_refusal_still_reaches_the_merge_check(merge_env, monkeypatch):
+    """A refusal that changed nothing does not defer: _maybe_auto_merge still runs."""
+    _pr, _approvals, fixes, merges = _scan(
+        merge_env, monkeypatch, lambda *a, **k: (False, "no model available"))
+    assert fixes == [1] and merges == [1]

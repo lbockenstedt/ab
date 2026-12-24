@@ -185,9 +185,9 @@ def test_failed_tool_turn_never_replays_or_falls_through(tmp_path, code, after_r
     run, ns = _load(client)
     sleeps = []
     ns["time"].sleep = sleeps.append
-    expected = (ns["LmPoolDeferred"] if code in (
-                    "no_capacity", "no_hub", "request_running", "request_status_unavailable")
-                else ns["LmPoolDispatchUnknown"] if code == "dispatch_outcome_unknown"
+    expected = (ns["LmPoolDeferred"] if code in ("no_capacity", "no_hub")
+                else ns["LmPoolDispatchUnknown"] if code in (
+                    "dispatch_outcome_unknown", "request_running", "request_status_unavailable")
                 else ns["LmPoolUnavailable"])
     with pytest.raises(expected):
         run("fix", "inspect", "", {"lm_pool_only": False}, repo_checkout_path=str(tmp_path))
@@ -306,6 +306,54 @@ def test_dispatch_outcome_unknown_raises_immediately_no_retry():
         # Exactly one request: the initial attempt that raised.
         assert len(client.sent) == 1, f"pool_only={pool_only} should make exactly 1 request"
         assert len(sleeps) == 0, f"pool_only={pool_only} should not sleep"
+
+
+def test_running_or_unresolved_request_is_unknown_in_every_mode():
+    """Running/unresolved receipts are never deferred or handed to a provider fallback."""
+    replies = ({"status": "ERROR", "code": "request_running"},
+               {"status": "ERROR", "code": "request_status_unavailable"},
+               {"status": "ERROR", "request_state": "running"},
+               {"status": "ERROR", "request_state": "unknown"},
+               {"status": "SUCCESS", "text": "late", "request_state": "running"},
+               {"status": "SUCCESS", "text": "late", "request_state": "unknown"},
+               {"status": "SUCCESS", "text": "late", "code": "dispatch_outcome_unknown"},
+               {"status": "SUCCESS", "text": "late", "code": "dispatch_outcome_unknown",
+                "request_state": "done"})
+    for reply in replies:
+        for pool_only in (True, False):
+            for defer in (True, False):
+                client = _Client(reply)
+                fn, ns = _load(client)
+                with pytest.raises(ns["LmPoolDispatchUnknown"]):
+                    fn("fix", "p", "", {"lm_pool_only": pool_only}, defer_local=defer)
+                assert len(client.sent) == 1
+
+
+def test_no_hub_with_unresolved_scoped_receipt_is_status_unavailable(monkeypatch, tmp_path):
+    """Without a client, an unresolved receipt is reported unresolved; empty or settled scopes stay no_hub."""
+    import local_requests
+    monkeypatch.setattr(local_requests, "PATH", str(tmp_path / "local_requests.json"))
+    _, ns = _load(None)
+    hub = ns["_lm_hub_request"]
+    workers = types.ModuleType("workers")
+    workers._get_hub_agent_client = lambda: None
+    with patch.dict(sys.modules, {"workers": workers}):
+        assert hub("scout", "p", request_scope="s1")["code"] == "no_hub"
+        payload = {"task": "scout", "prompt": "p"}
+        first = local_requests.complete(_Client(None), payload, "s1", 5)
+        assert first["code"] == "dispatch_outcome_unknown"
+        before = (tmp_path / "local_requests.json").read_text()
+        assert hub("scout", "p", request_scope="s1")["code"] == "request_status_unavailable"
+        assert (tmp_path / "local_requests.json").read_text() == before
+        assert hub("scout", "p", request_scope="other")["code"] == "no_hub"
+        assert hub("scout", "p")["code"] == "no_hub"
+        # A fully settled scope no longer blocks.
+        local_requests.complete(_Client({"status": "SUCCESS", "text": "ok"}), payload, "s2", 5)
+        assert hub("scout", "p", request_scope="s2")["code"] == "no_hub"
+        # An unreadable journal fails closed instead of reporting no_hub.
+        (tmp_path / "local_requests.json").write_text("not json")
+        with pytest.raises(local_requests.ProcessedStoreError, match="unreadable"):
+            hub("scout", "p", request_scope="s1")
 
 
 def test_capacity_wait_can_be_deferred_without_sleeping_or_falling_back():

@@ -65,6 +65,12 @@ def is_contended_failure(message):
 # repeat until the pool changes, so the caller bounds it with the barren allowance.
 NO_MODEL = "No model in the pool can run this fix."
 
+# An automatic fix_one_pr refuses with this, and sets
+# used_model_out["head_admission_blocked"], when the stored review or the freshly
+# fetched PR is not at the head the critique was reviewed for (or that head is
+# unknown). Refused before any model call or mutation, so it is never charged.
+STALE_HEAD = "PR head or review changed since the reviewed head; automatic fix not started."
+
 
 def is_no_model_failure(message):
     """True when `message` reports that no model in the pool could run the fix.
