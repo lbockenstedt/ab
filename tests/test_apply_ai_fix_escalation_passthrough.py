@@ -181,5 +181,83 @@ def main():
     return 0 if ok else 1
 
 
+def test_escalation_propagates():
+    """LlmHumanEscalationNeeded propagates with type intact, not re-wrapped."""
+    def _raise_escalation(*a, **k):
+        raise _LlmClientStub.LlmHumanEscalationNeeded(
+            "No candidate satisfies requirements (reqs=LlmRequirements(...))")
+
+    fn = _load_apply_ai_fix(_raise_escalation, _LlmClientStub)
+    tmp = tempfile.mkdtemp()
+    try:
+        fn(tmp, "some issue", files_override=["nope.py"])
+        assert False, "expected LlmHumanEscalationNeeded to propagate"
+    except _LlmClientStub.LlmHumanEscalationNeeded:
+        pass
+
+
+def test_credit_exhausted_propagates():
+    """LLMCreditExhausted propagates with type intact."""
+    def _raise_credit(*a, **k):
+        raise _LlmClientStub.LLMCreditExhausted("out of credit")
+
+    fn = _load_apply_ai_fix(_raise_credit, _LlmClientStub)
+    tmp = tempfile.mkdtemp()
+    try:
+        fn(tmp, "some issue", files_override=["nope.py"])
+        assert False, "expected LLMCreditExhausted to propagate"
+    except _LlmClientStub.LLMCreditExhausted:
+        pass
+
+
+def test_ordinary_error_is_wrapped():
+    """An ordinary exception is wrapped as 'Fix generation failed: …'."""
+    def _raise_value(*a, **k):
+        raise ValueError("boom")
+
+    fn = _load_apply_ai_fix(_raise_value, _LlmClientStub)
+    tmp = tempfile.mkdtemp()
+    try:
+        fn(tmp, "some issue", files_override=["nope.py"])
+        assert False, "expected an exception"
+    except _LlmClientStub.LlmHumanEscalationNeeded:
+        assert False, "ordinary error must not be mistaken for escalation"
+    except Exception as e:
+        assert str(e).startswith("Fix generation failed:")
+        assert "boom" in str(e)
+
+
+def test_pool_signals_propagate():
+    """LmPoolDeferred and LmPoolDispatchUnknown keep their type."""
+    for exc_name in ("LmPoolDeferred", "LmPoolDispatchUnknown"):
+        def _raise_pool(*a, _n=exc_name, **k):
+            raise getattr(_LlmClientStub, _n)("pool signal")
+
+        fn = _load_apply_ai_fix(_raise_pool, _LlmClientStub)
+        tmp = tempfile.mkdtemp()
+        try:
+            fn(tmp, "some issue", files_override=["nope.py"])
+            assert False, f"expected {exc_name} to propagate"
+        except getattr(_LlmClientStub, exc_name):
+            pass
+
+
+def test_plain_pool_unavailable_is_wrapped():
+    """A plain LmPoolUnavailable is wrapped as an ordinary attempt failure."""
+    def _raise_plain_pool(*a, **k):
+        raise _LlmClientStub.LmPoolUnavailable("LM pool x unavailable: not_configured")
+
+    fn = _load_apply_ai_fix(_raise_plain_pool, _LlmClientStub)
+    tmp = tempfile.mkdtemp()
+    try:
+        fn(tmp, "some issue", files_override=["nope.py"])
+        assert False, "expected an exception"
+    except _LlmClientStub.LmPoolUnavailable:
+        assert False, "plain LmPoolUnavailable should be wrapped, not escape"
+    except Exception as e:
+        assert str(e).startswith("Fix generation failed:")
+        assert "not_configured" in str(e)
+
+
 if __name__ == "__main__":
     sys.exit(main())
