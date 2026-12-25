@@ -456,6 +456,10 @@ class RequestSessionManager(_sim.SimSessionManager):
             reasons.append("no GitHub token configured")
         if not self.resolve_repos(config):
             reasons.append("no repos configured (request_assistant_repos)")
+        # Same chat-provider conflict rules as the sim assistant: a session
+        # runs the Copilot CLI regardless of chat_pin / disabled entries, so
+        # it must yield when the operator's settings say otherwise.
+        reasons.extend(_sim._provider_conflict_reasons(config))
         return {"ready": not reasons, "reasons": reasons}
 
     def _materialize_skills(self):
