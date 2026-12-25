@@ -655,6 +655,37 @@ def render_issue_body(sess, repo_short, repo_full, sibling_links=None):
 
 # ── session manager ─────────────────────────────────────────────────────────
 
+def _provider_conflict_reasons(config):
+    """Reasons the operator's chat-provider settings forbid an interactive session.
+
+    An interactive session ALWAYS runs the Copilot CLI with its own default
+    model — it never consults ``chat_pin`` or the per-entry ``enabled`` flags
+    that the Settings → Chat provider controls. Without these checks an
+    operator who pinned Chat to a non-Copilot endpoint (e.g. the LM pool) or
+    disabled every Copilot entry still got Copilot sessions answering with the
+    CLI's default model, and both settings silently did nothing for these
+    chats. Reporting a conflict here makes the hub's /available say
+    sessions=false, and the WebUI falls back to the standard chat flow — the
+    one that DOES honor the pin. Shared by the sim and request session
+    managers so both yield the same way.
+    """
+    reasons = []
+    pin = (config.get("chat_pin") or "").strip()
+    if pin:
+        pin_provider = pin.partition("|")[0].lower().strip()
+        if pin_provider and pin_provider != "copilot":
+            reasons.append(
+                f"chat provider is pinned to {pin_provider!r} — interactive sessions run the "
+                "Copilot CLI; the standard chat flow (which follows the pin) will be used instead")
+    cop_entries = [e for e in (config.get("llm_entries") or [])
+                   if (e.get("provider") or "").lower().strip() == "copilot"]
+    if cop_entries and all(e.get("enabled") is False for e in cop_entries):
+        reasons.append(
+            "all Copilot provider entries are disabled — re-enable one (or clear the Chat "
+            "provider pin) to use interactive sessions")
+    return reasons
+
+
 class SimSessionManager:
     """Owns session records, the shared read-only workspace, and turn threads."""
 
@@ -826,6 +857,7 @@ class SimSessionManager:
             reasons.append("no GitHub token configured")
         if not self.resolve_repos(config):
             reasons.append("no cs/lm repos configured (sim_assistant_repos)")
+        reasons.extend(_provider_conflict_reasons(config))
         return {"ready": not reasons, "reasons": reasons}
 
     # -- ownership --
