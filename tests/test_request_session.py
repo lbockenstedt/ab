@@ -284,6 +284,18 @@ def test_status_uses_request_keys(tmp_path):
     assert any("no repos configured" in r for r in reasons)
 
 
+def test_status_yields_on_chat_provider_conflict(tmp_path):
+    """The request assistant shares the sim assistant's chat-provider rules:
+    a non-Copilot chat pin or fully-disabled Copilot entries silence it."""
+    base = {"request_assistant_sessions_enabled": True, "copilot_binary": "/nope"}
+    m = rs.RequestSessionManager(str(tmp_path), lambda: dict(base, chat_pin="lm_pool||coding"))
+    reasons = m.status()["reasons"]
+    assert any("pinned" in r and "lm_pool" in r for r in reasons)
+    m2 = rs.RequestSessionManager(str(tmp_path / "b"), lambda: dict(
+        base, llm_entries=[{"provider": "copilot", "model": "x", "enabled": False}]))
+    assert any("disabled" in r for r in m2.status()["reasons"])
+
+
 def test_sim_manager_scope_unchanged():
     """The request kind must not leak into the Simulations Assistant."""
     assert ss.INTENTS == ("ui", "create", "modify", "remove", "explain")
