@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>AppBuilder Hub (Fixed)</title>
+    <title>AppBuilder Hub</title>
     <script src="https://cdn.tailwindcss.com"></script>
     <script>
 // HPE Design System: timestamps show the time zone. Date#toLocaleString() /
@@ -918,10 +918,16 @@
                             <div class="text-slate-600 text-xs whitespace-pre-line mb-1 not-italic"><span class="font-semibold">📝 What changed:</span>
 {{ pr.summary }}</div>
                             {% endif %}
-                            {% if pr['items'] %}
+                            {# pr.get('items'), NOT pr['items']: remediation opens an
+                               empty {} record per PR (pr_remediate._remediate) before
+                               the review fills it, and Jinja subscript-miss falls back
+                               to attribute access — pr['items'] then yields the dict's
+                               items() METHOD, which is truthy and un-iterable, crashing
+                               the whole dashboard with a 500 (KPI tiles -> /history). #}
+                            {% if pr.get('items') %}
                             <div class="mb-1 space-y-0.5">
                                 <span class="font-semibold text-slate-600 text-xs">Findings:</span>
-                                {% for it in pr['items'] %}
+                                {% for it in pr.get('items') or [] %}
                                 <div class="text-xs text-slate-600 pl-2">{% if it.level == 'error' %}🔴{% elif it.level == 'warning' %}🟠{% else %}🔵{% endif %} <span class="font-semibold">{{ it.title }}</span></div>
                                 {% endfor %}
                             </div>
