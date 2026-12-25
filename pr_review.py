@@ -772,7 +772,12 @@ def skeptical_issue_body(pr):
     description, stated intent, merge-only note and the merge-safety checklist.
 
     Shared with scripts/local_review.py, so a local pre-push review asks exactly
-    what AB asks; change the brief here and both change."""
+    what AB asks; change the brief here and both change.
+
+    When the PR is a recognised promotion route (see _promotion_route), the body
+    cap widens to _PROMOTION_BRIEF_CHARS and the opening switches to the
+    promotion note, so the panel sees the full description and the promote.yml
+    context instead of the ordinary human-authored framing."""
     # NOTE: the instruction block below contains literal Jinja examples (`{% for %}`,
     # `{{ }}`) whose `%` signs would be mis-parsed as %-format conversions. So only the
     # title/body header is %-formatted; the instructions are plain concatenation.
