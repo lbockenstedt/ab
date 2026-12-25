@@ -5271,7 +5271,7 @@
                 if (v.stale) {
                     msg.textContent = '⚠ Running code is stale — on-disk code is newer than the running process. Restart needed.';
                     banner.classList.remove('hidden');
-                } else if (d.watchdog_signal) {
+                } else if (d.watchdog_signal || up.pending) {
                     msg.textContent = '⚠ Update pending — a restart is scheduled to load the new code.';
                     banner.classList.remove('hidden');
                 } else {
