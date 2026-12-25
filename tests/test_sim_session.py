@@ -410,6 +410,42 @@ def test_status_reports_missing_prereqs(tmp_path):
         m.start(OWNER, "hi")
 
 
+def test_status_yields_when_chat_pinned_to_non_copilot(mgr):
+    """A chat hard-pinned to a non-Copilot endpoint must silence sessions: the
+    session runs the Copilot CLI's default model and ignores the pin, so the
+    WebUI has to fall back to the standard chat flow that honors it."""
+    mgr._cfgd["chat_pin"] = "lm_pool||coding"
+    st = mgr.status()
+    assert not st["ready"]
+    assert any("pinned" in r and "lm_pool" in r for r in st["reasons"])
+
+
+def test_status_stays_ready_when_pin_is_copilot(mgr):
+    mgr._cfgd["chat_pin"] = "copilot||claude-sonnet-5"
+    assert mgr.status()["ready"], mgr.status()["reasons"]
+
+
+def test_status_yields_when_all_copilot_entries_disabled(mgr):
+    """Disabling every Copilot provider entry is the operator turning Copilot
+    off — sessions must not keep answering through the CLI anyway."""
+    mgr._cfgd["llm_entries"] = [
+        {"provider": "copilot", "model": "claude-sonnet-5", "enabled": False},
+        {"provider": "lm_pool", "model": "coding", "enabled": True},
+    ]
+    st = mgr.status()
+    assert not st["ready"]
+    assert any("Copilot provider entries are disabled" in r for r in st["reasons"])
+
+
+def test_status_ignores_mixed_copilot_entries(mgr):
+    """One enabled Copilot entry is enough — the session may still run."""
+    mgr._cfgd["llm_entries"] = [
+        {"provider": "copilot", "model": "claude-sonnet-5", "enabled": False},
+        {"provider": "copilot", "model": "gpt-5.5", "enabled": True},
+    ]
+    assert mgr.status()["ready"]
+
+
 def test_handle_command_shapes(mgr):
     assert ss.handle_command("SIM_SESSION_PING", {}, mgr)["ready"] is True
     r = ss.handle_command("SIM_SESSION_POLL", {"session_id": "x", "owner": OWNER}, mgr)
