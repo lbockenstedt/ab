@@ -1299,7 +1299,24 @@ async def dashboard(request: Request):
 
     # Sort PR reviews by priority: Not Approved -> Approved -> Terminal (Merged/Denied)
     # Stable two-pass sort to maintain recency within each group.
-    pr_items = list((state.get("pr_reviews") or {}).items())
+    #
+    # Records can be PARTIAL, in two ways: pr_remediate._remediate opens an empty
+    # {} placeholder when remediation starts (before any review fields exist), and
+    # records persisted before a field was added load from disk without it. The
+    # template reads them with Jinja subscript/attribute access, where a missing
+    # key falls back to the dict's own METHOD of that name — pr['items'] yields
+    # the items() bound method, which is truthy and un-iterable, crashing the whole
+    # page ('builtin_function_or_method' object is not iterable; every KPI tile
+    # links to /history, so every tile click 500'd). Fill the display-critical
+    # fields with safe defaults and skip the empty placeholders — a PR with no
+    # repo yet has nothing reviewable to show.
+    _pr_display_defaults = {"repo": "", "number": 0, "title": "", "url": "",
+                            "summary": "", "items": []}
+    pr_items = []
+    for _key, _rec in (state.get("pr_reviews") or {}).items():
+        if not isinstance(_rec, dict) or not _rec.get("repo"):
+            continue  # remediation placeholder / malformed: nothing to render yet
+        pr_items.append((_key, {**_pr_display_defaults, **_rec}))
     pr_items.sort(key=lambda x: x[1].get("reviewed_at", ""), reverse=True)
 
     def get_priority(item):
