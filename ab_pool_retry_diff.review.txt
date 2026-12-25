@@ -1,0 +1,251 @@
+diff --git a/fix_engine.py b/fix_engine.py
+index 2118ea3..66d1aa0 100644
+--- a/fix_engine.py
++++ b/fix_engine.py
+@@ -2533,29 +2533,29 @@ def _get_review_caps_for_model(model_name, candidate=None):
+     tighter caps than qwen4's ~24-28K threshold. ``model_name`` classifies cloud
+     and claude_cli reviewers directly. An LM seat's ``model`` is an alias
+     (``lm:<task>``) that never names the serving model, so when a ``candidate``
+-    is given its seat task/label are consulted too: the ``review_deep`` seat is
+-    DeepSeek-backed (see _LM_REVIEW_PASSES) and needs the tight caps even though
+-    its alias does not contain "deepseek". Keying off the alias alone handed that
+-    seat the loose qwen4 caps, the prompt overshot its ~5K-token working envelope,
+-    the reviewer stubbed, and the panel wedged in an endless local_reviewer_failed
+-    retry (lm:2203).
++    is given its ``label`` is consulted too: a DeepSeek-backed seat needs the
++    tight caps even though its alias does not contain "deepseek". (The
++    ``review_deep`` seat was DeepSeek-backed until deepseek was dropped on
++    2026-12-23; it is Qwen-backed now and takes the normal caps.) Keying off the
++    alias alone once handed a reasoning seat the loose qwen4 caps, the prompt
++    overshot its ~5K-token working envelope, the reviewer stubbed, and the panel
++    wedged in an endless local_reviewer_failed retry (lm:2203).
+ 
+     Args:
+         model_name: The model name (e.g., "deepseek-r1:70b", "qwen4:35b-a3b",
+             or an LM seat alias such as "lm:review_deep").
+-        candidate: Optional review-candidate dict whose ``lm_task``/``label``
+-            carry the serving vendor for LM seats. Absent for bare model-name
+-            callers (and the unit tests that pin the model-name behaviour).
++        candidate: Optional review-candidate dict whose ``label`` carries the
++            serving vendor for LM seats. Absent for bare model-name callers
++            (and the unit tests that pin the model-name behaviour).
+ 
+     Returns:
+         Tuple of (context_max_chars, total_max_chars) for this reviewer.
+     """
+     candidate = candidate or {}
+-    lm_task = candidate.get("lm_task") or ""
+     label = str(candidate.get("label") or "")
+-    # review_deep is the DeepSeek-backed seat; its alias never names deepseek, so
+-    # the seat task/label carry the vendor. Belt-and-braces: check both.
+-    seat_is_low_threshold = lm_task == "review_deep" or "deepseek" in label.lower()
++    # Only a DeepSeek-backed seat (by label) needs the tight reasoning caps.
++    # The review_deep seat is now Qwen-backed, so it takes the normal caps.
++    seat_is_low_threshold = "deepseek" in label.lower()
+     if _is_reasoning_model_with_low_threshold(model_name) or seat_is_low_threshold:
+         return (_REASONING_MODEL_CONTEXT_MAX_CHARS, _REASONING_MODEL_TOTAL_MAX_CHARS)
+     return (_REVIEW_CONTEXT_MAX_CHARS, _REVIEW_TOTAL_MAX_CHARS)
+@@ -3834,12 +3834,12 @@ def _select_review_panel(config, builder_n=None, builder_key=None, max_reviewers
+     return panel
+ 
+ 
+-# Local review passes ahead of the cloud ladder: Qwen first, then DeepSeek.
+-_LM_REVIEW_PASSES = (("review", "Qwen"), ("review_deep", "DeepSeek"))
++# Local review passes ahead of the cloud ladder: Qwen on both seats (zero-cost gate).
++_LM_REVIEW_PASSES = (("review", "Qwen"), ("review_deep", "Qwen"))
+ 
+ 
+ def _lm_review_filters(config):
+-    """Seats for the LM-hosted review passes the config maps, in order (Qwen, then DeepSeek)."""
++    """Seats for the LM-hosted review passes the config maps, in order (Qwen on both seats)."""
+     mapping = (config or {}).get("lm_llm_tasks")
+     if not isinstance(mapping, dict):
+         mapping = {"review": "review", "review_deep": "review_deep"}
+@@ -4786,13 +4786,11 @@ def review_fix(repo_path, issue_body, proposed_fixes, force_cloud=None, task_id=
+                 _REVIEW_PASS_FLOOR)
+             if rejected is not None:
+                 return rejected
+-            # Existing panel path: run all reviewers in parallel.
+-            if len(reviewers) <= 1:
+-                results = [_review_one(r) for r in reviewers]
+-            else:
+-                from concurrent.futures import ThreadPoolExecutor
+-                with ThreadPoolExecutor(max_workers=len(reviewers)) as ex:
+-                    results = list(ex.map(_review_one, reviewers))
++            # Existing panel path: run all reviewers serially, one at a time.
++            # Serial (not parallel) so a contended LM pool is never hit by
++            # simultaneous dispatches — parallel dispatch was a root cause of
++            # the dispatch_outcome_unknown wedges seen under load.
++            results = [_review_one(r) for r in reviewers]
+             for vote, failed in results:
+                 if vote is not None:
+                     votes.append(vote)
+@@ -8566,21 +8564,46 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
+     except llm_client.LmPoolUnavailable as e:
+         deferred = isinstance(e, llm_client.LmPoolDeferred)
+         import local_requests
+-        reconcilable = isinstance(e, llm_client.LmPoolDispatchUnknown) and bool(local_requests.pending(issue_id))
++        unknown_outcome = isinstance(e, llm_client.LmPoolDispatchUnknown)
++        reconcilable = unknown_outcome and bool(local_requests.pending(issue_id))
+         stamp = datetime.now().isoformat()
+         reason = str(e)
++        # Dead-end fix (2026-12-23): this handler used to freeze every
++        # non-deferred pool failure at awaiting_human — a status the main scan
++        # loop skips forever — so one hub blip could strand a PR (and its place
++        # in the backlog) permanently. Every case here is now retryable: a bare
++        # LmPoolUnavailable dispatched nothing, a deferred wait is a capacity
++        # hold, and a reconcilable unknown is tracked by local_requests. Only an
++        # unknown outcome with no tracked receipt risks duplicate work on
++        # re-dispatch, so it gets a bounded budget; once the budget is spent it
++        # is handed to a person exactly once (notified) rather than looping or
++        # freezing silently.
++        retry_budget = max(0, int(float(config.get("lm_dispatch_retry_max", 5) or 0)))
++        escalated = False
+ 
+         def record_local_wait(current):
+-            """Keep queued edits and release an automatic retry charge for capacity waits."""
++            """Keep queued edits, keep retry accounting exact, never freeze."""
++            nonlocal escalated
+             rec = current.get(issue_id)
+             if rec is None:
+                 return
+-            if deferred and rec.get("_auto_retry_in_flight"):
++            if not unknown_outcome and rec.get("_auto_retry_in_flight"):
++                # A capacity wait — or a failure that dispatched nothing — is
++                # not a real automatic retry, so release its charge.
+                 rec["auto_retries"] = max(0, int(rec.get("auto_retries") or 0) - 1)
+             rec.pop("_auto_retry_in_flight", None)
+             rec.pop("_processing_unfinished", None)
+-            rec.update(status="awaiting_local" if deferred or reconcilable else "awaiting_human",
+-                       reason=reason, timestamp=stamp)
++            attempts = int(rec.get("local_retry_attempts") or 0)
++            if unknown_outcome and not reconcilable:
++                attempts += 1
++                rec["local_retry_attempts"] = attempts
++            if deferred or reconcilable or not unknown_outcome or attempts <= retry_budget:
++                rec.update(status="awaiting_local", reason=reason, timestamp=stamp)
++            else:
++                escalated = True
++                rec.update(status="awaiting_human",
++                           reason=f"{reason} (after {attempts} automatic retries)",
++                           timestamp=stamp)
+             if pending_review_fix is not None:
+                 rec["pending_fix"] = pending_review_fix
+             return True
+@@ -8594,7 +8617,7 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
+         if not saved:
+             logger.warning("%s: local wait not saved because the issue record was removed", issue_id)
+             return False, "Issue record removed while processing"
+-        if isinstance(e, llm_client.LmPoolDispatchUnknown) and not reconcilable:
++        if escalated:
+             _notify_human_hold(repo_obj, issue, issue_id)
+         logger.warning("%s: %s", issue_id, e)
+         return False, str(e)
+diff --git a/tests/test_review_ladder.py b/tests/test_review_ladder.py
+index f6c2b29..f6bb268 100644
+--- a/tests/test_review_ladder.py
++++ b/tests/test_review_ladder.py
+@@ -753,7 +753,8 @@ def test_issue_capacity_wait_preserves_fix_and_resumes_review(monkeypatch):
+     fix_engine.process_single_issue("o/r", 1)
+     assert calls == ["generate"]
+     record = records["o/r:1"]
+-    assert record["status"] == "awaiting_human"
++    assert record["status"] == "awaiting_local"
++    assert record["local_retry_attempts"] == 1
+     assert record["pending_fix"]["fixes"] == {"a.py": "x"}
+ 
+     record["status"] = "awaiting_local"
+@@ -775,11 +776,11 @@ def test_issue_capacity_wait_preserves_fix_and_resumes_review(monkeypatch):
+     assert calls == ["generate", "deferred", "deferred"]
+ 
+ 
+-@pytest.mark.parametrize("error,status", [
+-    ("LmPoolDeferred", "awaiting_local"),
+-    ("LmPoolDispatchUnknown", "awaiting_human"),
++@pytest.mark.parametrize("error,status,expected_retries", [
++    ("LmPoolDeferred", "awaiting_local", 0),
++    ("LmPoolDispatchUnknown", "awaiting_local", 1),
+ ])
+-def test_issue_triage_local_signal_is_persisted_without_a_fix_attempt(monkeypatch, error, status):
++def test_issue_triage_local_signal_is_persisted_without_a_fix_attempt(monkeypatch, error, status, expected_retries):
+     import main  # noqa: F401
+     import fix_engine
+     import llm_client
+@@ -804,7 +805,7 @@ def test_issue_triage_local_signal_is_persisted_without_a_fix_attempt(monkeypatc
+     fix_engine.process_single_issue("o/r", 1)
+     record = records["o/r:1"]
+     assert record["status"] == status
+-    assert record["auto_retries"] == (0 if status == "awaiting_local" else 1)
++    assert record["auto_retries"] == expected_retries
+ 
+ 
+ def test_interrupted_issue_run_is_held_without_redispatch(monkeypatch):
+@@ -1127,9 +1128,14 @@ def test_issue_cloud_coding_requires_two_completed_stagnant_failures(monkeypatch
+ 
+ @pytest.mark.parametrize("error,status,notified", [
+     ("LmPoolDeferred", "awaiting_local", False),
+-    ("LmPoolDispatchUnknown", "awaiting_human", True),
++    ("LmPoolDispatchUnknown", "awaiting_local", False),
+ ])
+-def test_capacity_and_unknown_dispatch_never_replay(monkeypatch, error, status, notified):
++def test_capacity_and_unknown_dispatch_are_retried_not_frozen(monkeypatch, error, status, notified):
++    """A pool signal during fix generation routes the issue to a retryable
++    state instead of freezing it. Capacity waits (deferred) and unknown
++    dispatches alike now resume through the local retry lane; neither posts a
++    human-hold notification on the first signal — only an exhausted dispatch
++    retry budget escalates (see the budget-exhaustion test below)."""
+     import main  # noqa: F401  (import order: main before llm_client avoids a cycle)
+     import llm_client
+     records = {"o/r:1": {"status": "failed", "auto_retries": 0}}
+@@ -1147,6 +1153,35 @@ def test_capacity_and_unknown_dispatch_never_replay(monkeypatch, error, status,
+     assert bool(issue.posted["comments"]) is notified
+ 
+ 
++@pytest.mark.parametrize("error,status,notified", [
++    ("LmPoolDeferred", "awaiting_local", False),
++    ("LmPoolDispatchUnknown", "awaiting_human", True),
++])
++def test_dispatch_retry_budget_exhaustion_escalates_to_human(monkeypatch, error, status, notified):
++    """Once an unknown dispatch's bounded retry budget is spent the issue is
++    handed to a person exactly once (label + comment) instead of looping or
++    freezing silently. A capacity wait never spends the dispatch budget, so it
++    stays retryable even with the counter pre-loaded."""
++    import main  # noqa: F401
++    import llm_client
++    # Pre-load the record at the dispatch retry budget (lm_dispatch_retry_max
++    # defaults to 5) so the next unknown dispatch exhausts it and escalates.
++    records = {"o/r:1": {"status": "failed", "auto_retries": 0, "local_retry_attempts": 5}}
++    issue = _hold_issue()
++    calls = []
++
++    def generate(*args, **kwargs):
++        calls.append(error)
++        raise getattr(llm_client, error)("local request")
++
++    _run_issue_with_fake_pool(monkeypatch, records, issue, generate)
++    assert calls == [error]
++    record = records["o/r:1"]
++    assert record["status"] == status
++    assert bool(issue.posted["labels"]) is notified
++    assert bool(issue.posted["comments"]) is notified
++
++
+ def test_interrupted_run_hold_is_notified_after_persist(monkeypatch):
+     import main  # noqa: F401
+     import fix_engine
+@@ -1319,11 +1354,12 @@ def test_verifier_ordinary_failure_still_fails_open(monkeypatch, tmp_path):
+ 
+ @pytest.mark.parametrize("error,status", [
+     ("LmPoolDeferred", "awaiting_local"),
+-    ("LmPoolDispatchUnknown", "awaiting_human"),
++    ("LmPoolDispatchUnknown", "awaiting_local"),
+ ])
+ def test_landed_fix_precheck_signal_holds_without_fix_generation(monkeypatch, tmp_path, error, status):
+-    """A pool signal inside the landed-fix pre-check reaches the outer handler and holds the issue
+-    with no fix generation, instead of being swallowed as a skipped pre-check."""
++    """A pool signal inside the landed-fix pre-check reaches the outer handler and routes the
++    issue to a retryable local state with no fix generation, instead of being swallowed as a
++    skipped pre-check."""
+     import contextlib
+     import main  # noqa: F401
+     import fix_engine
