@@ -15,6 +15,17 @@ from config_store import CONFIG_DIR, ProcessedStoreError, _atomic_write_json
 PATH = os.path.join(CONFIG_DIR, "local_requests.json")
 _LOCK = threading.RLock()
 
+logger = logging.getLogger("AppBuilder")
+
+#: A hub restart erases in-flight request state, and "a hub restart remains
+#: unknown" (see reconcile) would otherwise defer every update check forever --
+#: the fix-journal deadlock observed 2026-12-19 (8 stale receipts, no self-update
+#: since Dec 14). A tracked receipt the hub explicitly reports as "unknown" for
+#: longer than this window cannot be running work: FILE the corner case (an issue
+#: keeps it on record) and retire the receipt instead of deferring. "running",
+#: transport failures and empty replies keep the normal fail-closed deferral.
+STALE_UNKNOWN_GRACE_S = 48 * 3600
+
 
 def inconclusive(result):
     """Return True when a reply proves only that a wait ended, not that inference finished.
@@ -314,25 +325,83 @@ def status(scope):
     return reconcile(scope, _get_hub_agent_client())
 
 
+def _is_tracked_fix_row(row):
+    """True for fix/PR-fix receipts the update gate must not update over."""
+    if not isinstance(row, dict) or "result" in row:
+        return False
+    scope = row.get("scope", "")
+    return bool(re.fullmatch(r"[^:/]+/[^:]+:\d+", scope)
+                or re.fullmatch(r"pr-fix:[^:]+#[0-9]+", scope))
+
+
+def _retire_stale_unknown(client):
+    """File-and-retire tracked receipts the hub no longer knows past the grace window.
+
+    Only an explicit "unknown" request_state qualifies: a dead hub raises and a
+    running request answers "running", and both keep the normal fail-closed
+    deferral. The filing is best-effort -- a GitHub outage is logged, never
+    allowed to recreate the deadlock. Returns the retired rows' descriptions.
+    """
+    retired = []
+    with _LOCK:
+        rows = _read()
+    for key, row in rows.items():
+        if not _is_tracked_fix_row(row):
+            continue
+        try:
+            epoch = int(row["request_id"].split("-", 1)[0])
+        except (ValueError, IndexError):
+            continue
+        if time.time() - epoch <= STALE_UNKNOWN_GRACE_S:
+            continue
+        try:
+            reply = _status(client, row)
+        except Exception:  # noqa: BLE001 - transport failure is not evidence
+            continue
+        state = reply.get("request_state") if isinstance(reply, dict) else None
+        if state != "unknown":
+            continue
+        detail = (f"stale receipt retired: scope={row['scope']} task={row['task']} "
+                  f"request_id={row['request_id']}")
+        try:
+            from log_scan import file_escalated_issue
+            ok, filed = file_escalated_issue(
+                "hub", detail,
+                "The hub erased this in-flight request (restart or expiry); the receipt "
+                "exceeded the stale-unknown grace window and was retired so update "
+                "checks stop deferring.", "escalate")
+            logger.warning("%s -- filing %s", detail, "succeeded" if ok else filed)
+        except Exception as exc:  # noqa: BLE001 - never deadlock over a filing outage
+            logger.error("%s -- filing FAILED (%s); retired anyway", detail, exc)
+        _change(lambda current: current.pop(key, None))
+        retired.append(detail)
+    return retired
+
+
 def unresolved_fix_status():
     """Check at most one unresolved fix receipt; unknown or unreadable fails closed.
 
     Called while fix admissions are reserved, so no fix can create a receipt
     between this snapshot and the update. Ordinary PR-review receipts are not
     fixes. Cache a confirmed result, as reconcile does, for the next check.
+    Hub-unknown receipts older than STALE_UNKNOWN_GRACE_S are filed and retired
+    first (corner-case rule), so a hub restart cannot defer updates forever.
     """
     with _LOCK:
         rows = _read()
-    unresolved = [(key, row) for key, row in rows.items()
-                  if "result" not in row and (
-                      re.fullmatch(r"[^:/]+/[^:]+:\d+", row["scope"])
-                      or re.fullmatch(r"pr-fix:[^:]+#[0-9]+", row["scope"]))]
+    unresolved = [(key, row) for key, row in rows.items() if _is_tracked_fix_row(row)]
     if not unresolved:
         return "clear"
     from workers import _get_hub_agent_client
     client = _get_hub_agent_client()
     if client is None:
         return "unavailable"
+    if _retire_stale_unknown(client):
+        with _LOCK:
+            rows = _read()
+        unresolved = [(key, row) for key, row in rows.items() if _is_tracked_fix_row(row)]
+        if not unresolved:
+            return "clear"
     key, row = unresolved[0]
     try:
         reply = _status(client, row)
