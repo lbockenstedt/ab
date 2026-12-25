@@ -1,11 +1,12 @@
 # AppBuilder Autonomous Fix Pipeline — Status & Resume Runbook
 
 > **Purpose:** Durable handoff so the AB autonomous issue-fixing effort can resume after
-> this monitoring loop stops or the session is lost. Snapshot taken **2026-12-23 ~05:30
-> local (Central) / 11:30 UTC**. Last verified good state: `ab.service` `active`, zero
-> errors across all monitor ticks since 2026-12-22 23:03 local, classifier status
-> PROGRESS, monitor dispatch verified end-to-end after the .103 model rotation;
-> stale-issue reaper PR #1027 open awaiting merge-gate authorization.
+> this monitoring loop stops or the session is lost. Snapshot taken **2026-12-25 ~09:45
+> local (Central) / 15:45 UTC**. Last verified good state: `ab.service` `active` at
+> HEAD `f6c4de1`, pool outcomes all success, active fix work on netbox:357, monitor
+> daemon ticking PROGRESS; **merge-sweep anomaly root-caused (no code fault — the
+> close sweep runs at RepoScan-cycle end and cycles are 14–41 h / restart-killed)**;
+> 10 fix PRs await the human merge gate.
 
 ---
 
@@ -24,58 +25,77 @@ Supporting goals already met:
 
 ---
 
-## 2. Current status (snapshot 2026-12-23 ~05:30 local)
+## 2. Current status (snapshot 2026-12-25 ~09:45 local / 15:45 UTC)
 
 ### System health
-- **ab.service (LM-AB):** `active`; every monitor tick since 2026-12-22 23:03 local
-  reports `errors=0` and classifier status `PROGRESS` (nvidia
-  `nemotron-3.5-super-vl-120b-a12b`): service healthy, pool tasks succeeding,
-  fix PRs open.
-- **Monitor daemon (this Mac):** running from branch `fix/monitor-resilient-remote-model`
-  (**PR #1026** open), ~31-minute ticks; probe → classify → auto-remediate. Dispatch
-  verified end-to-end twice on 2026-12-23 (manual `--once` tick and the daemon's own
-  04:45:30 local tick).
-- **Backlog stagnation** (`BACKLOG_NOT_CLOSING`, stagnant_ticks ≥ 20) root-caused,
-  two parts:
-  1. **15 open AB PRs** (14 AI-fix + #1026) all have green CI (`ab/review`,
-     `checks/rules`, `test`) but no review decisions — held at the **human merge
-     gate** by design (`pr_review` skips AB's own PRs; `feature_automerge_enabled`
-     off). Not a pipeline fault.
-  2. **Stale tail no sweep drains:** issues handed to a human that nobody acted on,
-     and issues whose fix PR was closed unmerged, never close through any sweep →
-     open count flat → stagnation alarm never clears. **PR #1027** adds the reaper
-     that drains this tail (independent review: two rounds, both APPROVE; awaiting
-     merge-gate authorization).
+- **ab.service (LM-AB):** `active`; VM mirror HEAD `f6c4de1` (main; includes the
+  merged-PR close starvation fix). Active fix work in progress: netbox:357 (Fix
+  Attempt 2 → Reviewer Panel at 15:40 UTC), netbox:358/359 completed; pool outcomes
+  all `success` (coding/review/review_deep/scout/summary).
+- **Monitor daemon (this Mac):** alive since Dec 23 09:31 (PID 14783,
+  `scripts/ab_pipeline_monitor.py --interval 1800`), ~31-minute ticks; latest tick
+  2026-12-25 09:11 local = PROGRESS. State: `/tmp/ab_monitor/` (state.json,
+  latest.md, monitor.log).
+- **Service restarted 4× on Dec 25** (04:43:37, 14:00:42, 14:01:21, 14:03:10 UTC —
+  all clean `Deactivated successfully` stops; a `/setup-admin` flow ran ~14:03 from
+  136.32.253.34). Cause unconfirmed. Each restart kills the in-flight RepoScan
+  cycle, which is what delays the close sweep (below).
 
-### .103 model rotation (2026-12-22) and the monitor fix
-- `qwen4:35b-a3b` and `qwen3.6:35b-a3b-coding` are **gone** from
-  `http://172.16.1.103:11434`. Current models include: `qwen3.8-27b-64k:latest`,
-  `qwen3.8:27b-mlx`, `gemma4:12b`, `qwen3.8-27b-64k`, `muse-glimmer:30b-mlx`,
-  `mimo-v2.6:9b-nvfp4`, `qwen3.8:27b-dflash2-nvfp4`, `gemma4-12b-64k:latest`.
-- The monitor's dispatch loop (PR #1026) now tries the current coding-capable models
-  in priority order and skips "not found"/cooldown failures, falling through to the
-  next.
-- **Stale default remains:** `providers.json` still names `qwen4:35b-a3b` as the
-  ollama-remote default *agent* model — an agentic `claude -p` worker dispatched there
-  runs partially then dies with api_error 404 (observed: job `db6b26ea5a59`, 31 turns).
-  Fixing means editing `providers.json` (a secrets file) — **requires explicit user
-  approval**.
+### Merge-sweep diagnosis (CLOSED 2026-12-25 — root cause found, no code fault)
+The "merged-PR issues never close" anomaly (netbox:350/354, ab:1016) is explained:
+- `close_merged_ai_fixes` (workers.py:1573, called at :1996) runs **only at the end
+  of a full RepoScan cycle**, after the per-repo loop. Scan cycles take **14–41 h**
+  (completions: Dec 19 04:18, Dec 19 17:59, Dec 21 10:34, Dec 22 23:21, Dec 23
+  23:04 UTC).
+- The last completed cycle was **Dec 23 23:04 UTC — before the fix PRs merged**
+  (netbox#360/#355 at Dec 24 13:09, ab#1035 at Dec 24 14:17). The sweep checked the
+  records then (`fix_close_checked_at` stamped) and correctly skipped them as
+  unmerged. No cycle has completed since — the Dec 25 restarts killed the in-flight
+  scans.
+- The gate itself is sound: `close_ai_fix_on_dev_merge` is NOT SET in
+  `/etc/ab/config.json` → defaults True, and all three PRs have base=dev → the
+  `branch_config and pr.base.ref == "dev"` path passes. The previously suspected
+  `_pr_on_deployed_branch` compare semantics (:1490-1497) are **not** the blocker —
+  the dev-merge path is independent of it.
+- The pr_based-first candidate sort (starvation fix, "netbox:350/354, ab:1016 sat at
+  idx 53-56 of 57") is deployed (verified in VM `/opt/ab/workers.py`).
+- **Expected outcome:** when the current cycle (started 14:09 UTC) completes, the
+  sweep closes netbox:350 + netbox:354, reconciles ab:1016 (issue was closed
+  Dec 24 23:31 UTC *without* a sweep comment — not by the sweep; record still
+  pr_opened), and leaves nw:426 waiting (PR nw#430 unmerged — correct).
+- **Probe gotcha:** the authoritative record store is **`/etc/ab/processed_issues.json`**
+  (703 records). `/opt/ab/processed_issues.json` (72 records) is the legacy cwd
+  fallback and contains none of these records — probing the wrong file shows a
+  healthy-looking empty store.
 
-### Pending user decisions (as of this snapshot)
-1. **Merge gate:** 14 green AI-fix PRs (#975, #974, #929, #925, #921, #905, #904,
-   #892, #891, #881, #874, #858, #856, #854) + #1026 (monitor fix) + #1027
-   (stale-issue reaper). *#854 was flagged "needs rework" in the historical snapshot
-   below — re-verify before merging.*
-2. **providers.json** stale ollama-remote default agent model (above).
-3. **claude seat:** non-interactive `claude -p` fails with "Not logged in · Please run
-   /login" (job `5052e0b624d4`) — the seat is unavailable for delegated review until
-   re-authenticated.
+### New observation: pr_url=None records never close
+6 records have status `pr_opened`/`fixed` with `pr_url=None` (nw:394, nw:412,
+nw:415, nw:423, nw:427, ab:1050). They match neither sweep branch (pr_based
+requires a pr_url; zombie requires status `resolved`) → they never close via any
+sweep and contribute to BACKLOG_NOT_CLOSING. Needs a human/code decision — do not
+retry-fix blindly.
+
+### Delivery blocker (unchanged)
+10 open AB fix PRs at the human merge gate (#1027, #1026, #974, #929, #925, #892,
+#891, #874, #856, #854) — the close chain cannot drain until these merge.
+
+### Pending user decisions
+1. **Merge gate:** the 10 PRs above (*#854 was flagged "needs rework" historically —
+   re-verify before merging*).
+2. **providers.json** stale ollama-remote default agent model — editing it requires
+   explicit user approval (secrets file).
+3. **pr_url=None records** (above) — how should they be handled?
+4. **Dec 25 restarts** — confirm whether the 04:43 / 14:00-14:03 stops + setup-admin
+   flow were intentional maintenance; repeated mid-cycle restarts delay every close.
 
 ### Pre-existing environmental test failures (unrelated to any current change)
 - `tests/test_self_undefined_names.py::test_ruff_is_actually_available` — ruff binary
   absent from the system-python env; fails identically on clean `origin/dev`.
 - `tests/test_script_selftests.py::test_script_selftest[test_backmerge_covers_promotions.py]`
   — fails identically on clean `origin/dev`.
+- VM smoke tests: netbox `allocate_ip failed: name 're' is not defined`
+  (NetboxEngine:netbox_ipam.py:723) and nw `test_password_reset` failures — the
+  pipeline is actively working netbox:357 on the former.
 
 ---
 
@@ -271,27 +291,35 @@ suggestion never converted into a passing diff.
 
 ---
 
-## 6. Watch-items & tripwires (as of 2026-12-23 snapshot)
+## 6. Watch-items & tripwires (as of 2026-12-25 snapshot)
 
+- **Close-sweep verification:** when the current RepoScan cycle (started 2026-12-25
+  14:09 UTC) completes, confirm the sweep closed netbox:350 + netbox:354 (expect log
+  line `Closed or reconciled N AI Fix issue(s)` and issue-close comments). If the
+  cycle completes and they are STILL open, the gate analysis above is wrong — re-open
+  the diagnosis from `/etc/ab/processed_issues.json` records (read THAT file, not
+  `/opt/ab/`).
+- **Restart sensitivity:** any ab.service restart kills the in-flight scan and
+  delays every close by a full cycle (14–41 h). Before restarting the service, note
+  the running cycle's start time; avoid restarts during an active fix burst unless
+  required.
 - **Monitor daemon dispatches** must keep succeeding on the current .103 model set.
   Tripwire: `submit_failed: no coding model available on ollama-remote` in monitor.log /
   state.json → .103 models rotated again; update `OLLAMA_REMOTE_CODING_MODELS` in
   `scripts/ab_pipeline_monitor.py`. Cooldown/missing-model fallthrough is already
   handled (tries each model in priority order, skips failures).
-- **Remediation job `74c3c2899e4f`** (dispatched 2026-12-23 04:45:30 local on
-  `qwen3.8-27b-64k:latest`): when done, inspect the diff (`ask-local diff 74c3c2899e4f`)
-  and decide keep/discard — it may overlap the reaper work (PR #1027).
 - **PR #1027** (stale-issue reaper): awaiting merge-gate authorization. Once merged,
   `BACKLOG_NOT_CLOSING` should clear within a few ticks as the stale tail drains
   (cap: 10 issues/cycle, 30-day grace, longest-idle first).
-- **claude seat credentials:** non-interactive `claude -p` → "Not logged in". Until
-  re-auth, delegated review uses nvidia (verified: two APPROVEs on 2026-12-23) or the
-  LM pool (`task:review_deep` timed out once and is in cooldown — per escalate-on-fail,
-  do not retry the same prompt on the same model; route elsewhere or wait out cooldown).
+- **pr_url=None records** (nw:394/412/415/423/427, ab:1050) — never close via any
+  sweep; see §2. Needs a decision, not a retry.
 - **lm:2509** — exhausted dead-end; see §5. Not retrying.
 - **#854** — needs rework (reviewer concerns in the PR thread) before it can merge.
-- **#2307 / #2291 / #2448 / #1910** hub-timeout recurrences — correctly deduped/suppressed.
-  Root cause (hub request timeouts) is still live in the fleet but tracking is clean.
+- **netbox:357** — Fix Attempt 2 in Reviewer Panel as of 15:40 UTC; watch for the
+  panel verdict and whether the `name 're' is not defined` smoke-test failure clears.
+- **GPU lock:** `/tmp/gpu.lock` was found stale (dead PID) on resume and removed
+  2026-12-25; the tooling lock is `/tmp/agy_ollama_gpu.lock`. Honor whichever the
+  active session enforces; release immediately when done.
 - **cs:319** — resolved 2026-12-15 (review→verdict→retry loop proven end-to-end); see
   historical snapshot §2h.
 
