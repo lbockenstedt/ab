@@ -36,6 +36,7 @@
   ],
   "auto_branch_prefixes": [
     "ai-fix-issue-",
-    "ai-feature-issue-"
+    "ai-feature-issue-",
+    "ab-submission/"
   ]
 }

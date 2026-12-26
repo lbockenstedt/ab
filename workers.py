@@ -1767,6 +1767,194 @@ def close_merged_ai_fixes(gh_current, config, limit=SHIPPED_CHECK_PER_CYCLE, sha
     return sorted(closed_issues)
 
 
+# --- Stale-issue reaper ------------------------------------------------------
+# The monitor that watches the backlog (scripts/ab_pipeline_monitor.py) only
+# resets its stagnant counter when the OPEN-issue count drops or a PR merges.
+# Two classes of issue therefore never close through ANY existing sweep, so the
+# count the monitor tracks stops dropping and it fires "BACKLOG_NOT_CLOSING"
+# forever even while AppBuilder is otherwise healthy and approving panels:
+#   * an issue AppBuilder could not fix and handed to a human (needs_human_at
+#     set, status failed/non-actionable/awaiting_human) that nobody acted on and
+#     which has stopped recurring;
+#   * an issue whose fix PR was CLOSED UNMERGED (superseded/duplicate/CI-gated)
+#     and whose record still points at that dead PR with no live fix in flight.
+# Both are stale, and a real recurrence re-opens the issue through the normal
+# recurrence path (main.py: "Searching recently-closed issues lets us REOPEN the
+# original instead"), so dismissing a stale one is reversible. This sweep closes
+# exactly that idle, unactionable, no-open-PR tail — a comment, the ab-closed
+# label and a "resolved/stale_reap" record — so the count actually drains. It is
+# gated (stale_issue_reap_enabled), age-gated (stale_issue_reap_hours, 30d
+# default), capped (STALE_REAP_PER_CYCLE), best-effort, and it never touches an
+# issue that still has an open PR or a fresh recurrence.
+STALE_REAP_PER_CYCLE = 10
+_STALE_REAP_HOURS = 720          # 30 days default grace window
+
+
+def _stale_record_age(rec, now):
+    """Idle seconds since a record's most recent activity (escalation,
+    recurrence or run), or None when it has no usable timestamp. The reap gate
+    is the window since the LATEST of these, so a fresh recurrence or a recent
+    escalation never ages out. Timezone-aware stamps are normalised to naive so
+    the subtraction can never raise."""
+    latest = None
+    for key in ("needs_human_at", "last_recurrence_at", "timestamp"):
+        raw = rec.get(key)
+        if raw in (None, ""):
+            continue
+        try:
+            at = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        except (ValueError, TypeError):
+            continue
+        if at.tzinfo is not None:
+            at = at.replace(tzinfo=None)
+        if latest is None or at > latest:
+            latest = at
+    if latest is None:
+        return None
+    now_naive = now.replace(tzinfo=None) if now.tzinfo is not None else now
+    return (now_naive - latest).total_seconds()
+
+
+def _pr_from_record(repo, rec, gh_current):
+    """Best-effort fetch of the PR a record's pr_url points at, or None."""
+    m = _PR_URL_RE.search(str(rec.get("pr_url") or ""))
+    if not m:
+        return None
+    pr_repo_name, pr_num = m.groups()
+    pr_repo = repo if pr_repo_name == repo.full_name else gh_current.get_repo(pr_repo_name)
+    return pr_repo.get_pull(int(pr_num))
+
+
+def _stale_reap_comment(rec, kind, grace_hours):
+    """The closing comment: says why and that a recurrence re-opens the issue."""
+    days = int(grace_hours // 24)
+    if kind == "stale_pr":
+        pr_url = rec.get("pr_url") or "(no PR url recorded)"
+        return ("🤖 **AppBuilder — stale reap**\n\n"
+                f"The fix PR {pr_url} was closed without merging and this issue has had no "
+                f"live fix in flight for {days}+ day(s), so it is closed as stale. If the "
+                f"fault recurs it re-opens through the normal recurrence check.")
+    return ("🤖 **AppBuilder — stale reap**\n\n"
+            f"This issue needed a human and has had no further recurrence for {days}+ day(s) "
+            f"with no one acting, so it is closed as stale. It re-opens automatically if the "
+            f"error recurs.")
+
+
+def reap_stale_issues(gh_current, config, limit=STALE_REAP_PER_CYCLE, shared=None, now=None):
+    """Close the idle, unactionable, no-open-PR tail that no other sweep drains.
+
+    Two candidate classes:
+      (a) Records AppBuilder handed to a human and left — status
+          failed/non-actionable/awaiting_human with needs_human_at set — whose
+          most-recent activity is older than the grace window, so nobody acted
+          and the issue stopped recurring.
+      (b) Records still pointing at a fix PR that was CLOSED UNMERGED (a
+          superseded/duplicate/CI-gated PR) with no live PR in flight.
+    Both are stale: a real recurrence re-opens the issue through the normal
+    recurrence path, so dismissing a stale one is reversible. Each close posts a
+    comment, applies the ab-closed label and marks the record resolved with
+    resolution "stale_reap". Gated by stale_issue_reap_enabled, age-gated by
+    stale_issue_reap_hours, bounded by ``limit`` per cycle, best-effort (one bad
+    record must not stop the sweep), and it never touches an issue that still has
+    an open PR or a fresh recurrence. Returns the sorted issue ids it closed."""
+    if not config.get("stale_issue_reap_enabled", True):
+        return []
+    grace_hours = float(config.get("stale_issue_reap_hours", _STALE_REAP_HOURS) or 0)
+    if grace_hours <= 0:
+        return []
+    grace = grace_hours * 3600.0
+    now_dt = now or datetime.now()
+
+    processed = load_processed()
+    candidates = []
+    for issue_id, rec in processed.items():
+        if rec.get("issue_closed_at"):
+            continue
+        status = rec.get("status")
+        if status in ("failed", "non-actionable", "awaiting_human"):
+            # Only what AppBuilder already handed to a human (escalated, retry
+            # budget spent). A still-retrying failure or a freshly held issue is
+            # left for its own retry/requeue lane.
+            if not rec.get("needs_human_at"):
+                continue
+            candidates.append((issue_id, rec, "needs_human"))
+        elif status in ("pr_opened", "pending_verification"):
+            if not rec.get("pr_url"):
+                continue
+            candidates.append((issue_id, rec, "stale_pr"))
+
+    # Longest-idle first, so the most-abandoned issues drain first when the
+    # per-cycle cap truncates. Negated age sorts oldest-first; records with no
+    # usable timestamp sort last (inf) so the cap's slots go to records that
+    # can actually age out (those fail the grace check anyway).
+    def _idle(rec):
+        age = _stale_record_age(rec, now_dt)
+        return -age if age is not None else float("inf")
+    candidates.sort(key=lambda c: _idle(c[1]))
+
+    closed_issues = []
+    checked_ids = []
+    for issue_id, rec, kind in candidates[:limit]:
+        checked_ids.append(issue_id)
+        # Idle past the grace window, measured from the record's most recent
+        # activity — a fresh recurrence or a recent escalation never ages out.
+        age = _stale_record_age(rec, now_dt)
+        if age is None or age < grace:
+            continue
+        try:
+            repo_name, _, number = issue_id.rpartition(":")
+            repo = gh_current.get_repo(repo_name)
+            issue = repo.get_issue(int(number))
+            # A live PR means a fix is in flight: leave it for real. The GitHub
+            # REST API has no "pull requests for this issue" endpoint (linked
+            # PRs are GraphQL-only) and PyGithub's Issue has no get_pulls();
+            # an earlier draft of this sweep called issue.get_pulls(), whose
+            # AttributeError was swallowed by the fail-closed guard and made
+            # the entire sweep a silent no-op. Instead check the PR the record
+            # itself names: open or merged -> a live/landed fix owns this
+            # issue, skip; no readable PR -> we cannot prove the absence of a
+            # live fix, so fail closed and skip. Only a CLOSED-UNMERGED PR is
+            # "stuck" (a merged PR is owned by close_merged_ai_fixes).
+            pr = _pr_from_record(repo, rec, gh_current)
+            if pr is None or pr.state == "open" or pr.merged:
+                continue
+            if issue.state != "open":
+                continue
+            main._apply_closed_label(repo, issue, issue_id)
+            issue.create_comment(_stale_reap_comment(rec, kind, grace_hours))
+            issue.edit(state="closed")
+            closed_issues.append(issue_id)
+        except Exception as e:  # noqa: BLE001 - one bad record must not stop the sweep
+            logger.debug(f"Stale-issue reap skipped {issue_id}: {e}")
+
+    if not checked_ids:
+        return []
+
+    now_iso = now_dt.isoformat()
+
+    def apply_closed(current):
+        """Record the check/reap stamps and mark reaped issues resolved."""
+        changed, applied = [], {}
+        for issue_id in checked_ids:
+            rec = current.get(issue_id)
+            if not rec:
+                continue
+            rec["stale_reap_checked_at"] = now_iso
+            if issue_id in closed_issues:
+                rec.update(status="resolved", resolution="stale_reap",
+                           issue_closed_at=now_iso, stale_reaped_at=now_iso)
+                changed.append(issue_id)
+            applied[issue_id] = dict(rec)
+        return changed, applied
+
+    changed, applied = update_processed(apply_closed)
+    if shared is not None:
+        shared.update(applied)
+    if changed:
+        logger.info(f"Reaped {len(changed)} stale issue(s): {', '.join(changed)}")
+    return sorted(closed_issues)
+
+
 def _can_attempt_local_issue(config):
     """Local hub tasks are independent of the cloud-provider cooldown gate."""
     from llm_client import DEFAULT_LM_TASKS, lm_pool_only
@@ -1996,6 +2184,10 @@ def scan_repo_issues(gh_current, config, processed):
             close_merged_ai_fixes(gh_current, config, shared=processed)
         except Exception as e:  # noqa: BLE001
             logger.warning(f"AI Fix close sweep failed: {e}")
+        try:
+            reap_stale_issues(gh_current, config, shared=processed)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"Stale-issue reap sweep failed: {e}")
     except Exception as e:
         logger.exception(f"scan_repo_issues failed: {e}")
     # Always mark the scan task as finished.

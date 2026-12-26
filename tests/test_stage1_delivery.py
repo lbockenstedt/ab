@@ -430,5 +430,208 @@ class TestFailedRetryDecisionTransient:
         assert result == "needs_human"
 
 
+class TestReapStaleIssues:
+    """Tests for reap_stale_issues — the stale-tail sweep that drains issues
+    no other sweep closes (handed-to-human-and-ignored, or fix PR closed
+    unmerged). The sweep must fail closed: an unreadable/absent recorded PR
+    means "cannot prove no live fix", so the issue is left alone."""
+
+    NOW = datetime(2026, 12, 23, 12, 0, 0)
+
+    def _reap(self, processed, config=None, pr=None, issue_state="open"):
+        from workers import reap_stale_issues
+
+        repo = mock.MagicMock()
+        repo.full_name = "lbockenstedt/ab"
+        issue = mock.MagicMock()
+        issue.state = issue_state
+        issue.number = 456
+        repo.get_issue.return_value = issue
+        if pr is not None:
+            repo.get_pull.return_value = pr
+        gh_current = mock.MagicMock()
+        gh_current.get_repo.return_value = repo
+        cfg = config if config is not None else {}
+        with mock.patch("workers.load_processed", return_value=processed), \
+                mock.patch("workers.update_processed", side_effect=lambda fn: fn(processed)), \
+                mock.patch("workers.main._apply_closed_label", create=True):
+            result = reap_stale_issues(gh_current, cfg, shared=None, now=self.NOW)
+        return result, issue
+
+    def test_reap_needs_human_stale_closes(self):
+        """Handed-to-human 45d ago, recorded PR closed unmerged, issue open: reaped."""
+        old = (self.NOW - timedelta(days=45)).isoformat()
+        processed = {"lbockenstedt/ab:456": {
+            "status": "failed",
+            "needs_human_at": old,
+            "pr_url": "https://github.com/lbockenstedt/ab/pull/974",
+        }}
+        pr = mock.MagicMock(state="closed", merged=False)
+        result, issue = self._reap(processed, pr=pr)
+        assert "lbockenstedt/ab:456" in result
+        issue.create_comment.assert_called_once()
+        issue.edit.assert_called_once_with(state="closed")
+        rec = processed["lbockenstedt/ab:456"]
+        assert rec["status"] == "resolved" and rec["resolution"] == "stale_reap"
+        assert rec.get("issue_closed_at") and rec.get("stale_reaped_at")
+
+    def test_reap_stale_pr_class_closes(self):
+        """pr_opened record whose PR died closed-unmerged 40d ago: reaped."""
+        old = (self.NOW - timedelta(days=40)).isoformat()
+        processed = {"lbockenstedt/ab:456": {
+            "status": "pr_opened",
+            "pr_url": "https://github.com/lbockenstedt/ab/pull/974",
+            "timestamp": old,
+        }}
+        pr = mock.MagicMock(state="closed", merged=False)
+        result, issue = self._reap(processed, pr=pr)
+        assert "lbockenstedt/ab:456" in result
+        issue.edit.assert_called_once_with(state="closed")
+
+    def test_reap_skips_open_pr(self):
+        """A live (open) PR means a fix is in flight: never reaped."""
+        old = (self.NOW - timedelta(days=45)).isoformat()
+        processed = {"lbockenstedt/ab:456": {
+            "status": "failed",
+            "needs_human_at": old,
+            "pr_url": "https://github.com/lbockenstedt/ab/pull/974",
+        }}
+        pr = mock.MagicMock(state="open", merged=False)
+        result, issue = self._reap(processed, pr=pr)
+        assert result == []
+        issue.edit.assert_not_called()
+
+    def test_reap_skips_merged_pr(self):
+        """A merged PR is owned by close_merged_ai_fixes: never reaped."""
+        old = (self.NOW - timedelta(days=45)).isoformat()
+        processed = {"lbockenstedt/ab:456": {
+            "status": "failed",
+            "needs_human_at": old,
+            "pr_url": "https://github.com/lbockenstedt/ab/pull/974",
+        }}
+        pr = mock.MagicMock(state="closed", merged=True)
+        result, issue = self._reap(processed, pr=pr)
+        assert result == []
+        issue.edit.assert_not_called()
+
+    def test_reap_skips_fresh_record(self):
+        """Inside the grace window (2d old vs 30d default): never reaped."""
+        fresh = (self.NOW - timedelta(days=2)).isoformat()
+        processed = {"lbockenstedt/ab:456": {
+            "status": "failed",
+            "needs_human_at": fresh,
+            "pr_url": "https://github.com/lbockenstedt/ab/pull/974",
+        }}
+        pr = mock.MagicMock(state="closed", merged=False)
+        result, issue = self._reap(processed, pr=pr)
+        assert result == []
+        issue.edit.assert_not_called()
+
+    def test_reap_skips_record_without_pr(self):
+        """No recorded PR: cannot prove the absence of a live fix. Fail closed."""
+        old = (self.NOW - timedelta(days=45)).isoformat()
+        processed = {"lbockenstedt/ab:456": {
+            "status": "failed",
+            "needs_human_at": old,
+        }}
+        result, issue = self._reap(processed, pr=None)
+        assert result == []
+        issue.edit.assert_not_called()
+
+    def test_reap_skips_already_closed_issue(self):
+        """Issue already closed on GitHub: left alone."""
+        old = (self.NOW - timedelta(days=45)).isoformat()
+        processed = {"lbockenstedt/ab:456": {
+            "status": "failed",
+            "needs_human_at": old,
+            "pr_url": "https://github.com/lbockenstedt/ab/pull/974",
+        }}
+        pr = mock.MagicMock(state="closed", merged=False)
+        result, issue = self._reap(processed, pr=pr, issue_state="closed")
+        assert result == []
+        issue.edit.assert_not_called()
+
+    def test_reap_disabled_by_config(self):
+        """stale_issue_reap_enabled=False disables the whole sweep."""
+        old = (self.NOW - timedelta(days=45)).isoformat()
+        processed = {"lbockenstedt/ab:456": {
+            "status": "failed",
+            "needs_human_at": old,
+            "pr_url": "https://github.com/lbockenstedt/ab/pull/974",
+        }}
+        pr = mock.MagicMock(state="closed", merged=False)
+        result, issue = self._reap(processed, config={"stale_issue_reap_enabled": False}, pr=pr)
+        assert result == []
+        issue.edit.assert_not_called()
+
+    def test_reap_caps_at_limit_oldest_first(self):
+        """More candidates than the per-cycle cap: the most-abandoned drain
+        first, and the cap never reaps more than ``limit`` issues."""
+        from workers import STALE_REAP_PER_CYCLE, reap_stale_issues
+
+        processed = {}
+        issues = {}
+        for i in range(12):
+            # 40..51 days idle: issue 511 is the most abandoned, 500 the newest.
+            iid = f"lbockenstedt/ab:{500 + i}"
+            processed[iid] = {
+                "status": "failed",
+                "needs_human_at": (self.NOW - timedelta(days=40 + i)).isoformat(),
+                "pr_url": f"https://github.com/lbockenstedt/ab/pull/{900 + i}",
+            }
+            issue = mock.MagicMock()
+            issue.state = "open"
+            issues[500 + i] = issue
+        repo = mock.MagicMock()
+        repo.full_name = "lbockenstedt/ab"
+        repo.get_issue.side_effect = lambda n: issues[n]
+        repo.get_pull.return_value = mock.MagicMock(state="closed", merged=False)
+        gh_current = mock.MagicMock()
+        gh_current.get_repo.return_value = repo
+        with mock.patch("workers.load_processed", return_value=processed), \
+                mock.patch("workers.update_processed", side_effect=lambda fn: fn(processed)), \
+                mock.patch("workers.main._apply_closed_label", create=True):
+            result = reap_stale_issues(gh_current, {}, shared=None, now=self.NOW)
+        assert len(result) == STALE_REAP_PER_CYCLE
+        # The 10 oldest (51..42 days idle) drain; the 2 newest are left open.
+        assert "lbockenstedt/ab:511" in result
+        assert "lbockenstedt/ab:502" in result
+        assert "lbockenstedt/ab:501" not in result
+        assert "lbockenstedt/ab:500" not in result
+        issues[500].edit.assert_not_called()
+        issues[511].edit.assert_called_once_with(state="closed")
+
+    def test_reap_cross_repo_pr_url(self):
+        """pr_url naming a different repo: the PR is fetched from THAT repo
+        (gh_current.get_repo), and a closed-unmerged PR there still marks the
+        issue stuck for reap."""
+        from workers import reap_stale_issues
+
+        old = (self.NOW - timedelta(days=45)).isoformat()
+        processed = {"lbockenstedt/ab:456": {
+            "status": "failed",
+            "needs_human_at": old,
+            "pr_url": "https://github.com/lbockenstedt/other/pull/99",
+        }}
+        issue = mock.MagicMock()
+        issue.state = "open"
+        ab_repo = mock.MagicMock()
+        ab_repo.full_name = "lbockenstedt/ab"
+        ab_repo.get_issue.return_value = issue
+        other_repo = mock.MagicMock()
+        other_repo.get_pull.return_value = mock.MagicMock(state="closed", merged=False)
+        gh_current = mock.MagicMock()
+        gh_current.get_repo.side_effect = lambda name: {
+            "lbockenstedt/ab": ab_repo, "lbockenstedt/other": other_repo,
+        }[name]
+        with mock.patch("workers.load_processed", return_value=processed), \
+                mock.patch("workers.update_processed", side_effect=lambda fn: fn(processed)), \
+                mock.patch("workers.main._apply_closed_label", create=True):
+            result = reap_stale_issues(gh_current, {}, shared=None, now=self.NOW)
+        assert result == ["lbockenstedt/ab:456"]
+        other_repo.get_pull.assert_called_once_with(99)
+        issue.edit.assert_called_once_with(state="closed")
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

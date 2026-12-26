@@ -166,6 +166,7 @@ def test_defaults_cover_the_promotion_flow():
         assert b in DEFAULT_PROTECTED
     assert "bug/" in DEFAULT_AUTO_PREFIXES
     assert "ai-feature/" in DEFAULT_AUTO_PREFIXES
+    assert "ab-submission/" in DEFAULT_AUTO_PREFIXES
     assert "feature/" not in DEFAULT_AUTO_PREFIXES, \
         "feature/ is the human convention; it must never become auto-deletable"
 

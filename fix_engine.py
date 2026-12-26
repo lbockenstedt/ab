@@ -1478,6 +1478,7 @@ def run_sandboxed_command(command, cwd, network=True, timeout=SANDBOX_TEST_TIMEO
     if "package.json" in files: image = "node:18-slim"
     elif "requirements.txt" in files or "pyproject.toml" in files: image = "python:3.9-slim"
     elif "go.mod" in files: image = "golang:1.21-slim"
+    elif "Cargo.toml" in files: image = "rust:1-slim"
 
     logger.info(f"Running sandboxed command in Docker image {image}...")
 
@@ -2100,13 +2101,31 @@ def _test_failure_headline(output, max_ids=5):
     lines = [ln.strip() for ln in (output or "").splitlines() if ln.strip()]
     failed = [ln.split(" - ")[0].split(" ", 1)[1] for ln in lines
               if ln.startswith(("FAILED ", "ERROR "))]
+    # Cargo-shaped input is handled by the cargo branch below; its totals line
+    # ("test result: FAILED. ... finished in 0.12s") would otherwise match the
+    # pytest totals regex and be counted twice. pytest lines never start with
+    # "test result:", so this exclusion cannot change pytest-shaped output.
     totals = [ln.strip("= ") for ln in lines
-              if re.search(r"\d+ (failed|error|errors)\b", ln) and " in " in ln]
+              if re.search(r"\d+ (failed|error|errors)\b", ln) and " in " in ln
+              and not ln.startswith("test result:")]
+    # Cargo branch: libtest prints "test <name> ... FAILED" per failure and a
+    # "test result: ..." totals line; neither starts with "FAILED "/"ERROR ",
+    # so pytest-shaped input is untouched by these two lists.
+    cargo_failed = []
+    for ln in lines:
+        m = re.match(r"test (.+?)(?: \.\.\.)? FAILED$", ln)
+        if m:
+            cargo_failed.append(m.group(1))
+    cargo_totals = [ln for ln in lines if ln.startswith("test result:")]
     parts = []
     if failed:
         more = f" (+{len(failed) - max_ids} more)" if len(failed) > max_ids else ""
         parts.append("failing: " + ", ".join(failed[:max_ids]) + more)
+    elif cargo_failed:
+        more = f" (+{len(cargo_failed) - max_ids} more)" if len(cargo_failed) > max_ids else ""
+        parts.append("failing: " + ", ".join(cargo_failed[:max_ids]) + more)
     parts += totals
+    parts += cargo_totals
     parts += [ln for ln in lines if ln.startswith("failing components:")]
     if not parts and lines:
         parts.append(lines[-1])

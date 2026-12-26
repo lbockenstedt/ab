@@ -52,6 +52,7 @@ DEFAULT_PROTECTED = ("main", "master", "dev", "qa", "staging", "release", "next"
 AUTO_BRANCH_PREFIXES_BY_KIND = {
     "bug": "bug/",
     "feature": "ai-feature/",
+    "submission": "ab-submission/",
 }
 
 # Prefixes of branches AppBuilder creates itself, and may therefore clean up.
