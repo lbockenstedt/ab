@@ -235,6 +235,21 @@ def test_auto_branch_name_unknown_kind_raises_rather_than_silently_unprefixed():
         auto_branch_name("chore", description="something")
 
 
+def test_auto_branch_name_submission_with_issue():
+    """The 'submission' kind produces ab-submission/ branches, covered by the
+    dict lookup but not individually tested until now (review follow-up #1007)."""
+    name = auto_branch_name("submission", issue=_FakeIssue(42, "Add new endpoint"))
+    assert name == "ab-submission/42-add-new-endpoint"
+    assert is_auto_created(name)
+
+
+def test_auto_branch_name_submission_without_issue():
+    """Without an issue number, the submission kind still produces a valid name."""
+    name = auto_branch_name("submission", description="feature request from tenant")
+    assert name == "ab-submission/feature-request-from-tenant"
+    assert is_auto_created(name)
+
+
 def test_auto_branch_name_prefixes_match_the_recognition_table():
     """The construction side and the recognition side must be the same
     source, not two literals that happen to agree today."""
