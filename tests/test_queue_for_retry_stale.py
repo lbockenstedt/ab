@@ -30,6 +30,46 @@ def test_local_capacity_wait_retries_without_spending_review_retry_budget():
         assert not is_queued_for_retry_stale(rec, "abc")
 
 
+def test_bounded_retry_stops_at_max_auto_queue_retries():
+    """The bounded-retry behaviour: queue_for_retry is stale while
+    queue_retry_count < MAX_AUTO_QUEUE_RETRIES, but once the count reaches
+    the ceiling the function returns False so _review_one treats the existing
+    'panel unavailable' comment as already_current and stops burning LLM
+    calls every poll cycle. A human must Approve or Reprocess to try again."""
+    from pr_review_retry import MAX_AUTO_QUEUE_RETRIES
+
+    # Below the ceiling: retries are allowed.
+    for count in range(MAX_AUTO_QUEUE_RETRIES):
+        rec = {"panel_status": "queue_for_retry", "head": "abc123",
+               "queue_retry_count": count}
+        assert is_queued_for_retry_stale(rec, "abc123") is True, (
+            f"queue_retry_count={count} should be stale")
+
+    # At the ceiling: retries are exhausted, must return False.
+    rec = {"panel_status": "queue_for_retry", "head": "abc123",
+           "queue_retry_count": MAX_AUTO_QUEUE_RETRIES}
+    assert is_queued_for_retry_stale(rec, "abc123") is False, (
+        "queue_retry_count at ceiling must NOT be stale")
+
+    # Above the ceiling (e.g. force-incremented): still False.
+    rec["queue_retry_count"] = MAX_AUTO_QUEUE_RETRIES + 5
+    assert is_queued_for_retry_stale(rec, "abc123") is False
+
+    # Same bound applies to panel2_status.
+    rec = {"panel2_status": "queue_for_retry", "head": "abc123",
+           "queue_retry_count": MAX_AUTO_QUEUE_RETRIES}
+    assert is_queued_for_retry_stale(rec, "abc123") is False
+
+    # Missing queue_retry_count defaults to 0 (< ceiling), so it retries.
+    rec = {"panel_status": "queue_for_retry", "head": "abc123"}
+    assert is_queued_for_retry_stale(rec, "abc123") is True
+
+    # queue_retry_count=None also defaults to 0.
+    rec = {"panel_status": "queue_for_retry", "head": "abc123",
+           "queue_retry_count": None}
+    assert is_queued_for_retry_stale(rec, "abc123") is True
+
+
 def _check(label, condition):
     status = "PASS" if condition else "FAIL"
     print(f"  [{status}] {label}")
