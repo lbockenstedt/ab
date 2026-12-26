@@ -55,8 +55,57 @@ def test_falls_back_to_bare_name_when_ruff_is_absent(tmp_path, monkeypatch):
     empty_bin.mkdir(parents=True)
     monkeypatch.setattr(sys, "executable", str(empty_bin / "python3"))
     monkeypatch.setattr(lint_python.shutil, "which", lambda _n: None)
+    # No user-site ruff either (the host may genuinely have one installed).
+    monkeypatch.setattr(lint_python, "_user_site_ruff", lambda: None)
 
     assert lint_python._ruff_executable() == "ruff"
+
+
+def test_finds_ruff_in_user_site_when_not_on_path(tmp_path, monkeypatch):
+    """``pip install --user ruff`` lands the binary in the user-site scripts
+    dir, which is often not on PATH (e.g. Xcode's python3 on macOS puts it in
+    ~/Library/Python/<ver>/bin). The lookup must still find it, or the
+    undefined-name pass silently degrades to "ruff not installed"."""
+    user_bin = tmp_path / "userbin"
+    user_bin.mkdir()
+    expected = _make_fake_ruff(str(user_bin))
+    empty_bin = tmp_path / "empty4" / "bin"
+    empty_bin.mkdir(parents=True)
+    monkeypatch.setattr(sys, "executable", str(empty_bin / "python3"))
+    monkeypatch.setattr(lint_python.shutil, "which", lambda _n: None)
+    monkeypatch.setattr(lint_python.sysconfig, "get_path",
+                        lambda _name, _scheme: str(user_bin))
+
+    assert lint_python._ruff_executable() == expected
+
+
+def test_user_site_ruff_must_be_executable(tmp_path, monkeypatch):
+    """A non-executable user-site candidate is ignored, like the venv one."""
+    user_bin = tmp_path / "userbin2"
+    user_bin.mkdir()
+    path = os.path.join(str(user_bin), "ruff")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("not executable")
+    os.chmod(path, 0o644)
+    empty_bin = tmp_path / "empty5" / "bin"
+    empty_bin.mkdir(parents=True)
+    monkeypatch.setattr(sys, "executable", str(empty_bin / "python3"))
+    monkeypatch.setattr(lint_python.shutil, "which", lambda _n: None)
+    monkeypatch.setattr(lint_python.sysconfig, "get_path",
+                        lambda _name, _scheme: str(user_bin))
+
+    assert lint_python._ruff_executable() == "ruff"
+
+
+def test_user_site_lookup_errors_degrade_to_none(monkeypatch):
+    """An unsupported scheme (KeyError/NotImplementedError) means 'no
+    user-site ruff' — never an exception out of the resolver."""
+    def _boom(_name, _scheme):
+        raise KeyError("scripts")
+
+    monkeypatch.setattr(lint_python.sysconfig, "get_path", _boom)
+
+    assert lint_python._user_site_ruff() is None
 
 
 def test_non_executable_candidate_is_ignored(tmp_path, monkeypatch):

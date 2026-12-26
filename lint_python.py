@@ -27,6 +27,7 @@ import tempfile
 import os
 import shutil
 import sys
+import sysconfig
 
 # Module logger.
 logger = logging.getLogger(__name__)
@@ -61,6 +62,34 @@ def _fetch_full_content(repo, path, ref):
         return None
 
 
+def _user_site_ruff():
+    """Locate a user-site ruff, or None when there is no usable one.
+
+    ``pip install --user ruff`` (or a bare ``pip install`` outside any
+    virtualenv) puts the binary in the interpreter's user-site scripts dir,
+    which is frequently NOT on PATH — on macOS with Xcode's python3 that dir
+    is ``~/Library/Python/<ver>/bin``. Missing it silently degraded the
+    undefined-name pass to "ruff not installed" for weeks (ab.log carries
+    thousands of those lines) while the guard test
+    ``test_ruff_is_actually_available`` failed for the same reason.
+
+    Never raises: an unsupported scheme on this platform simply means "no
+    user-site ruff". The candidate must exist AND be executable, mirroring
+    the venv-candidate check in :func:`_ruff_executable`.
+    """
+    try:
+        scheme = "nt_user" if os.name == "nt" else "posix_user"
+        scripts_dir = sysconfig.get_path("scripts", scheme)
+    except (KeyError, NotImplementedError, ValueError):
+        return None
+    if not scripts_dir:
+        return None
+    candidate = os.path.join(scripts_dir, "ruff")
+    if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+        return candidate
+    return None
+
+
 def _ruff_executable():
     """Locate the ruff binary.
 
@@ -72,13 +101,18 @@ def _ruff_executable():
     "ruff not installed — skipping undefined-name pass".
 
     Resolve against the running interpreter's own directory first (which is
-    the venv that ruff was installed into), then fall back to PATH.
+    the venv that ruff was installed into), then PATH, then the user-site
+    scripts dir (``pip install --user`` / bare pip), and only then fall back
+    to the bare name so callers can degrade gracefully.
     """
-    # Prefer ruff next to the running interpreter, then PATH.
+    # Prefer ruff next to the running interpreter, then PATH, then user site.
     candidate = os.path.join(os.path.dirname(sys.executable), "ruff")
     if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
         return candidate
-    return shutil.which("ruff") or "ruff"
+    found = shutil.which("ruff")
+    if found:
+        return found
+    return _user_site_ruff() or "ruff"
 
 
 def _run_ruff(source, filename_hint):
