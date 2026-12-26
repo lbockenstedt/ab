@@ -3017,6 +3017,36 @@ def promote_scheduler_worker():
         time.sleep(interval_min * 60)
 
 
+def codemap_worker():
+    """Refresh tools/CODEMAP.md on a built-in nightly cadence.
+
+    Gated by ``codemap_nightly_enabled`` (default on). While enabled this wakes
+    every ``codemap_ops.CHECK_INTERVAL_S`` and regenerates the map through
+    ``tools/codemap_scanner.py`` whenever ``codemap_ops.codemap_due`` says it is
+    due -- every ``codemap_interval_hours`` (default 24), or once a day at
+    ``codemap_nightly_hour`` when that is configured. The output file's mtime is
+    the last-run signal, so a restart never triggers a redundant scan. The
+    scanner runs as a subprocess; a scanner failure is logged, never fatal here.
+    """
+    # Imported lazily so this module loads even if the codemap helper is absent.
+    from codemap_ops import (CHECK_INTERVAL_S, DEFAULT_OUT, codemap_due,
+                             codemap_last_run, run_codemap_refresh)
+    # Each loop: reload config, refresh the map if due, then sleep.
+    while True:
+        try:
+            cfg = load_config()
+        except Exception as e:  # noqa: BLE001 — a bad config read must not kill the loop
+            logger.error("codemap worker: could not load config: %s", e)
+            time.sleep(CHECK_INTERVAL_S)
+            continue
+        try:
+            if codemap_due(cfg, codemap_last_run(DEFAULT_OUT), datetime.now()):
+                run_codemap_refresh()
+        except Exception as e:  # noqa: BLE001 — never let a cycle crash the worker
+            logger.error("codemap worker: cycle failed: %s", e)
+        time.sleep(CHECK_INTERVAL_S)
+
+
 def _model_fetch_reason(e):
     """Reduce a requests/HTTP exception to a short, UI-displayable reason."""
     # HTTPError from raise_for_status() carries the response object.
