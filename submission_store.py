@@ -464,6 +464,7 @@ class SubmissionStore:
                 record["publication_retry_at"] = now + 120
             else:
                 record.pop("publication_retry_at", None)
+                record.pop("publication_failures", None)
             if message:
                 record["publication_message"] = message
             else:
@@ -506,5 +507,6 @@ class SubmissionStore:
             record.pop("review_attempt", None)
             record.pop("partial_reviews", None)
             record.pop("patch", None)
+            record.pop("publication_failures", None)
             self._write(self.path, data)
             return "rejected"
