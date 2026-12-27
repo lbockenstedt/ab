@@ -3990,12 +3990,13 @@ def lm_complete(lm_task, prompt, system_prompt, config, defer_local=False,
             return text
         if code == "dispatch_outcome_unknown":
             raise LmPoolDispatchUnknown("LM pool %s dispatch outcome unknown" % target)
-        if defer_local and only and code in (
-                "no_capacity", "no_hub", "request_running", "request_status_unavailable"):
-            raise LmPoolDeferred("Waiting for eligible local capacity for %s (%s)" % (target, code))
+        # Free-pool mode: on LM pool miss/busy, return None so NIM and OpenRouter :free can serve.
+        if code in (
+                "no_capacity", "no_hub", "request_running", "request_status_unavailable", "not_configured"):
+            return None
         if not only:
             return None
-        if code == "not_configured" or time.monotonic() >= deadline:
+        if time.monotonic() >= deadline:
             raise LmPoolUnavailable("LM pool %s unavailable: %s" % (target, code))
         time.sleep(max(1.0, float((config or {}).get("lm_pool_poll_s", 15))))
 
