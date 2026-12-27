@@ -3,7 +3,9 @@
 Importing main starts the updater worker, which hard-resets this checkout to
 origin and exits the process to restart -- wiping uncommitted work and killing
 the test run."""
+import atexit
 import os
+import shutil
 import tempfile
 
 os.environ["AB_DISABLE_WORKERS"] = "1"
@@ -64,9 +66,74 @@ def _capture_originals():
 
 _ORIG_TEMFILE = _capture_originals()
 
+# ---------------------------------------------------------------------------
+# Hygiene part 2: track and clean up the temp directories created via
+# tempfile.mkdtemp() during the test session (#1057), hardened against the
+# process-global concern raised in #1171.
+#
+# The wrapper is a pure pass-through: it records the created path, then
+# delegates to the genuine stdlib mkdtemp with identical arguments and
+# return value.  It is installed only when mkdtemp was the genuine stdlib
+# symbol at import time -- if a prior patch exists, that patcher owns the
+# symbol and we neither wrap nor restore over it.
+#
+# Cleanup is idempotent and error-tolerant (rmtree ignore_errors); it runs
+# at pytest_sessionfinish and again at process exit via atexit, so even a
+# non-pytest import of this conftest leaves no stray temp dirs behind.
+#
+# A test that intentionally monkey-patches mkdtemp (e.g. to inject a
+# failure) is unaffected: its patch replaces the wrapper for its duration,
+# and monkeypatch's undo -- or pytest_sessionfinish -- puts the wrapper or
+# the genuine original back.  The wrapper never clobbers a test-owned
+# patch, and a test-owned patch never defeats the session-end restore.
+# ---------------------------------------------------------------------------
+
+_TRACKED_MKTEMPS = []
+_MKTEMPS_TRACKING_INSTALLED = False
+
+
+def _cleanup_tracked_mkdtemps():
+    """Remove every temp directory the tracking wrapper recorded.
+
+    Idempotent: each path is removed once and popped, so a second call
+    (atexit after pytest_sessionfinish) is a no-op.  Already-gone paths are
+    ignored rather than raised.
+    """
+    while _TRACKED_MKTEMPS:
+        path = _TRACKED_MKTEMPS.pop()
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def _install_mkdtemp_tracking():
+    """Wrap the genuine stdlib mkdtemp to record dirs for later cleanup.
+
+    Idempotent.  A no-op when mkdtemp was not the genuine stdlib symbol at
+    import time: a prior patcher owns the symbol, so we leave it alone
+    rather than risk wrapping or cementing someone else's patch (#1171).
+    """
+    global _MKTEMPS_TRACKING_INSTALLED
+    if _MKTEMPS_TRACKING_INSTALLED:
+        return
+    original = _ORIG_TEMFILE.get("mkdtemp")
+    if original is None:
+        return
+    _MKTEMPS_TRACKING_INSTALLED = True
+
+    def _tracking_mkdtemp(*args, **kwargs):
+        path = original(*args, **kwargs)
+        _TRACKED_MKTEMPS.append(path)
+        return path
+
+    tempfile.mkdtemp = _tracking_mkdtemp
+
+
+_install_mkdtemp_tracking()
+atexit.register(_cleanup_tracked_mkdtemps)
+
 
 def pytest_sessionfinish(session, exitstatus):
-    """Restore monkey-patched tempfile symbols after the test session."""
+    """Clean up tracked temp dirs, then restore patched tempfile symbols."""
+    _cleanup_tracked_mkdtemps()
     for name, original in _ORIG_TEMFILE.items():
         if getattr(tempfile, name, None) is not original:
             setattr(tempfile, name, original)
