@@ -38,7 +38,11 @@ class _CappedKindRanks(dict):
 
 
 #: Failure-kind severity ranks for FixProgress.record() (hoisted; issue #849).
-#: Bounded against unbounded growth by the cap above (issue #1164).
+#: The process lifetime is intentional (issue #1176): one vocabulary is built
+#: at import and shared by every FixProgress, never evicted or rebuilt. The
+#: kind set is small and fixed — record() rejects unknown kinds instead of
+#: memoizing them (issue #1158) — so the cap above is defense-in-depth, not a
+#: limit normal scoring reaches (issue #1164).
 _FAILURE_KIND_RANKS = _CappedKindRanks({
     "no_json": 0, "invalid_json": 0, "truncated_json": 0, "empty_response": 0,
     "no_edits": 1, "edit_anchor_miss": 1, "partial_edit_rejected": 1, "unsafe_rewrite": 1, "fleet_owned_file": 1,

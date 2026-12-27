@@ -299,3 +299,22 @@ def test_concurrent_writers_cannot_push_the_vocabulary_past_the_cap():
         sys.setswitchinterval(old_interval)
     assert not failures
     assert len(ranks) == cap
+
+
+def test_rank_vocabulary_is_a_process_lifetime_singleton():
+    """Review follow-up #1176 (#883): the hoisted rank vocabulary lives for
+    the whole process on purpose (fleet rule 8.2) — one instance built at
+    import and shared by every FixProgress, never evicted or rebuilt. The
+    canonical kind set is small and fixed, so normal scoring stays far below
+    the cap; the cap is defense-in-depth, not a limit routine use reaches.
+    """
+    ranks = fix_progress._FAILURE_KIND_RANKS
+    a = FixProgress("lifetime-a")
+    b = FixProgress("lifetime-b")
+    assert a.record({"kind": "no_json"})
+    assert b.record({"kind": "no_edits"})
+    # Scoring resolved through the same single instance every time: nothing
+    # rebuilt or rebound the vocabulary between owners or between calls.
+    assert fix_progress._FAILURE_KIND_RANKS is ranks
+    # The canonical vocabulary is nowhere near the cap in normal operation.
+    assert len(ranks) < fix_progress.MAX_FAILURE_KIND_RANKS
