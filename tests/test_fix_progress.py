@@ -1,5 +1,35 @@
 """Cloud escalation depends on completed local coding evidence, never queue pressure."""
+import pytest
+
+import fix_progress
 from fix_progress import FixProgress
+
+
+def _snapshot_ranks():
+    """Copy the hoisted failure-kind rank vocabulary (issue #849)."""
+    return dict(fix_progress._FAILURE_KIND_RANKS)
+
+
+def _restore_ranks(snapshot):
+    """Restore the rank vocabulary in place so aliases held by callers stay valid."""
+    fix_progress._FAILURE_KIND_RANKS.clear()
+    fix_progress._FAILURE_KIND_RANKS.update(snapshot)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_failure_kind_ranks():
+    """Confine any mutation of the module-level rank vocabulary to one test.
+
+    Review follow-up #1165 (#883): tests may clear and repopulate
+    ``_FAILURE_KIND_RANKS`` to prove ``record()`` scores via the hoisted dict.
+    That module-level state is shared, so without isolation a mutation could
+    leak into later tests in the same process (or a pytest-xdist worker).
+    Snapshot before each test and restore in place afterwards so every test —
+    and any consumer of the original ranks — always sees the canonical set.
+    """
+    snapshot = _snapshot_ranks()
+    yield
+    _restore_ranks(snapshot)
 
 
 def test_stagnation_and_advancing_gates():
@@ -95,3 +125,30 @@ def test_recovered_receipt_cannot_count_as_a_second_local_failure():
     assert not restored.cloud_allowed({})
     assert restored.record({**failure, "receipt_ids": ["a-different-completed-request"]})
     assert restored.cloud_allowed({})
+
+
+def test_rank_mutation_is_confined_to_the_test_and_does_not_leak():
+    """Review follow-up #1165 (#883): a test that clears and repopulates the
+    hoisted rank vocabulary must not leak that mutation. ``record()`` reads the
+    dict dynamically, so the fake vocabulary is in effect mid-test; restoring it
+    (as the isolation fixture's teardown does) returns the canonical behavior,
+    proving the interference risk is contained for later tests and xdist workers.
+    """
+    canonical = _snapshot_ranks()
+    fix_progress._FAILURE_KIND_RANKS.clear()
+    fix_progress._FAILURE_KIND_RANKS.update({"only_a_fake_kind": 99})
+
+    progress = FixProgress("request")
+    # The canonical kind is gone from the vocabulary, so it is unscored now.
+    assert not progress.record({"kind": "no_json"})
+    # The fake kind scores via the hoisted dict.
+    assert progress.record({"kind": "only_a_fake_kind"})
+
+    # Restore exactly as the isolation fixture's teardown would.
+    _restore_ranks(canonical)
+    assert fix_progress._FAILURE_KIND_RANKS == canonical
+
+    # Canonical behavior is back for the next test / worker.
+    fresh = FixProgress("request")
+    assert fresh.record({"kind": "no_json"})
+    assert not fresh.record({"kind": "only_a_fake_kind"})
