@@ -4,6 +4,8 @@ Importing main starts the updater worker, which hard-resets this checkout to
 origin and exits the process to restart -- wiping uncommitted work and killing
 the test run."""
 import atexit
+import contextlib
+import functools
 import os
 import shutil
 import tempfile
@@ -44,7 +46,14 @@ def _is_stdlib_symbol(fn, name):
     the stdlib ``__module__`` and ``__qualname__``; this makes the
     "no prior patch exists" assumption explicit and checked instead of
     implicit (see the #1066 review follow-up, #1132, #1133).
+
+    This conftest's own mkdtemp tracking wrapper is transparent --
+    ``functools.wraps`` gives it the stdlib ``__module__``/``__qualname__``
+    (#1171) -- so it also carries an explicit marker attribute that excludes
+    it here: a wrapper is never "the original", not even our own.
     """
+    if getattr(fn, "_ab_tracking_wrapper", False):
+        return False
     return (getattr(fn, "__module__", None) == "tempfile"
             and getattr(fn, "__qualname__", None) == name)
 
@@ -81,6 +90,19 @@ _ORIG_TEMFILE = _capture_originals()
 # at pytest_sessionfinish and again at process exit via atexit, so even a
 # non-pytest import of this conftest leaves no stray temp dirs behind.
 #
+# #1171: the wrapper is process-global, so a test that intentionally checks
+# mkdtemp behavior must not be silently affected by it.  Two mechanisms:
+#
+# 1. Transparency -- the wrapper is built with functools.wraps, so it
+#    carries the stdlib __name__/__module__/__qualname__/__doc__ and a
+#    __wrapped__ link to the genuine symbol (inspect.unwrap sees through
+#    it), while an explicit _ab_tracking_wrapper marker keeps it from ever
+#    being mistaken for the genuine original (_is_stdlib_symbol).
+# 2. Opt-out -- tests that exercise mkdtemp behavior, or that need a
+#    directory to outlive the session, run inside untracked_mkdtemp():
+#    calls in the block pass straight through to the stdlib and their dirs
+#    are not recorded, so session-end cleanup never touches them.
+#
 # A test that intentionally monkey-patches mkdtemp (e.g. to inject a
 # failure) is unaffected: its patch replaces the wrapper for its duration,
 # and monkeypatch's undo -- or pytest_sessionfinish -- puts the wrapper or
@@ -90,6 +112,9 @@ _ORIG_TEMFILE = _capture_originals()
 
 _TRACKED_MKTEMPS = []
 _MKTEMPS_TRACKING_INSTALLED = False
+# Nesting depth of untracked_mkdtemp() blocks; > 0 means tracking is
+# suspended and mkdtemp calls pass through unrecorded.
+_MKTEMP_SUSPEND_DEPTH = 0
 
 
 def _cleanup_tracked_mkdtemps():
@@ -104,12 +129,35 @@ def _cleanup_tracked_mkdtemps():
         shutil.rmtree(path, ignore_errors=True)
 
 
+@contextlib.contextmanager
+def untracked_mkdtemp():
+    """Suspend mkdtemp tracking for the duration of the block (#1171).
+
+    Inside the block ``tempfile.mkdtemp()`` behaves exactly like the stdlib,
+    but created directories are not recorded and are therefore never removed
+    by session-end cleanup.  Nestable and exception-safe: tracking resumes
+    only after every enclosing block has exited.  Use this in tests that
+    intentionally check mkdtemp behavior or need a directory that must
+    outlive the test session.
+    """
+    global _MKTEMP_SUSPEND_DEPTH
+    _MKTEMP_SUSPEND_DEPTH += 1
+    try:
+        yield
+    finally:
+        _MKTEMP_SUSPEND_DEPTH -= 1
+
+
 def _install_mkdtemp_tracking():
     """Wrap the genuine stdlib mkdtemp to record dirs for later cleanup.
 
     Idempotent.  A no-op when mkdtemp was not the genuine stdlib symbol at
     import time: a prior patcher owns the symbol, so we leave it alone
     rather than risk wrapping or cementing someone else's patch (#1171).
+
+    The wrapper is transparent (functools.wraps) and honors the
+    untracked_mkdtemp() suspension flag: while suspended it is a pure
+    pass-through that records nothing (#1171).
     """
     global _MKTEMPS_TRACKING_INSTALLED
     if _MKTEMPS_TRACKING_INSTALLED:
@@ -119,10 +167,20 @@ def _install_mkdtemp_tracking():
         return
     _MKTEMPS_TRACKING_INSTALLED = True
 
+    @functools.wraps(original)
     def _tracking_mkdtemp(*args, **kwargs):
+        if _MKTEMP_SUSPEND_DEPTH:
+            # Suspended (#1171): pass through to the stdlib unchanged;
+            # the caller owns the directory, session cleanup never sees it.
+            return original(*args, **kwargs)
         path = original(*args, **kwargs)
         _TRACKED_MKTEMPS.append(path)
         return path
+
+    # Explicit marker: functools.wraps made the wrapper carry the stdlib
+    # __module__/__qualname__, so only this attribute reliably identifies
+    # it as ours rather than as the genuine original.
+    _tracking_mkdtemp._ab_tracking_wrapper = True
 
     tempfile.mkdtemp = _tracking_mkdtemp
 
