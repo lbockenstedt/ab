@@ -461,14 +461,26 @@ class SubmissionStore:
             record.pop("publication_attempt", None)
             record["publication_updated_at"] = now
             if status == "quarantined":
-                record["publication_retry_at"] = now + 120
+                failures = record.get("publication_failures", 0) + 1
+                record["publication_failures"] = failures
+                if failures >= 5:
+                    record.pop("publication_retry_at", None)
+                    record["publication_message"] = (
+                        "Publication quarantined after 5 consecutive failures; "
+                        "verify GitHub connectivity and repository access before retrying"
+                    )
+                else:
+                    record["publication_retry_at"] = now + 120 * (2 ** (failures - 1))
+                    record["publication_message"] = (
+                        "Publication attempt %d of 5 failed: %s" % (failures, message or "unknown")
+                    )
             else:
                 record.pop("publication_retry_at", None)
                 record.pop("publication_failures", None)
-            if message:
-                record["publication_message"] = message
-            else:
-                record.pop("publication_message", None)
+                if message:
+                    record["publication_message"] = message
+                else:
+                    record.pop("publication_message", None)
             if pr_url:
                 record["pr_url"] = pr_url
             if status == "published":
