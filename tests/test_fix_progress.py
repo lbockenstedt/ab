@@ -53,6 +53,15 @@ def test_cloud_failures_preserve_but_do_not_create_local_evidence():
     assert restored.cloud_allowed({})
 
 
+def test_unknown_kind_is_rejected_and_hoisted_ranks_drive_scoring():
+    """Unknown failure kinds are unscored; record() scores via the hoisted rank dict (issue #849)."""
+    from fix_progress import _FAILURE_KIND_RANKS
+    progress = FixProgress("request")
+    assert not progress.record({"kind": "not_a_real_kind"})
+    assert progress.record({"kind": "no_json"})
+    assert "no_json" in _FAILURE_KIND_RANKS
+
+
 def test_recovered_receipt_cannot_count_as_a_second_local_failure():
     """A crash between progress persistence and receipt cleanup is not fresh stagnation."""
     progress = FixProgress("request")
