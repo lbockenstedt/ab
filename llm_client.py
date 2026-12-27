@@ -3962,7 +3962,7 @@ def lm_complete(lm_task, prompt, system_prompt, config, defer_local=False,
         def complete_turn(serialized):
             """Keep every tool turn local and propagate queue/unknown outcomes."""
             return lm_complete(lm_task, serialized, POOL_TOOL_SYSTEM,
-                               {**(config or {}), "lm_pool_only": True, "lm_pool_wait_s": 0},
+                               {**(config or {}), "lm_pool_only": lm_pool_only(config), "lm_pool_wait_s": 0},
                                defer_local=True, response_format="json", request_scope=request_scope,
                                task_id=effective_task_id)
 
