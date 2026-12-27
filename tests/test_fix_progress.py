@@ -53,6 +53,19 @@ def test_cloud_failures_preserve_but_do_not_create_local_evidence():
     assert restored.cloud_allowed({})
 
 
+def test_unknown_kinds_are_rejected_without_touching_state():
+    """False for unknown kinds is a load-bearing contract: callers bound unscored infrastructure separately (issue #1146)."""
+    progress = FixProgress("request")
+    untouched = dict(progress.data)
+    untouched["events"] = list(progress.data["events"])
+    for kind in ("error", "awaiting_local", "dispatch_outcome_unknown", "not_a_real_kind"):
+        assert progress.record({"kind": kind}) is False
+    assert progress.data == untouched
+    # A rejected record leaves the gate intact: the next known kind still scores.
+    assert progress.record({"kind": "no_json"}) is True
+    assert [event["kind"] for event in progress.data["events"]] == ["no_json"]
+
+
 def test_recovered_receipt_cannot_count_as_a_second_local_failure():
     """A crash between progress persistence and receipt cleanup is not fresh stagnation."""
     progress = FixProgress("request")
