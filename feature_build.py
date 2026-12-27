@@ -242,17 +242,17 @@ def _run_build_agent(prompt, config, checkout_path, extra_add_dirs, timeout_s,
             target = config.get("lm_llm_tasks", {"fix": "coding"})["fix"]
             used_model_out.update(provider="lm", model="lm:" + target,
                                   key=llm_client._model_key("lm_pool", "", target))
-        # Respect the operator's lm_pool_only pin (default on): with it off a busy
-        # pool must spill over to the free cloud tiers, not queue this build.
+        # Default to free-pool spillover (LM pool + free NIM/OpenRouter) unless explicitly pinned.
         raw = llm_client.lm_complete(
             "fix", prompt, _BUILD_SYSTEM_TOOLS,
             {**build_config, "lm_pool_only": build_config.get("lm_pool_only", True)},
             defer_local=True, repo_checkout_path=checkout_path, profile="build",
             checkpoint=checkpoint, resume_state=resume_state,
             request_scope=config.get("_feature_issue_id"))
-        if raw is None:
+        if raw is not None:
+            return raw
+        if llm_client.lm_pool_only(build_config):
             raise llm_client.LmPoolUnavailable("Local feature-build task is not configured")
-        return raw
     # Choose model requirements and system prompt for the selected build mode.
     if mode == "tool_agent":
         reqs = LlmRequirements(complexity="large", needs_tools=True, needs_structured_output=True,
