@@ -23,6 +23,10 @@ _MAX_PENDING_BYTES = 10_000_000
 # AB_MAX_PUBLICATION_FAILURES overrides this default at runtime; a missing,
 # malformed or non-positive value falls back to the module default.
 _MAX_PUBLICATION_FAILURES = 5
+# Seconds a quarantined record waits before it may be re-claimed after a
+# retryable publication failure. docs/ab.md and the docs-drift test in
+# tests/test_submission_store.py pin this schedule.
+_PUBLICATION_RETRY_DELAY = 120
 _ACTIVE_STATUSES = frozenset(("quarantined", "publishing", "publication_unknown", "publication_failed"))
 # Per-attempt state that must never survive a terminal transition (published or rejected).
 # Popping an absent field is a no-op, so records from older store revisions that carried
@@ -511,7 +515,7 @@ class SubmissionStore:
                     note = "publication retries exhausted; administrator action required"
                     message = f"{message}; {note}" if message else note
                 else:
-                    record["publication_retry_at"] = now + 120
+                    record["publication_retry_at"] = now + _PUBLICATION_RETRY_DELAY
             else:
                 record.pop("publication_retry_at", None)
             if message:

@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 import secrets
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -266,6 +267,38 @@ def test_publication_failure_cap_env_override_stops_retries_earlier(store, monke
     assert "retries exhausted" in record["publication_message"]
     # The overridden cap is enforced at the claim gate just like the default.
     assert store.claim_publication(now=10**9) is None
+
+
+def test_docs_ab_md_pins_the_publication_retry_semantics():
+    """docs/ab.md must state the retry schedule, cap and per-attempt fields
+    exactly as submission_store.py implements them (the #1152 docs follow-up).
+    The module constants are the single source of truth: if the code moves and
+    the docs are not updated in the same change — or the docs are reworded so
+    the stated numbers no longer match — this fails loudly instead of quietly
+    teaching operators a stale schedule (same drift-guard pattern as the
+    config.json.example test in tests/test_branch_policy.py)."""
+    docs_path = Path(__file__).resolve().parents[1] / "docs" / "ab.md"
+    docs = docs_path.read_text()
+    # The override name must match the env var the store actually reads.
+    assert "AB_MAX_PUBLICATION_FAILURES" in docs, (
+        "docs/ab.md must name the AB_MAX_PUBLICATION_FAILURES override")
+    # The documented consecutive-failure cap must equal the module default.
+    cap = re.search(r"stop retrying after (\d+) consecutive failures", docs)
+    assert cap, "docs/ab.md must state the consecutive-failure retry cap"
+    assert int(cap.group(1)) == submission_store._MAX_PUBLICATION_FAILURES, (
+        f"docs/ab.md cap has drifted from _MAX_PUBLICATION_FAILURES "
+        f"({submission_store._MAX_PUBLICATION_FAILURES}) — update the docs")
+    # The documented re-claim schedule must equal the delay constant.
+    schedule = re.search(r"re-claimed on a (\d+)-minute schedule", docs)
+    assert schedule, "docs/ab.md must state the re-claim schedule"
+    assert int(schedule.group(1)) * 60 == submission_store._PUBLICATION_RETRY_DELAY, (
+        f"docs/ab.md schedule has drifted from _PUBLICATION_RETRY_DELAY "
+        f"({submission_store._PUBLICATION_RETRY_DELAY}s) — update the docs")
+    # The per-attempt fields named by the follow-up must be documented.
+    assert "publication_failures" in docs, (
+        "docs/ab.md must document the publication_failures field semantics")
+    assert "publication_retry_at" in docs, (
+        "docs/ab.md must document the publication_retry_at field semantics")
 
 
 def test_publication_unknown_is_held_and_never_reclaimed(store):
