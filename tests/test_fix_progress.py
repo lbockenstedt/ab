@@ -62,6 +62,29 @@ def test_unknown_kind_is_rejected_and_hoisted_ranks_drive_scoring():
     assert "no_json" in _FAILURE_KIND_RANKS
 
 
+def test_unknown_kinds_are_excluded_from_the_evidence_pipeline():
+    """Review follow-up #1158: a kind outside the rank vocabulary must never
+    enter the evidence pipeline — no event, no stagnation count, no attempt
+    counter, no cloud authorization — while a known kind still scores, so the
+    exclusion is vocabulary-scoped and cannot silently over-exclude."""
+    progress = FixProgress("request")
+    for failure in ({"kind": "brand_new_kind"}, {"kind": ""}, {"kind": None},
+                    {"kind": 123}, {}):
+        assert not progress.record(failure)
+    # Nothing leaked into the evidence: state is exactly as before the calls.
+    assert not progress.data["events"]
+    assert progress.data["stagnant"] == 0
+    assert progress.data["best"] is None
+    assert not progress.data["free_attempts"]
+    assert not progress.data["cloud_attempts"]
+    assert not progress.cloud_allowed({})
+    # The known kind still records evidence and moves the counters.
+    assert progress.record({"kind": "no_edits"})
+    assert len(progress.data["events"]) == 1
+    assert progress.data["stagnant"] == 1
+    assert progress.data["free_attempts"] == 1
+
+
 def test_recovered_receipt_cannot_count_as_a_second_local_failure():
     """A crash between progress persistence and receipt cleanup is not fresh stagnation."""
     progress = FixProgress("request")
