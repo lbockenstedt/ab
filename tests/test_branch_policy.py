@@ -6,6 +6,9 @@ from the same gap: the only guard was `ref == repo.default_branch`, which
 protects `main` and nothing else, while a low-confidence fix opens its PR with
 `dev` as the HEAD branch.
 """
+import json
+from pathlib import Path
+
 import pytest
 
 from branch_policy import (
@@ -145,6 +148,31 @@ def test_custom_auto_prefixes_replace_the_defaults():
     assert may_delete("bot/thing", cfg)[0]
     assert not may_delete("bug/9-thing", cfg)[0], "defaults must not leak in"
     assert auto_branch_prefixes(cfg) == ("bot/",)
+
+
+# ── example-config drift detection (closes #1127, follow-up to #1072) ────────
+
+def test_config_example_stays_in_sync_with_default_auto_prefixes():
+    """config.json.example must list exactly the prefixes the code actually
+    generates. It drifted once already (#1072): the example kept stale
+    'ai-fix-issue-'/'ai-feature-issue-' entries while the code had moved to
+    'bug/'/'ai-feature/'. AUTO_BRANCH_PREFIXES_BY_KIND in branch_policy.py is
+    the single source of truth; this test makes any future change to the
+    defaults fail loudly instead of silently teaching operators dead prefixes."""
+    example_path = Path(__file__).resolve().parents[1] / "config.json.example"
+    example = json.loads(example_path.read_text())
+    assert set(example["auto_branch_prefixes"]) == set(DEFAULT_AUTO_PREFIXES), (
+        "config.json.example auto_branch_prefixes has drifted from "
+        f"DEFAULT_AUTO_PREFIXES {DEFAULT_AUTO_PREFIXES} — update the example "
+        "to match the prefixes the code actually generates"
+    )
+
+
+def test_config_example_is_valid_json():
+    """The example is copied by operators as a starting point; a parse error
+    there is worse than no example at all."""
+    example_path = Path(__file__).resolve().parents[1] / "config.json.example"
+    json.loads(example_path.read_text())
 
 
 def test_a_protected_name_is_never_deletable_even_if_it_matches_a_prefix():
