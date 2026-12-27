@@ -1,4 +1,6 @@
 """Cloud escalation depends on completed local coding evidence, never queue pressure."""
+import sys
+import threading
 import uuid
 
 import pytest
@@ -196,3 +198,78 @@ def test_rank_mutation_is_confined_to_the_test_and_does_not_leak():
     fresh = FixProgress("request")
     assert fresh.record({"kind": "no_json"})
     assert not fresh.record({"kind": "only_a_fake_kind"})
+
+
+def test_cap_check_and_write_are_serialized_under_the_lock():
+    """Review follow-up #1178 (#883): the cap check and the write happen under
+    one lock acquisition, so a concurrent new-kind writer blocks until the
+    holder releases instead of racing past the check (TOCTOU). The isolation
+    fixture restores the vocabulary afterwards."""
+    ranks = fix_progress._FAILURE_KIND_RANKS
+    ranks.clear()
+    for i in range(10):
+        ranks[f"seed_kind_{i}"] = i
+    lock = fix_progress._CappedKindRanks._cap_lock
+    held = threading.Event()
+    release = threading.Event()
+    writer_done = threading.Event()
+
+    def hold():
+        with lock:
+            held.set()
+            release.wait(timeout=10)
+
+    def write():
+        ranks["late_kind"] = 3
+        writer_done.set()
+
+    holder = threading.Thread(target=hold)
+    writer = threading.Thread(target=write)
+    holder.start()
+    assert held.wait(timeout=10)
+    writer.start()
+    # The writer cannot complete while the lock is held: its check-then-write
+    # is atomic, so it waits for the holder instead of slipping past the check.
+    assert not writer_done.wait(timeout=0.5)
+    release.set()
+    assert writer_done.wait(timeout=10)
+    holder.join(timeout=10)
+    writer.join(timeout=10)
+    # The blocked write applied exactly once, after the check.
+    assert ranks["late_kind"] == 3
+
+
+def test_concurrent_writers_cannot_push_the_vocabulary_past_the_cap():
+    """Review follow-up #1178 (#883): many threads race to add new kinds at
+    once; the lock serializes check-then-write, so the vocabulary lands exactly
+    on the cap — never past it. The isolation fixture restores the vocabulary
+    afterwards."""
+    ranks = fix_progress._FAILURE_KIND_RANKS
+    ranks.clear()
+    cap = fix_progress.MAX_FAILURE_KIND_RANKS
+    writers = 8
+    per_writer = cap
+    barrier = threading.Barrier(writers)
+    failures = []
+
+    def writer(tid):
+        try:
+            barrier.wait(timeout=10)
+            for i in range(per_writer):
+                ranks[f"race_{tid}_{i}"] = i % 5
+        except Exception as exc:
+            failures.append(exc)
+
+    old_interval = sys.getswitchinterval()
+    # Force frequent GIL handoffs so the check-then-write window is actually hit.
+    sys.setswitchinterval(1e-6)
+    try:
+        threads = [threading.Thread(target=writer, args=(t,)) for t in range(writers)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=30)
+    finally:
+        sys.setswitchinterval(old_interval)
+    assert not failures
+    assert len(ranks) == cap

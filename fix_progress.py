@@ -2,6 +2,7 @@
 import hashlib
 import json
 import re
+import threading
 
 FREE_STALL_LIMIT = 2   # consecutive non-improving free/local rounds before escalating or stopping
 FREE_MAX_ROUNDS = 20   # unconditional safety fuse on free/local rounds per head (applies even when cloud escalation is unlocked) so oscillation cannot spin forever
@@ -20,12 +21,20 @@ class _CappedKindRanks(dict):
     cannot grow without bound. Refusal is behaviorally neutral: ``record()``
     scores only vocabulary kinds, so an ignored kind is unscored either way
     (the exclusion guarantee of issue #1158 is unchanged).
+
+    The cap check and the write are serialized under ``_cap_lock`` so two
+    concurrent writers cannot both pass the check and exceed the cap (issue
+    #1178). The lock is a class attribute: the vocabulary is a single hoisted
+    instance, and keeping the lock off the instance keeps copies picklable.
     """
 
+    _cap_lock = threading.Lock()
+
     def __setitem__(self, key, value):
-        if key not in self and len(self) >= MAX_FAILURE_KIND_RANKS:
-            return
-        super().__setitem__(key, value)
+        with self._cap_lock:
+            if key not in self and len(self) >= MAX_FAILURE_KIND_RANKS:
+                return
+            super().__setitem__(key, value)
 
 
 #: Failure-kind severity ranks for FixProgress.record() (hoisted; issue #849).
