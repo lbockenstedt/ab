@@ -4963,12 +4963,24 @@ def _failure_summary(last_failure, attempts):
 
     Shown truncated in the status table, so the distinguishing part -- the label
     and any confidence numbers -- has to come before the boilerplate, not after.
+
+    The unknown-kind path is load-bearing, not theoretical: the kind vocabulary
+    is open-ended (the pipeline records kinds the label table does not cover --
+    fleet_rules, sandbox_unavailable, cloud_cap_reached, held_no_model,
+    pr_closed_unmerged), records predate the (kind, detail, confidence,
+    threshold) shape entirely, and fix_failures.jsonl rows can be hand-edited.
+    A record that is not a dict, or a kind that is not a non-empty string,
+    reads as kind "unknown" and takes the generic label instead of raising:
+    the failure path that is already reporting a failure must never itself
+    crash (#1119).
     """
     # Failure kind and its label, plus any confidence/threshold numbers.
-    kind = (last_failure or {}).get("kind") or "unknown"
+    record = last_failure if isinstance(last_failure, dict) else {}
+    kind = record.get("kind")
+    kind = kind if isinstance(kind, str) and kind else "unknown"
     label = _FAILURE_LABELS.get(kind, _FAILURE_LABELS["unknown"])
-    conf = (last_failure or {}).get("confidence")
-    thr = (last_failure or {}).get("threshold")
+    conf = record.get("confidence")
+    thr = record.get("threshold")
     # Extra details: confidence vs threshold, then the start of the detail text.
     bits = []
     try:
@@ -4977,7 +4989,7 @@ def _failure_summary(last_failure, attempts):
                         + (f" < required {float(thr):.0%}" if thr is not None else ""))
     except (TypeError, ValueError):
         pass
-    detail = str((last_failure or {}).get("detail") or "").strip()
+    detail = str(record.get("detail") or "").strip()
     if detail:
         bits.append(detail[:160])
     # "<label> after N attempt(s) — <details>".
