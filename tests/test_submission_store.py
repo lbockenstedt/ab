@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+import submission_store
 from submission_store import SubmissionStore
 
 BASE = "a" * 40
@@ -210,6 +211,7 @@ def test_published_record_clears_transient_publication_fields(store):
 
 def test_quarantined_publication_failures_stop_retrying_at_the_cap(store, monkeypatch):
     """A persistently failing submission cannot be re-claimed forever."""
+    monkeypatch.delenv("AB_MAX_PUBLICATION_FAILURES", raising=False)
     monkeypatch.setattr("submission_store._MAX_PUBLICATION_FAILURES", 3)
     _, token = issue(store, "Alice", ["example/lm"])
     submission_id, _, _ = store.submit(token, "example/lm", "Change", "Intent", "patch", "request", BASE)
@@ -229,6 +231,40 @@ def test_quarantined_publication_failures_stop_retrying_at_the_cap(store, monkey
     assert "publication_retry_at" not in record
     assert "retries exhausted" in record["publication_message"]
     # The cap is enforced at the claim gate, so no future time re-opens the loop.
+    assert store.claim_publication(now=10**9) is None
+
+
+def test_publication_failure_cap_resolves_env_override_else_default(monkeypatch):
+    """The cap is a discoverable module constant an admin can override at runtime."""
+    monkeypatch.delenv("AB_MAX_PUBLICATION_FAILURES", raising=False)
+    assert submission_store._MAX_PUBLICATION_FAILURES == 5
+    assert submission_store._publication_failure_cap() == 5
+    monkeypatch.setenv("AB_MAX_PUBLICATION_FAILURES", "2")
+    assert submission_store._publication_failure_cap() == 2
+    # Malformed, zero or negative overrides never widen or disable the cap.
+    for invalid in ("", " ", "abc", "2.5", "0", "-3"):
+        monkeypatch.setenv("AB_MAX_PUBLICATION_FAILURES", invalid)
+        assert submission_store._publication_failure_cap() == 5
+
+
+def test_publication_failure_cap_env_override_stops_retries_earlier(store, monkeypatch):
+    """A lowered override exhausts the retry loop with no code change."""
+    monkeypatch.setenv("AB_MAX_PUBLICATION_FAILURES", "2")
+    _, token = issue(store, "Alice", ["example/lm"])
+    submission_id, _, _ = store.submit(token, "example/lm", "Change", "Intent", "patch", "request", BASE)
+    store.set_publication_enabled(True, "admin")
+    now = 1_000
+    for _ in range(2):
+        claim = store.claim_publication(now=now)
+        assert claim, "a record below the overridden cap must remain claimable"
+        assert store.finish_publication(submission_id, claim["publication_attempt"], "quarantined",
+                                        message="github unavailable", now=now)
+        now += 120
+    record = store.admin_get(submission_id)
+    assert len(record["publication_failures"]) == 2
+    assert "publication_retry_at" not in record
+    assert "retries exhausted" in record["publication_message"]
+    # The overridden cap is enforced at the claim gate just like the default.
     assert store.claim_publication(now=10**9) is None
 
 

@@ -20,6 +20,8 @@ _MAX_PENDING_PER_KEY = 10
 _MAX_PENDING_BYTES = 10_000_000
 # Consecutive retryable publication outcomes after which a record stops being
 # re-claimed automatically; an administrator must resolve it from there.
+# AB_MAX_PUBLICATION_FAILURES overrides this default at runtime; a missing,
+# malformed or non-positive value falls back to the module default.
 _MAX_PUBLICATION_FAILURES = 5
 _ACTIVE_STATUSES = frozenset(("quarantined", "publishing", "publication_unknown", "publication_failed"))
 # Per-attempt state that must never survive a terminal transition (published or rejected).
@@ -28,6 +30,24 @@ _ACTIVE_STATUSES = frozenset(("quarantined", "publishing", "publication_unknown"
 _TRANSIENT_FIELDS = ("publication_failures", "publication_attempt", "publication_retry_at",
                      "review_attempt", "review_retry_at", "partial_reviews")
 _LOCK = threading.RLock()
+
+
+def _publication_failure_cap():
+    """Resolve the retry cap at call time: env override first, module default else.
+
+    The default is read from the module global on every call so tests (and any
+    future in-process tuning) can still pin it; an invalid override never
+    widens or disables the cap, it falls back to the safe default.
+    """
+    raw = os.getenv("AB_MAX_PUBLICATION_FAILURES")
+    if raw:
+        try:
+            cap = int(raw)
+        except ValueError:
+            cap = 0
+        if cap > 0:
+            return cap
+    return _MAX_PUBLICATION_FAILURES
 
 
 class SubmissionStore:
@@ -416,12 +436,13 @@ class SubmissionStore:
             if keys.get("publication_enabled") is not True:
                 return None
             data = self._read_submissions()
+            cap = _publication_failure_cap()
             for record in data["submissions"].values():
                 # A record whose tracked failures reach the cap is never claimed
                 # again, so a persistently failing submission cannot loop forever.
                 if (record.get("status") != "quarantined"
                         or record.get("publication_retry_at", 0) > now
-                        or len(record.get("publication_failures") or []) >= _MAX_PUBLICATION_FAILURES):
+                        or len(record.get("publication_failures") or []) >= cap):
                     continue
                 key = keys["keys"].get(record.get("key_id"))
                 patch = record.get("patch")
@@ -481,10 +502,11 @@ class SubmissionStore:
                 # Track each retryable outcome and stop scheduling retries at
                 # the cap; the claim gate skips exhausted records, so a
                 # persistently failing submission can never loop indefinitely.
+                cap = _publication_failure_cap()
                 failures = record.get("publication_failures") or []
-                failures = (failures + [message or "publication failed"])[-_MAX_PUBLICATION_FAILURES:]
+                failures = (failures + [message or "publication failed"])[-cap:]
                 record["publication_failures"] = failures
-                if len(failures) >= _MAX_PUBLICATION_FAILURES:
+                if len(failures) >= cap:
                     record.pop("publication_retry_at", None)
                     note = "publication retries exhausted; administrator action required"
                     message = f"{message}; {note}" if message else note
