@@ -328,6 +328,47 @@ def test_local_review_fetches_additional_source_through_existing_loop(task):
     assert cloud_calls == []
 
 
+def _run_lm_recording_config(config):
+    """Run one lm reviewer tool turn; return the exact config lm_complete saw."""
+    ns, _ = _build([], config=config)
+    seen = []
+
+    def complete(role, prompt, system, cfg, **kwargs):
+        """Record the routing config and answer with a plain verdict."""
+        seen.append(cfg)
+        return VERDICT
+
+    ns["llm_client"].lm_complete = complete
+    out = ns["_run_reviewer_turn"](
+        DIFF, "sys", {"provider": "lm", "lm_task": "review"}, "t", object(), "abc")
+    assert json.loads(out)["verdict"] == "Approve"
+    assert len(seen) == 1, "exactly one pinned local turn is expected"
+    return seen[0]
+
+
+def test_local_reviewer_turn_respects_lm_pool_only_false():
+    """An operator's lm_pool_only=False must not be re-pinned to True on the
+    reviewer tool path: a busy pool then spills over to the free cloud tiers
+    (NVIDIA NIM / OpenRouter :free) instead of holding the turn."""
+    cfg = _run_lm_recording_config({"LM_REPO_TOOLS": True, "lm_pool_only": False})
+    assert cfg["lm_pool_only"] is False
+    assert cfg["lm_pool_wait_s"] == 0
+
+
+def test_local_reviewer_turn_defaults_to_pool_only():
+    """Without an explicit pin the reviewer tool path stays pool-only."""
+    cfg = _run_lm_recording_config({"LM_REPO_TOOLS": True})
+    assert cfg["lm_pool_only"] is True
+    assert cfg["lm_pool_wait_s"] == 0
+
+
+def test_local_reviewer_turn_keeps_pool_only_when_set_true():
+    """An explicit True pin is honored unchanged."""
+    cfg = _run_lm_recording_config({"LM_REPO_TOOLS": True, "lm_pool_only": True})
+    assert cfg["lm_pool_only"] is True
+    assert cfg["lm_pool_wait_s"] == 0
+
+
 def test_local_review_includes_proposed_checkout_without_github_ref(tmp_path):
     """Issue reviews must read the working tree, not require a GitHub commit."""
     ns, cloud_calls = _build([], config={"LM_REPO_TOOLS": False})
