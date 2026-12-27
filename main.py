@@ -869,6 +869,24 @@ if not os.environ.get("AB_DISABLE_WORKERS") and _acquire_worker_singleton():
         threading.Thread(target=_batch_worker, daemon=True).start()
     except Exception as _be:  # noqa: BLE001
         logger.warning(f"batch worker not started: {_be}")
+    # Autonomous ops agents. Each is gated behind its own config flag (default
+    # off) AND defensively imported/started here, so a problem in any one can
+    # never crash AppBuilder startup or the others.
+    try:
+        from model_rotation_agent import model_rotation_worker as _mra_worker
+        threading.Thread(target=_mra_worker, daemon=True).start()
+    except Exception as _mre:  # noqa: BLE001
+        logger.warning(f"model rotation agent not started: {_mre}")
+    try:
+        from pr_hygiene_agent import pr_hygiene_worker as _pha_worker
+        threading.Thread(target=_pha_worker, daemon=True).start()
+    except Exception as _phe:  # noqa: BLE001
+        logger.warning(f"pr hygiene agent not started: {_phe}")
+    try:
+        from ops_triage_agent import ops_triage_worker as _ota_worker
+        threading.Thread(target=_ota_worker, daemon=True).start()
+    except Exception as _ote:  # noqa: BLE001
+        logger.warning(f"ops triage agent not started: {_ote}")
 
 # Start the Hub WebSocket agent (zero-touch onboarding → admin approval →
 # signed requests for logs + update triggers). No-op if HUB_WS_URL is unset.
