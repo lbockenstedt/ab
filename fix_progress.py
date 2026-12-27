@@ -6,13 +6,36 @@ import re
 FREE_STALL_LIMIT = 2   # consecutive non-improving free/local rounds before escalating or stopping
 FREE_MAX_ROUNDS = 20   # unconditional safety fuse on free/local rounds per head (applies even when cloud escalation is unlocked) so oscillation cannot spin forever
 
+#: Hard cap on the failure-kind rank vocabulary (issue #1164). record() rejects
+#: kinds outside the vocabulary instead of memoizing them, so this cap is
+#: defense-in-depth: even a future write path cannot grow the dict without
+#: bound when a bug emits high-cardinality kind strings (timestamps/UUIDs).
+MAX_FAILURE_KIND_RANKS = 64
+
+
+class _CappedKindRanks(dict):
+    """Rank vocabulary that refuses new entries past ``MAX_FAILURE_KIND_RANKS``.
+
+    Existing entries stay writable; overflow attempts are ignored so the dict
+    cannot grow without bound. Refusal is behaviorally neutral: ``record()``
+    scores only vocabulary kinds, so an ignored kind is unscored either way
+    (the exclusion guarantee of issue #1158 is unchanged).
+    """
+
+    def __setitem__(self, key, value):
+        if key not in self and len(self) >= MAX_FAILURE_KIND_RANKS:
+            return
+        super().__setitem__(key, value)
+
+
 #: Failure-kind severity ranks for FixProgress.record() (hoisted; issue #849).
-_FAILURE_KIND_RANKS = {
+#: Bounded against unbounded growth by the cap above (issue #1164).
+_FAILURE_KIND_RANKS = _CappedKindRanks({
     "no_json": 0, "invalid_json": 0, "truncated_json": 0, "empty_response": 0,
     "no_edits": 1, "edit_anchor_miss": 1, "partial_edit_rejected": 1, "unsafe_rewrite": 1, "fleet_owned_file": 1,
     "syntax": 1, "fleet_rules": 1, "review_rejected": 2,
     "tests_failed": 3, "qa_failed": 3, "low_confidence": 4,
-}
+})
 
 
 def is_free_provider(provider, model=None, cost_tier=None):

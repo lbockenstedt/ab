@@ -1,4 +1,6 @@
 """Cloud escalation depends on completed local coding evidence, never queue pressure."""
+import uuid
+
 import pytest
 
 import fix_progress
@@ -113,6 +115,48 @@ def test_unknown_kinds_are_excluded_from_the_evidence_pipeline():
     assert len(progress.data["events"]) == 1
     assert progress.data["stagnant"] == 1
     assert progress.data["free_attempts"] == 1
+
+
+def test_high_cardinality_unknown_kinds_cannot_grow_the_rank_vocabulary():
+    """Review follow-up #1164 (#883): kind strings carrying timestamps or
+    UUIDs are high-cardinality by construction. record() rejects them instead
+    of memoizing them, so hundreds of distinct runaway kinds leave the hoisted
+    vocabulary exactly as it was — no entry is ever added for an unknown kind.
+    """
+    before = _snapshot_ranks()
+    progress = FixProgress("request")
+    for i in range(250):
+        runaway = f"runaway_{uuid.uuid4()}_{i}"
+        assert not progress.record({"kind": runaway})
+    assert fix_progress._FAILURE_KIND_RANKS == before
+    assert len(fix_progress._FAILURE_KIND_RANKS) <= fix_progress.MAX_FAILURE_KIND_RANKS
+    # The runaway kinds produced no evidence either (issue #1158 guarantee).
+    assert not progress.data["events"]
+
+
+def test_rank_vocabulary_refuses_growth_past_the_cap():
+    """Review follow-up #1164 (#883): the cap bounds the vocabulary even for a
+    direct write path — once MAX_FAILURE_KIND_RANKS entries are held, new kinds
+    are ignored while existing entries stay writable, so the dict cannot grow
+    without bound. The isolation fixture restores the canonical set after.
+    """
+    canonical = _snapshot_ranks()
+    fix_progress._FAILURE_KIND_RANKS.clear()
+    cap = fix_progress.MAX_FAILURE_KIND_RANKS
+    for i in range(cap + 10):
+        fix_progress._FAILURE_KIND_RANKS[f"capped_kind_{i}"] = i % 5
+    assert len(fix_progress._FAILURE_KIND_RANKS) == cap
+    # Overflow is ignored, but existing entries stay writable.
+    fix_progress._FAILURE_KIND_RANKS["capped_kind_0"] = 9
+    assert fix_progress._FAILURE_KIND_RANKS["capped_kind_0"] == 9
+    assert len(fix_progress._FAILURE_KIND_RANKS) == cap
+    # An overflow kind is unknown to record() like any out-of-vocabulary kind:
+    # unscored, no evidence. An in-vocabulary kind still scores.
+    progress = FixProgress("request")
+    assert not progress.record({"kind": f"capped_kind_{cap}"})
+    assert progress.record({"kind": "capped_kind_0"})
+    _restore_ranks(canonical)
+    assert fix_progress._FAILURE_KIND_RANKS == canonical
 
 
 def test_recovered_receipt_cannot_count_as_a_second_local_failure():
