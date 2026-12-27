@@ -48,7 +48,13 @@ class FixProgress:
             }
 
     def record(self, failure, provider="lm", model=None, cost_tier=None):
-        """Count completed model failures only; capacity, dispatch and infrastructure are not progress."""
+        """Count completed model failures only; capacity, dispatch and infrastructure are not progress.
+
+        Kinds outside ``_FAILURE_KIND_RANKS`` are rejected by design: ``record()``
+        returns ``False`` and mutates no state, so callers bound unscored
+        infrastructure separately (``unscored_errors``) instead of letting unknown
+        kinds drive stagnation or cloud authorization (issue #1146).
+        """
         kind = failure.get("kind")
         ranks = _FAILURE_KIND_RANKS
         if kind not in ranks:
