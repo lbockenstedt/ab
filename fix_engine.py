@@ -4440,6 +4440,30 @@ _FOLLOWUP_HEADER_RE = re.compile(
 # One follow-up line: "- a", "* a", "• a", "1. a" or "1) a".
 _FOLLOWUP_ITEM_RE = re.compile(r"^\s*(?:[-*•]|\d{1,2}[.)])\s+(.+?)\s*$")
 
+# A 'Follow-ups' value that means "there are none": the bare null word
+# (optionally bolded or punctuated), or a null word opening a sentence whose
+# remainder is commentary ("None. This is the complete fix for the tracked
+# gap."). "None of the tests cover X" is a REAL item -- there the null word
+# is followed by more words, not by punctuation or the end -- so it still
+# files.
+_FOLLOWUP_NULL_RE = re.compile(
+    r"^[\s*_]*(?:none|n\s*/\s*a|na|nil|nothing|zero|no[\s\-]+follow[\s\-]*ups?"
+    r"|[-—–]+)(?![\w])[\s*_]*(?:[.!?][\s\S]*|[\s*_]*[.!?]*[\s*_]*)$",
+    re.IGNORECASE)
+
+# _build_critique_reviews joins the panel's critiques into one " | "-separated
+# string, so the last line of one reviewer's prose carries the next reviewer's
+# "[Name] " prefix on the SAME line. Parsing the joined string without
+# splitting it back lets one reviewer's capture swallow the rest of the panel
+# (#1129: a "Follow-ups: None" answer was filed as a 200-char issue quoting
+# every other reviewer's critique).
+_REVIEWER_JOIN_RE = re.compile(r"\s\|\s\[[^\]]+\]")
+
+
+def _is_null_followup(item):
+    """True when a captured 'Follow-ups' value is a 'there are none' answer."""
+    return bool(_FOLLOWUP_NULL_RE.match(str(item or "")))
+
 
 def _parse_review_followups(critique):
     """The reviewer's non-blocking 'Follow-ups' items from a critique, one per line.
@@ -4450,9 +4474,11 @@ def _parse_review_followups(critique):
     own tracked issue instead of dying in the critique prose. Tolerates the
     header as a bare line ("Follow-ups", "**Follow-ups**", "- Follow-ups") or
     with an inline item ("Follow-ups: a"); items are bullet/number lines.
-    Stops at the first non-item line after the header, so unrelated prose is
-    never mistaken for a follow-up. Dedupes (reviewers may list the same case
-    twice) and caps at ``_FOLLOWUP_FILE_MAX``.
+    Null answers ("Follow-ups: None", "**None.**", "N/A") mean there is
+    nothing to file and are dropped (#1129). Stops at the first non-item line
+    after the header, so unrelated prose is never mistaken for a follow-up.
+    Dedupes (reviewers may list the same case twice) and caps at
+    ``_FOLLOWUP_FILE_MAX``.
     """
     critique = str(critique or "")
     if "follow" not in critique.lower():
@@ -4463,14 +4489,16 @@ def _parse_review_followups(critique):
         if m:
             in_section = True
             rest = (m.group(1) or "").strip()
-            if rest:
+            if rest and not _is_null_followup(rest):
                 items.append(rest)
             continue
         if not in_section or not line.strip():
             continue
         m = _FOLLOWUP_ITEM_RE.match(line)
         if m:
-            items.append(m.group(1).strip())
+            item = m.group(1).strip()
+            if item and not _is_null_followup(item):
+                items.append(item)
         else:
             break  # The section ended; anything after it is not a follow-up.
     seen, out = set(), []
@@ -4479,6 +4507,24 @@ def _parse_review_followups(critique):
             seen.add(item.lower())
             out.append(item)
     return out[:_FOLLOWUP_FILE_MAX]
+
+
+def _collect_review_followups(critique, reviews=None):
+    """Follow-up items across a review's panel, in reviewer order.
+
+    Prefers the structured per-reviewer critiques (``reviews``) so no
+    reviewer's items can bleed into another's; with none, falls back to
+    splitting the joined panel string at the reviewer-join boundary. Each
+    segment goes through :func:`_parse_review_followups`, which drops null
+    "None" answers.
+    """
+    texts = [str((r or {}).get("critique") or "") for r in (reviews or [])]
+    if not any(t.strip() for t in texts):
+        texts = _REVIEWER_JOIN_RE.split(str(critique or ""))
+    items = []
+    for text in texts:
+        items.extend(_parse_review_followups(text))
+    return items
 
 
 def _followup_title_exists(gh_current, repo_name, title):
@@ -4495,7 +4541,8 @@ def _followup_title_exists(gh_current, repo_name, title):
         return None
 
 
-def _file_review_followups(gh_current, repo_name, gh_repo, issue, issue_id, critique):
+def _file_review_followups(gh_current, repo_name, gh_repo, issue, issue_id, critique,
+                           reviews=None):
     """File a review's non-blocking 'Follow-ups' as separate GitHub issues.
 
     A reviewer that Approves may still list corner cases under 'Follow-ups'
@@ -4505,10 +4552,13 @@ def _file_review_followups(gh_current, repo_name, gh_repo, issue, issue_id, crit
     is never held up or failed by filing. Deduplicated twice: against this
     issue's processed record (retries never refile) and against open issues
     with the same title (a re-run in another process does not duplicate
-    either). Returns the titles filed this call.
+    either). ``reviews`` is the panel's structured per-reviewer vote list;
+    when present it is parsed instead of the joined ``critique`` string so one
+    reviewer's prose can never bleed into another's items (#1129). Returns the
+    titles filed this call.
     """
     try:
-        items = _parse_review_followups(critique)
+        items = _collect_review_followups(critique, reviews)
         if not items:
             return []
         # Titles already filed for this issue, from its processed record.
@@ -7952,7 +8002,8 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                             # Non-blocking by contract: failures are logged, never raised.
                             if review_verdict == "Approve":
                                 _file_review_followups(gh_current, repo_name, repo_obj,
-                                                       issue, issue_id, critique)
+                                                       issue, issue_id, critique,
+                                                       review.get("reviews"))
 
                             # Rejected: pass the critique to the next attempt.
                             if review_verdict == "Reject":
