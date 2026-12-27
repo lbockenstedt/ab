@@ -42,10 +42,10 @@ def test_local_build_respects_lm_pool_only_false(monkeypatch):
     assert captured["config"]["lm_pool_only"] is False
 
 
-def test_local_build_defaults_to_free_pool(monkeypatch):
-    """Without an explicit pin the build defaults to the free pool (LM + free NIM/OpenRouter)."""
+def test_local_build_defaults_to_pool_only(monkeypatch):
+    """Without an explicit pin the build stays pool-only (the safe default)."""
     captured = _run_local_build(monkeypatch, {"lm_llm_tasks": {"fix": "coding"}})
-    assert captured["config"]["lm_pool_only"] is False
+    assert captured["config"]["lm_pool_only"] is True
 
 
 def test_local_build_keeps_pool_only_when_set_true(monkeypatch):

@@ -3896,8 +3896,8 @@ class LmPoolDeferred(LmPoolUnavailable):
 
 
 def lm_pool_only(config):
-    """Return True only when explicitly pinned to LM pool; default False (free pool: LM + NIM + OpenRouter :free)."""
-    return bool((config or {}).get("lm_pool_only", False))
+    """True (the default) when LM-routed tasks must run on the pool and never fall to cloud."""
+    return (config or {}).get("lm_pool_only", True) is not False
 
 
 def _lm_try(target, prompt, response_format=None, request_scope=None, *, task_id=None):
@@ -3962,7 +3962,7 @@ def lm_complete(lm_task, prompt, system_prompt, config, defer_local=False,
         def complete_turn(serialized):
             """Keep every tool turn local and propagate queue/unknown outcomes."""
             return lm_complete(lm_task, serialized, POOL_TOOL_SYSTEM,
-                               {**(config or {}), "lm_pool_only": lm_pool_only(config), "lm_pool_wait_s": 0},
+                               {**(config or {}), "lm_pool_only": True, "lm_pool_wait_s": 0},
                                defer_local=True, response_format="json", request_scope=request_scope,
                                task_id=effective_task_id)
 
@@ -3990,13 +3990,12 @@ def lm_complete(lm_task, prompt, system_prompt, config, defer_local=False,
             return text
         if code == "dispatch_outcome_unknown":
             raise LmPoolDispatchUnknown("LM pool %s dispatch outcome unknown" % target)
-        # Free-pool mode: on LM pool miss/busy, return None so NIM and OpenRouter :free can serve.
-        if code in (
-                "no_capacity", "no_hub", "request_running", "request_status_unavailable", "not_configured"):
-            return None
+        if defer_local and only and code in (
+                "no_capacity", "no_hub", "request_running", "request_status_unavailable"):
+            raise LmPoolDeferred("Waiting for eligible local capacity for %s (%s)" % (target, code))
         if not only:
             return None
-        if time.monotonic() >= deadline:
+        if code == "not_configured" or time.monotonic() >= deadline:
             raise LmPoolUnavailable("LM pool %s unavailable: %s" % (target, code))
         time.sleep(max(1.0, float((config or {}).get("lm_pool_poll_s", 15))))
 
