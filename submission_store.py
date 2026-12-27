@@ -19,6 +19,11 @@ _MAX_PENDING = 100
 _MAX_PENDING_PER_KEY = 10
 _MAX_PENDING_BYTES = 10_000_000
 _ACTIVE_STATUSES = frozenset(("quarantined", "publishing", "publication_unknown", "publication_failed"))
+# Per-attempt state that must never survive a terminal transition (published or rejected).
+# Popping an absent field is a no-op, so records from older store revisions that carried
+# fields like publication_failures clean up identically.
+_TRANSIENT_FIELDS = ("publication_failures", "publication_attempt", "publication_retry_at",
+                     "review_attempt", "review_retry_at", "partial_reviews")
 _LOCK = threading.RLock()
 
 
@@ -446,6 +451,12 @@ class SubmissionStore:
                         and record.get("patch_sha256") == claim.get("patch_sha256")
                         and hashlib.sha256(claim.get("patch", "").encode()).hexdigest() == claim.get("patch_sha256"))
 
+    @staticmethod
+    def _clear_transient_fields(record):
+        """Drop per-attempt state so a terminal record never lingers with it."""
+        for field in _TRANSIENT_FIELDS:
+            record.pop(field, None)
+
     def finish_publication(self, submission_id, attempt, status, message=None, pr_url=None, now=None):
         """Record a fenced result; ambiguous remote writes are never replayed."""
         if status not in ("quarantined", "published", "publication_unknown", "publication_failed"):
@@ -472,6 +483,7 @@ class SubmissionStore:
                 record["pr_url"] = pr_url
             if status == "published":
                 record.pop("patch", None)
+                self._clear_transient_fields(record)
             self._write(self.path, data)
             return True
 
@@ -503,8 +515,7 @@ class SubmissionStore:
             record["rejected_by"] = actor
             record["rejected_at"] = int(time.time())
             record["review_status"] = "cancelled"
-            record.pop("review_attempt", None)
-            record.pop("partial_reviews", None)
+            self._clear_transient_fields(record)
             record.pop("patch", None)
             self._write(self.path, data)
             return "rejected"

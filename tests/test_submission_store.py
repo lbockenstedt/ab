@@ -157,3 +157,52 @@ def test_rejection_retains_audit_and_retry_status(store):
     assert "patch" not in store.admin_get(submission_id)
     assert "rejected_by" not in store.status(token, submission_id)
     assert store.submit(token, "example/lm", "Change", "Intent", "patch", "request", BASE) == (submission_id, False, "rejected")
+
+
+TRANSIENT_FIELDS = ("publication_failures", "publication_attempt", "publication_retry_at",
+                    "review_attempt", "review_retry_at", "partial_reviews")
+
+
+def seed_transient_fields(store, submission_id):
+    """Stamp per-attempt state onto the persisted record, as a retried publisher would."""
+    with open(store.path, encoding="utf-8") as source:
+        data = json.load(source)
+    data["submissions"][submission_id].update({
+        "publication_failures": ["github unavailable", "github unavailable"],
+        "publication_attempt": "stale-attempt",
+        "publication_retry_at": 1,
+        "review_attempt": "stale-review",
+        "review_retry_at": 1,
+        "partial_reviews": {"task": {"prompt_hash": "hash", "vote": "Approve"}},
+    })
+    with open(store.path, "w", encoding="utf-8") as target:
+        json.dump(data, target)
+
+
+def test_rejection_clears_transient_publication_fields(store):
+    """A rejected record keeps its audit metadata but never per-attempt state."""
+    _, token = issue(store, "Alice", ["example/lm"])
+    submission_id, _, _ = store.submit(token, "example/lm", "Change", "Intent", "patch", "request", BASE)
+    seed_transient_fields(store, submission_id)
+    assert store.reject(submission_id, "admin") == "rejected"
+    record = store.admin_get(submission_id)
+    assert all(field not in record for field in TRANSIENT_FIELDS)
+    assert record["rejected_by"] == "admin"
+    assert record["review_status"] == "cancelled"
+    assert "patch" not in record
+
+
+def test_published_record_clears_transient_publication_fields(store):
+    """Publishing clears the same per-attempt state and keeps the PR result."""
+    _, token = issue(store, "Alice", ["example/lm"])
+    submission_id, _, _ = store.submit(token, "example/lm", "Change", "Intent", "patch", "request", BASE)
+    seed_transient_fields(store, submission_id)
+    store.set_publication_enabled(True, "admin")
+    claim = store.claim_publication(now=2)
+    assert claim
+    assert store.finish_publication(submission_id, claim["publication_attempt"], "published",
+                                    pr_url="https://github.com/example/lm/pull/1", now=3)
+    record = store.admin_get(submission_id)
+    assert all(field not in record for field in TRANSIENT_FIELDS)
+    assert record["pr_url"].endswith("/pull/1")
+    assert "patch" not in record
