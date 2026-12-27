@@ -3896,8 +3896,8 @@ class LmPoolDeferred(LmPoolUnavailable):
 
 
 def lm_pool_only(config):
-    """True (the default) when LM-routed tasks must run on the pool and never fall to cloud."""
-    return (config or {}).get("lm_pool_only", True) is not False
+    """Return True only when explicitly pinned to LM pool; default False (free pool: LM + NIM + OpenRouter :free)."""
+    return bool((config or {}).get("lm_pool_only", False))
 
 
 def _lm_try(target, prompt, response_format=None, request_scope=None, *, task_id=None):

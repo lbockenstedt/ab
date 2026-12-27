@@ -2926,12 +2926,11 @@ def _run_reviewer_turn(prompt, system_prompt, reviewer_candidate, task_id, repo,
         def complete_turn(serialized):
             """Use the pinned local role without retrying completed or unknown jobs."""
             task = reviewer_candidate["lm_task"]
-            # Respect the operator's lm_pool_only pin (default on): with it off a
-            # busy pool must spill over to the free cloud tiers, not hold this turn.
+            # Default to free-pool spillover (LM pool + free NIM/OpenRouter) unless explicitly pinned.
             return llm_client.lm_complete(
                 task, serialized, POOL_TOOL_SYSTEM,
                 {**config, "lm_llm_tasks": {task: task},
-                 "lm_pool_only": config.get("lm_pool_only", True), "lm_pool_wait_s": 0},
+                 "lm_pool_only": config.get("lm_pool_only", False), "lm_pool_wait_s": 0},
                 defer_local=True, response_format="json", request_scope=task_id)
 
         local_adapter = PoolToolAdapter(complete_turn, review_file_alias=True)
