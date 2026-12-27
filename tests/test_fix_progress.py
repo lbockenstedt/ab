@@ -239,6 +239,32 @@ def test_cap_check_and_write_are_serialized_under_the_lock():
     assert ranks["late_kind"] == 3
 
 
+def test_malformed_records_cannot_crash_the_unknown_kind_path():
+    """Review follow-up #1177 (#883): the unknown-kind path must degrade for
+    records that cannot even be looked up — a non-dict failure has no ``.get``
+    (AttributeError) and an unhashable kind cannot be tested for membership
+    (TypeError). Both are rejected like any out-of-vocabulary kind: unscored,
+    no evidence, no crash. Fleet rule 9.1: this test fails without the
+    hardening in ``record()``.
+    """
+    progress = FixProgress("request")
+    for malformed in ("no_edits", 42, ["no_edits"], True,
+                      {"kind": ["no_edits"]}, {"kind": {"a": 1}},
+                      {"kind": 123}, {"kind": None}, {}):
+        assert not progress.record(malformed)
+    # Nothing leaked into the evidence pipeline (the #1158 guarantee holds).
+    assert not progress.data["events"]
+    assert progress.data["stagnant"] == 0
+    assert progress.data["best"] is None
+    assert not progress.data["free_attempts"]
+    assert not progress.data["cloud_attempts"]
+    assert not progress.cloud_allowed({})
+    # A well-formed unknown kind is still rejected; a known kind still scores.
+    assert not progress.record({"kind": "brand_new_kind"})
+    assert progress.record({"kind": "no_edits"})
+    assert len(progress.data["events"]) == 1
+
+
 def test_concurrent_writers_cannot_push_the_vocabulary_past_the_cap():
     """Review follow-up #1178 (#883): many threads race to add new kinds at
     once; the lock serializes check-then-write, so the vocabulary lands exactly

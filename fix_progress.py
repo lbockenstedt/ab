@@ -79,16 +79,23 @@ class FixProgress:
             }
 
     def record(self, failure, provider="lm", model=None, cost_tier=None):
-        """Count completed model failures only; capacity, dispatch and infrastructure are not progress."""
-        kind = failure.get("kind")
+        """Count completed model failures only; capacity, dispatch and infrastructure are not progress.
+
+        Malformed records degrade into the unknown-kind path instead of crashing
+        (issue #1177): a non-dict failure has no ``.get``, and an unhashable kind
+        cannot be looked up in the vocabulary at all. Both are rejected like any
+        out-of-vocabulary kind — unscored, no evidence.
+        """
+        record = failure if isinstance(failure, dict) else {}
+        kind = record.get("kind")
         ranks = _FAILURE_KIND_RANKS
-        if kind not in ranks:
+        if not isinstance(kind, str) or kind not in ranks:
             return False
-        receipts = sorted(failure.get("receipt_ids") or [])
+        receipts = sorted(record.get("receipt_ids") or [])
         if receipts and any(event.get("receipt_ids") == receipts for event in self.data["events"]):
             return False
         # A higher reached gate wins; within failed tests, fewer failures wins.
-        detail = str(failure.get("detail") or "")
+        detail = str(record.get("detail") or "")
         failed = re.search(r"\b(\d+)\s+failed\b", detail)
         quality = -int(failed[1]) if failed and ranks[kind] == 3 else -1_000_000
         score = [ranks[kind], quality]
