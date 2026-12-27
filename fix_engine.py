@@ -4468,6 +4468,19 @@ def _is_null_followup(item):
     return bool(_FOLLOWUP_NULL_RE.match(str(item or "")))
 
 
+def _is_content_free_followup(item):
+    """True when a captured value carries no letter or digit at all.
+
+    A reviewer response truncated mid-markdown can end right after a bold
+    open ("Follow-ups:" plus a dangling "**"), and the artifact used to be
+    filed as a real corner case -- issue #1157 ("Review follow-up (#882):
+    **") is exactly such a filing: its entire quoted item is "**". An item
+    with no alphanumeric content describes nothing; drop it instead of
+    filing noise.
+    """
+    return not any(ch.isalnum() for ch in str(item or ""))
+
+
 def _parse_review_followups(critique):
     """The reviewer's non-blocking 'Follow-ups' items from a critique, one per line.
 
@@ -4478,7 +4491,9 @@ def _parse_review_followups(critique):
     header as a bare line ("Follow-ups", "**Follow-ups**", "- Follow-ups") or
     with an inline item ("Follow-ups: a"); items are bullet/number lines.
     Null answers ("Follow-ups: None", "**None.**", "N/A") mean there is
-    nothing to file and are dropped (#1129). Stops at the first non-item line
+    nothing to file and are dropped (#1129). Truncated-response artifacts
+    with no letter or digit at all (a dangling "**") are dropped too
+    (#1157). Stops at the first non-item line
     after the header, so unrelated prose is never mistaken for a follow-up.
     Dedupes (reviewers may list the same case twice) and caps at
     ``_FOLLOWUP_FILE_MAX``.
@@ -4492,7 +4507,8 @@ def _parse_review_followups(critique):
         if m:
             in_section = True
             rest = (m.group(1) or "").strip()
-            if rest and not _is_null_followup(rest):
+            if rest and not _is_null_followup(rest) \
+                    and not _is_content_free_followup(rest):
                 items.append(rest)
             continue
         if not in_section or not line.strip():
@@ -4500,7 +4516,8 @@ def _parse_review_followups(critique):
         m = _FOLLOWUP_ITEM_RE.match(line)
         if m:
             item = m.group(1).strip()
-            if item and not _is_null_followup(item):
+            if item and not _is_null_followup(item) \
+                    and not _is_content_free_followup(item):
                 items.append(item)
         else:
             break  # The section ended; anything after it is not a follow-up.

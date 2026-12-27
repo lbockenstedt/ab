@@ -24,7 +24,8 @@ import re
 
 import pytest
 
-_FE_FUNCS = {"_is_null_followup", "_parse_review_followups", "_collect_review_followups"}
+_FE_FUNCS = {"_is_null_followup", "_is_content_free_followup",
+             "_parse_review_followups", "_collect_review_followups"}
 _FE_ASSIGNS = {"_FOLLOWUP_FILE_MAX", "_FOLLOWUP_HEADER_RE", "_FOLLOWUP_ITEM_RE",
                "_FOLLOWUP_NULL_RE", "_REVIEWER_JOIN_RE"}
 
@@ -125,6 +126,46 @@ def test_null_word_followed_by_words_is_a_real_item(fe, item):
 def test_is_null_followup_tolerates_none_and_empty(fe):
     assert fe["_is_null_followup"](None) is False
     assert fe["_is_null_followup"]("") is False
+
+
+# ── the #1157 regression: content-free artifacts are not follow-ups ────────
+# A reviewer response truncated mid-markdown can end right after a bold open
+# ("Follow-ups:" plus a dangling "* **"); the parser used to file the artifact
+# as a real corner case and the engine filed issue #1157
+# ("Review follow-up (#882): **") whose entire quoted item is "**". An item
+# with no letter or digit describes nothing and must never file.
+
+@pytest.mark.parametrize("value", ["**", "***", "__", "()", ":", "•", "??", "-"])
+def test_content_free_values_are_content_free(fe, value):
+    assert fe["_is_content_free_followup"](value) is True
+
+
+@pytest.mark.parametrize("value", [
+    "None", "watch the rate limit", "C++", "the 42nd path", "é",
+])
+def test_real_values_are_not_content_free(fe, value):
+    assert fe["_is_content_free_followup"](value) is False
+
+
+@pytest.mark.parametrize("critique", [
+    # Truncated right after a bold bullet opens: the exact #1157 artifact.
+    "The fix is correct.\nFollow-ups:\n* **",
+    "The fix is correct.\nFollow-ups:\n- **",
+    # Truncated right after the header's colon.
+    "Approve.\nFollow-ups: **",
+    "Approve.\n**Follow-ups:** **",
+])
+def test_issue_1157_truncated_artifact_files_nothing(fe, critique):
+    assert fe["_parse_review_followups"](critique) == []
+
+
+def test_bold_real_item_still_files(fe):
+    # The artifact drop is content-scoped, not bold-scoped: a real item that
+    # merely starts with bold markers still files.
+    critique = ("Follow-ups:\n"
+                "- **Edge case**: the parser may misfire on unescaped quotes")
+    assert fe["_parse_review_followups"](critique) == [
+        "**Edge case**: the parser may misfire on unescaped quotes"]
 
 
 # ── real items still parse ──────────────────────────────────────────────────
