@@ -4441,6 +4441,12 @@ _FOLLOWUP_HEADER_RE = re.compile(
     re.IGNORECASE)
 # One follow-up line: "- a", "* a", "• a", "1. a" or "1) a".
 _FOLLOWUP_ITEM_RE = re.compile(r"^\s*(?:[-*•]|\d{1,2}[.)])\s+(.+?)\s*$")
+# A follow-up is only worth filing if it carries at least one letter/digit. A
+# line that is just markdown markers ("**", "-", "...") is a formatting
+# artifact the reviewer emitted, not a corner case; filing one produced the
+# junk issues GitHub #1097 ("Review follow-up (#1057): **") and #1174
+# ("Review follow-up (#883): **").
+_FOLLOWUP_MEANINGFUL_RE = re.compile(r"[A-Za-z0-9]")
 
 
 def _parse_review_followups(critique):
@@ -4454,7 +4460,9 @@ def _parse_review_followups(critique):
     with an inline item ("Follow-ups: a"); items are bullet/number lines.
     Stops at the first non-item line after the header, so unrelated prose is
     never mistaken for a follow-up. Dedupes (reviewers may list the same case
-    twice) and caps at ``_FOLLOWUP_FILE_MAX``.
+    twice) and caps at ``_FOLLOWUP_FILE_MAX``. Items that carry no letter/digit
+    (a stray "**" or "-" the reviewer emitted) are dropped: they are formatting
+    artifacts, not corner cases, and filing one created the junk issue #1097.
     """
     critique = str(critique or "")
     if "follow" not in critique.lower():
@@ -4477,6 +4485,10 @@ def _parse_review_followups(critique):
             break  # The section ended; anything after it is not a follow-up.
     seen, out = set(), []
     for item in items:
+        # Drop marker-only artifacts ("**", "-", "...") before dedup so they
+        # never reach the filer and become a junk issue (GitHub #1097).
+        if not _FOLLOWUP_MEANINGFUL_RE.search(item):
+            continue
         if item.lower() not in seen:
             seen.add(item.lower())
             out.append(item)
