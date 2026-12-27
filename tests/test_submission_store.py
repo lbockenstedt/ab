@@ -206,3 +206,48 @@ def test_published_record_clears_transient_publication_fields(store):
     assert all(field not in record for field in TRANSIENT_FIELDS)
     assert record["pr_url"].endswith("/pull/1")
     assert "patch" not in record
+
+
+def test_quarantined_publication_failures_stop_retrying_at_the_cap(store, monkeypatch):
+    """A persistently failing submission cannot be re-claimed forever."""
+    monkeypatch.setattr("submission_store._MAX_PUBLICATION_FAILURES", 3)
+    _, token = issue(store, "Alice", ["example/lm"])
+    submission_id, _, _ = store.submit(token, "example/lm", "Change", "Intent", "patch", "request", BASE)
+    store.set_publication_enabled(True, "admin")
+    now = 1_000
+    for expected in range(1, 4):
+        claim = store.claim_publication(now=now)
+        assert claim, "a record below the cap must remain claimable"
+        assert store.finish_publication(submission_id, claim["publication_attempt"], "quarantined",
+                                        message="github unavailable", now=now)
+        record = store.admin_get(submission_id)
+        assert len(record["publication_failures"]) == expected
+        if expected < 3:
+            assert record["publication_retry_at"] == now + 120
+        now += 120
+    record = store.admin_get(submission_id)
+    assert "publication_retry_at" not in record
+    assert "retries exhausted" in record["publication_message"]
+    # The cap is enforced at the claim gate, so no future time re-opens the loop.
+    assert store.claim_publication(now=10**9) is None
+
+
+def test_publication_unknown_is_held_and_never_reclaimed(store):
+    """An unknown publication outcome is terminal; no automatic retry can loop."""
+    _, token = issue(store, "Alice", ["example/lm"])
+    submission_id, _, _ = store.submit(token, "example/lm", "Change", "Intent", "patch", "request", BASE)
+    store.set_publication_enabled(True, "admin")
+    claim = store.claim_publication(now=1)
+    assert claim
+    assert store.finish_publication(submission_id, claim["publication_attempt"], "publication_unknown",
+                                    message="inspect GitHub", now=2)
+    record = store.admin_get(submission_id)
+    assert record["status"] == "publication_unknown"
+    assert "publication_retry_at" not in record
+    # The claim gate only accepts quarantined records, at any point in the future.
+    assert store.claim_publication(now=10**9) is None
+    assert store.admin_get(submission_id)["status"] == "publication_unknown"
+    # A stale fenced result cannot resurrect the held record.
+    assert not store.finish_publication(submission_id, "stale-attempt", "quarantined", now=3)
+    # An administrator can still reject the held record.
+    assert store.reject(submission_id, "admin") == "rejected"

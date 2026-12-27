@@ -18,6 +18,9 @@ _MAX_PATCH = 1_000_000
 _MAX_PENDING = 100
 _MAX_PENDING_PER_KEY = 10
 _MAX_PENDING_BYTES = 10_000_000
+# Consecutive retryable publication outcomes after which a record stops being
+# re-claimed automatically; an administrator must resolve it from there.
+_MAX_PUBLICATION_FAILURES = 5
 _ACTIVE_STATUSES = frozenset(("quarantined", "publishing", "publication_unknown", "publication_failed"))
 # Per-attempt state that must never survive a terminal transition (published or rejected).
 # Popping an absent field is a no-op, so records from older store revisions that carried
@@ -414,8 +417,11 @@ class SubmissionStore:
                 return None
             data = self._read_submissions()
             for record in data["submissions"].values():
+                # A record whose tracked failures reach the cap is never claimed
+                # again, so a persistently failing submission cannot loop forever.
                 if (record.get("status") != "quarantined"
-                        or record.get("publication_retry_at", 0) > now):
+                        or record.get("publication_retry_at", 0) > now
+                        or len(record.get("publication_failures") or []) >= _MAX_PUBLICATION_FAILURES):
                     continue
                 key = keys["keys"].get(record.get("key_id"))
                 patch = record.get("patch")
@@ -472,7 +478,18 @@ class SubmissionStore:
             record.pop("publication_attempt", None)
             record["publication_updated_at"] = now
             if status == "quarantined":
-                record["publication_retry_at"] = now + 120
+                # Track each retryable outcome and stop scheduling retries at
+                # the cap; the claim gate skips exhausted records, so a
+                # persistently failing submission can never loop indefinitely.
+                failures = record.get("publication_failures") or []
+                failures = (failures + [message or "publication failed"])[-_MAX_PUBLICATION_FAILURES:]
+                record["publication_failures"] = failures
+                if len(failures) >= _MAX_PUBLICATION_FAILURES:
+                    record.pop("publication_retry_at", None)
+                    note = "publication retries exhausted; administrator action required"
+                    message = f"{message}; {note}" if message else note
+                else:
+                    record["publication_retry_at"] = now + 120
             else:
                 record.pop("publication_retry_at", None)
             if message:
