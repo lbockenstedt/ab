@@ -344,7 +344,7 @@ def test_every_page_keeps_its_url_under_one_of_four_tabs(client, monkeypatch, pa
     if tab == "Settings":
         sections = set(re.findall(r'<section id="([^"]+)" data-settings-section', resp.text))
         buttons = re.findall(r'data-tab="([^"]+)"', nav)
-        assert len(buttons) == 12 and len(set(buttons)) == 12
+        assert len(buttons) == 14 and len(set(buttons)) == 14
         assert set(buttons) == sections
     else:
         assert 'data-tab="sec-github"' not in nav
