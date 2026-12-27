@@ -168,7 +168,13 @@ def publish(store, claim):
         raise
     except (GithubException, OSError, TimeoutError) as error:
         status = "publication_unknown" if write_attempted else "quarantined"
-        raise PublicationError("GitHub publication could not be confirmed", status) from error
+        detail = ""
+        if isinstance(error, GithubException):
+            detail = "GitHub HTTP %s" % error.status
+        else:
+            detail = type(error).__name__
+        logger.warning("Publication attempt failed (%s): %s", status, detail)
+        raise PublicationError("GitHub publication could not be confirmed: " + detail, status) from error
     finally:
         github.close()
 
