@@ -18,6 +18,7 @@ call time, by which point main has re-exported app_state's `state`).
 """
 import collections
 import contextlib
+import dataclasses
 import json
 import os
 import random
@@ -990,6 +991,16 @@ _OPENROUTER_FREE_COOLDOWN_SECONDS = 300      # 5 minutes default for exhausted O
 _OPENROUTER_FREE_MIN_COOLDOWN_SECONDS = 60   # 1 minute floor
 _OPENROUTER_FREE_MAX_COOLDOWN_SECONDS = 900  # 15 minute cap so AB retries OpenRouter :free promptly
 _OPENROUTER_FREE_MAX_ATTEMPTS = 4            # cap :free rotation per call before LM-worker fallback
+
+
+def provider_priority_order(config):
+    """The configured free-pool provider priority — ("free_cloud", "lm_pool") or
+    ("lm_pool", "free_cloud") — or () when the setting is absent/invalid.
+
+    Backward compatible: () means the picker keeps its legacy performance
+    ordering (and the legacy ``openrouter_free_first`` knob keeps governing the
+    free-first shortcuts). See config_store.normalize_provider_priority_order."""
+    return config_store.normalize_provider_priority_order((config or {}).get("provider_priority_order"))
 
 
 def openrouter_free_first_enabled(config):
@@ -3472,6 +3483,13 @@ def _call_llm_with_requirements(reqs, prompt, system_prompt, messages, tools, st
     if config.get("model_min_samples") is not None:
         tuning["min_samples"] = config.get("model_min_samples")
     picker_candidates = _apply_capability_floor(candidates, config)
+    # Explicit provider priority order (Settings -> Models & Ladders): when the
+    # operator set it, band the tier so the preferred free-pool group (free
+    # cloud vs LM pool) is tried first and the other only as a fallback. An
+    # absent/invalid setting yields () and leaves the legacy ordering untouched.
+    _prio = provider_priority_order(config)
+    if _prio and not reqs.provider_order:
+        reqs = dataclasses.replace(reqs, provider_order=_prio)
     selection = model_selection.select_model(reqs, picker_candidates, perf, tuning)
 
     # Try the winner first, then the alternatives.
@@ -4029,29 +4047,21 @@ def openrouter_free_candidates(config, exclude_models=(), requirements=None):
     return out
 
 
-def try_openrouter_free(prompt, system_prompt, config, *, messages=None, tools=None,
-                        task_id=None, used_model_out=None, exclude_models=(),
-                        requirements=None, repo_checkout_path=None,
-                        enable_native_tools=False, profile="readonly",
-                        json_schema=None, stream=False):
-    """Try OpenRouter :free (Nemotron-first), rotating on exhaustion/429 until
-    one succeeds or all :free candidates are exhausted/cooling down (returns None)."""
-    # Honor the operator's opt-out knob before touching external free providers.
-    if not openrouter_free_first_enabled(config):
-        return None
-    # Enumerate available OpenRouter :free candidates ordered Nemotron-first, capped per call.
-    cands = openrouter_free_candidates(
-        config, exclude_models=exclude_models, requirements=requirements,
-    )[:_openrouter_free_max_attempts(config)]
-    if not cands:
-        return None
+def _rotate_free_candidates(cands, prompt, system_prompt, config, *, messages=None,
+                            tools=None, task_id=None, used_model_out=None,
+                            repo_checkout_path=None, enable_native_tools=False,
+                            profile="readonly", json_schema=None, stream=False):
+    """Try each free candidate in order, rotating on rate-limit/exhaustion, until
+    one succeeds (returns its reply) or all are exhausted/cooling down (None).
+    Shared by try_openrouter_free (the legacy OpenRouter-only shortcut) and
+    try_free_cloud (the provider_priority_order-aware NIM + OpenRouter path)."""
     # Build chat messages when callers supply plain system/user prompts.
     if messages is None:
         messages = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": prompt},
         ]
-    # Try each :free candidate in order, rotating on rate-limit/exhaustion.
+    # Try each candidate in order, rotating on rate-limit/exhaustion.
     for c in cands:
         res, err = _try_candidate(
             c, messages, tools, bool(stream), task_id, config,
@@ -4072,12 +4082,110 @@ def try_openrouter_free(prompt, system_prompt, config, *, messages=None, tools=N
         if isinstance(used_model_out, dict):
             used_model_out.setdefault("failed_keys", []).append(c["key"])
         if err == "credit_exhausted":
-            logger.info("OpenRouter account-level credit error on %s; falling back to LM workers.",
+            logger.info("Account-level credit error on %s; falling back to the next free seat.",
                         c.get("model"))
             break
-        logger.info("OpenRouter free candidate %s unavailable (%s); rotating.",
+        logger.info("Free candidate %s unavailable (%s); rotating.",
                     c.get("model"), str(err)[:120])
     return None
+
+
+def try_openrouter_free(prompt, system_prompt, config, *, messages=None, tools=None,
+                        task_id=None, used_model_out=None, exclude_models=(),
+                        requirements=None, repo_checkout_path=None,
+                        enable_native_tools=False, profile="readonly",
+                        json_schema=None, stream=False):
+    """Try OpenRouter :free (Nemotron-first), rotating on exhaustion/429 until
+    one succeeds or all :free candidates are exhausted/cooling down (returns None)."""
+    # Honor the operator's opt-out knob before touching external free providers.
+    if not openrouter_free_first_enabled(config):
+        return None
+    # Enumerate available OpenRouter :free candidates ordered Nemotron-first, capped per call.
+    cands = openrouter_free_candidates(
+        config, exclude_models=exclude_models, requirements=requirements,
+    )[:_openrouter_free_max_attempts(config)]
+    if not cands:
+        return None
+    return _rotate_free_candidates(
+        cands, prompt, system_prompt, config, messages=messages, tools=tools,
+        task_id=task_id, used_model_out=used_model_out,
+        repo_checkout_path=repo_checkout_path, enable_native_tools=enable_native_tools,
+        profile=profile, json_schema=json_schema, stream=stream,
+    )
+
+
+def _free_cloud_sort_key(candidate):
+    """Priority order inside the free-cloud group: NVIDIA NIM first, then
+    OpenRouter Nemotron :free, then other OpenRouter :free models, with the
+    generic "openrouter/free" router last."""
+    provider = (candidate.get("provider") or "").lower().strip()
+    model = (candidate.get("model") or "").lower().strip()
+    caps = candidate.get("caps") or {}
+    rank = model_registry.capability_rank(caps)
+    if provider == "nvidia":
+        bucket = 0
+    elif "nemotron" in model:
+        bucket = 1
+    elif model == "openrouter/free":
+        bucket = 3
+    else:
+        bucket = 2
+    return (bucket, -rank, model)
+
+
+def free_cloud_candidates(config, exclude_models=(), requirements=None):
+    """Return available FREE-CLOUD candidates — NVIDIA NIM plus OpenRouter :free
+    models — ordered NIM-first, then OpenRouter Nemotron :free.
+
+    This is the free-first seat list for an explicit ``provider_priority_order``
+    of ("free_cloud", "lm_pool"): it honors caller exclusions, routing gates
+    (pin/restrict) and hard capability limits, and returns [] when the LM pool
+    is ordered first (the operator asked for the pool to be tried before any
+    free cloud seat)."""
+    if provider_priority_order(config) == ("lm_pool", "free_cloud"):
+        return []
+    try:
+        candidates = _enumerate_candidates(config)
+    except Exception as e:  # noqa: BLE001 - discovery failure must not block fallback
+        logger.debug("free_cloud_candidates: enumeration failed: %s", e)
+        return []
+    out = []
+    for c in candidates:
+        if not c.get("available", True):
+            continue
+        if model_registry.provider_group(c.get("provider"), c.get("model")) != "free_cloud":
+            continue
+        if exclude_models and model_selection.is_excluded(c, exclude_models):
+            continue
+        if requirements is not None:
+            if model_selection._routing_exclusion(c, requirements) is not None:
+                continue
+            if not model_selection._passes_capability(c.get("caps") or {}, requirements):
+                continue
+        out.append(c)
+    out.sort(key=_free_cloud_sort_key)
+    return out
+
+
+def try_free_cloud(prompt, system_prompt, config, *, messages=None, tools=None,
+                   task_id=None, used_model_out=None, exclude_models=(),
+                   requirements=None, repo_checkout_path=None,
+                   enable_native_tools=False, profile="readonly",
+                   json_schema=None, stream=False):
+    """Try the free-cloud seats (NVIDIA NIM, then OpenRouter :free Nemotron-first),
+    rotating on exhaustion/429 until one succeeds or all are cooling down
+    (returns None so the caller falls back to the LM pool)."""
+    cands = free_cloud_candidates(
+        config, exclude_models=exclude_models, requirements=requirements,
+    )[:_openrouter_free_max_attempts(config)]
+    if not cands:
+        return None
+    return _rotate_free_candidates(
+        cands, prompt, system_prompt, config, messages=messages, tools=tools,
+        task_id=task_id, used_model_out=used_model_out,
+        repo_checkout_path=repo_checkout_path, enable_native_tools=enable_native_tools,
+        profile=profile, json_schema=json_schema, stream=stream,
+    )
 
 
 def call_llm(prompt, system_prompt="You are a helpful AI assistant.", task_id=None, messages=None, tools=None, stream=None,
@@ -4118,17 +4226,26 @@ def call_llm(prompt, system_prompt="You are a helpful AI assistant.", task_id=No
     # autonomous-engine defaults (LLM_TIMEOUT=900, LLM_MAX_RETRIES=5). Defaults
     # to the on-disk config for every existing caller.
     config = config if config is not None else load_config()
-    # Free-first for LM-routed tasks: try OpenRouter :free (Nemotron priority,
-    # gated by openrouter_free_first) until exhausted/cooling down, then fall back
-    # to LabManager LLM workers.
+    # Free-first for LM-routed tasks. An explicit provider_priority_order governs
+    # when set: ("free_cloud", "lm_pool") tries the free-cloud seats (NVIDIA NIM +
+    # OpenRouter :free) until exhausted/cooling down, then the LM pool;
+    # ("lm_pool", "free_cloud") goes straight to the pool. Absent setting: the
+    # legacy openrouter_free_first knob (OpenRouter-only) keeps governing.
     if lm_task and not (messages or tools or repo_checkout_path or enable_native_tools or stream):
-        if openrouter_free_first_enabled(config):
-            text = try_openrouter_free(
-                prompt, system_prompt, config, task_id=task_id,
-                used_model_out=used_model_out, requirements=requirements,
-            )
-            if text is not None:
-                return text
+        _prio = provider_priority_order(config)
+        if _prio != ("lm_pool", "free_cloud"):
+            _free_fn = None
+            if _prio:
+                _free_fn = try_free_cloud
+            elif openrouter_free_first_enabled(config):
+                _free_fn = try_openrouter_free
+            if _free_fn is not None:
+                text = _free_fn(
+                    prompt, system_prompt, config, task_id=task_id,
+                    used_model_out=used_model_out, requirements=requirements,
+                )
+                if text is not None:
+                    return text
         text = lm_complete(lm_task, prompt, system_prompt, config, defer_local=defer_local, task_id=task_id)
         if text is not None:
             if isinstance(used_model_out, dict):
@@ -4357,6 +4474,11 @@ def llm_diag(preset=None, overrides=None, config=None):
         entry = {"label": label, "description": description}
         try:
             reqs = _diag_reqs(kwargs, overrides)
+            # Mirror the live path: an explicit provider_priority_order bands
+            # the picker the same way here, so the dry run stays truthful.
+            _prio = provider_priority_order(config)
+            if _prio and not reqs.provider_order:
+                reqs = dataclasses.replace(reqs, provider_order=_prio)
             res = model_selection.explain_selection(reqs, picker_candidates, perf)
             entry.update(res)
         except Exception as ex:  # noqa: BLE001 — one bad preset never sinks the report

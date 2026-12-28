@@ -72,18 +72,38 @@ def _load_llm_free_helpers(candidates, try_fn, lm_fn=None):
         {"openrouter_free_first_enabled", "_is_openrouter_free_model",
          "_openrouter_free_cooldown_s", "_openrouter_free_sort_key",
          "_openrouter_free_max_attempts", "_is_openrouter_account_402",
-         "openrouter_free_candidates", "try_openrouter_free", "call_llm"},
+         "openrouter_free_candidates", "try_openrouter_free", "call_llm",
+         # call_llm's free-first shortcut now consults the provider priority
+         # order; the real normalizer keeps the extracted path honest.
+         "provider_priority_order",
+         # try_openrouter_free's rotation loop was extracted into a shared
+         # helper (also used by try_free_cloud) — it must come along.
+         "_rotate_free_candidates"},
         {"_OPENROUTER_FREE_COOLDOWN_SECONDS",
          "_OPENROUTER_FREE_MIN_COOLDOWN_SECONDS",
          "_OPENROUTER_FREE_MAX_COOLDOWN_SECONDS",
          "_OPENROUTER_FREE_MAX_ATTEMPTS"},
     )
     import model_selection
+    # The REAL provider-priority normalizer, ast-extracted from config_store.py
+    # (importing config_store imports main — a circular import this file
+    # deliberately avoids; the function only needs PROVIDER_PRIORITY_GROUPS).
+    _cs_src = open("config_store.py", encoding="utf-8").read()
+    _cs_ns = {}
+    for _node in ast.parse(_cs_src).body:
+        if (isinstance(_node, ast.FunctionDef)
+                and _node.name == "normalize_provider_priority_order") or (
+                isinstance(_node, ast.Assign)
+                and any(getattr(_t, "id", "") == "PROVIDER_PRIORITY_GROUPS"
+                        for _t in _node.targets)):
+            exec(ast.get_source_segment(_cs_src, _node), _cs_ns)
     ns = {
         "re": __import__("re"),
         "logger": _NoLog(),
         "model_registry": model_registry,
         "model_selection": model_selection,
+        "config_store": types.SimpleNamespace(
+            normalize_provider_priority_order=_cs_ns["normalize_provider_priority_order"]),
         "_enumerate_candidates": lambda cfg: list(candidates),
         "_try_candidate": try_fn,
         "lm_complete": lm_fn or (lambda *a, **k: None),

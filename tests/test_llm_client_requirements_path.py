@@ -34,6 +34,10 @@ def _load_ns():
         "_provider_configured", "_provider_is_nokey", "_is_ollama", "_is_ollama_cloud", "_is_lmstudio", "_is_lm_pool",
         "_is_openrouter_free_model", "_openrouter_free_cooldown_s", "openrouter_free_first_enabled",
         "_openrouter_free_max_attempts", "_is_openrouter_account_402",
+        # call_llm/_call_llm_with_requirements consult the provider priority
+        # order; the real normalizer is injected below (ast-extracted from
+        # config_store.py, since importing it imports main).
+        "provider_priority_order",
         "_routed_model_dead", "_get_category_semaphore",
         # per-entry health (lm#452/#469/#444: a hard-failing entry must be
         # EXCLUDED from the picker's pool, not just visible in Settings —
@@ -107,10 +111,25 @@ def _load_ns():
         return f"ok from {provider}/{model}"
 
     import os as _os
+    import dataclasses as _dataclasses
+
+    # The REAL provider-priority normalizer, ast-extracted from config_store.py
+    # (importing config_store imports main, which this harness avoids). The
+    # function only needs PROVIDER_PRIORITY_GROUPS, extracted alongside it.
+    _cs_src = open("config_store.py", encoding="utf-8").read()
+    _cs_ns = {}
+    for _node in ast.parse(_cs_src).body:
+        if (isinstance(_node, ast.FunctionDef)
+                and _node.name == "normalize_provider_priority_order") or (
+                isinstance(_node, ast.Assign)
+                and any(getattr(_t, "id", "") == "PROVIDER_PRIORITY_GROUPS"
+                        for _t in _node.targets)):
+            exec(ast.get_source_segment(_cs_src, _node), _cs_ns)
+    assert "normalize_provider_priority_order" in _cs_ns, "config_store.py normalizer not found"
 
     ns = {
         "threading": threading, "time": time, "os": _os, "re": __import__("re"),
-        "contextlib": __import__("contextlib"),
+        "contextlib": __import__("contextlib"), "dataclasses": _dataclasses,
         "logger": _NoLog(), "datetime": __import__("datetime").datetime,
         "model_registry": model_registry, "model_selection": model_selection,
         "main": type("M", (), {"state": {}})(),
@@ -122,7 +141,11 @@ def _load_ns():
             "snapshot": staticmethod(lambda store: {}),
             "load": staticmethod(lambda path: {}),
         })(),
-        "config_store": type("FakeConfigStore", (), {"LLM_PERF_FILE": "/dev/null"})(),
+        "config_store": type("FakeConfigStore", (), {
+            "LLM_PERF_FILE": "/dev/null",
+            "normalize_provider_priority_order": staticmethod(
+                _cs_ns["normalize_provider_priority_order"]),
+        })(),
         "load_config": lambda: {},
         "ai_spend": _FakeSpendGate(),
     }

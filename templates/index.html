@@ -1419,6 +1419,17 @@
                                 </div>
                         </div>
 
+                        <div class="mb-6 space-y-2">
+                            <p class="text-xs font-bold text-slate-500 mb-1">Provider priority (free pool)</p>
+                            <div class="flex items-center gap-3 mt-2">
+                                <select name="provider_priority_order" id="provider_priority_order" class="p-2 text-sm rounded border border-slate-300 outline-none focus:ring-2 focus:ring-brand" title="Which free-pool seats the picker tries first. Free Cloud First: NVIDIA NIM / OpenRouter :free before the LM worker pool — the pool is used only when the free cloud seats throttle, error or are offline. LM Pool First: the LM worker pool before free cloud. Default: the picker's legacy performance ordering (setting absent).">
+                                    <option value="" {{ 'selected' if not settings.get('provider_priority_order') else '' }}>Default — picker performance order</option>
+                                    <option value="free_cloud_first" {{ 'selected' if settings.get('provider_priority_order') == ['free_cloud', 'lm_pool'] else '' }}>Free Cloud First (NIM / OpenRouter :free → LM Pool)</option>
+                                    <option value="lm_pool_first" {{ 'selected' if settings.get('provider_priority_order') == ['lm_pool', 'free_cloud'] else '' }}>LM Pool First (LM Pool → Free Cloud)</option>
+                                </select>
+                            </div>
+                        </div>
+
                         <!-- Step B: LLM Entries -->
 <details class="mb-4 border border-slate-200 rounded-lg p-3"><summary class="cursor-pointer text-sm font-bold text-slate-600">LLM endpoints</summary>
                         <div class="mb-6">
