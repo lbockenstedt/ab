@@ -18,12 +18,21 @@ dumped onto the issue as a raw, truncated
 repr. This test pins the fix: the typed control exceptions propagate
 unchanged, while ordinary errors are still wrapped.
 
-Run:  python3 ab/test_apply_ai_fix_escalation_passthrough.py
+Run:  pytest tests/test_apply_ai_fix_escalation_passthrough.py
+  or  python3 tests/test_apply_ai_fix_escalation_passthrough.py
 """
 import ast
 import os
 import sys
 import tempfile
+from pathlib import Path
+
+# The exec'd apply_ai_fix source imports sibling modules (repo_tools, ...), so
+# the repo root must be importable whether this runs under pytest (pythonpath
+# = . in pytest.ini) or standalone (sys.path[0] is tests/ then).
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
 
 def _check(label, cond):
@@ -32,7 +41,7 @@ def _check(label, cond):
 
 
 def _load_apply_ai_fix(call_llm_stub, llm_client_stub):
-    src = open("fix_engine.py").read()
+    src = (_REPO_ROOT / "fix_engine.py").read_text(encoding="utf-8")
     tree = ast.parse(src)
     seg = None
     for node in tree.body:
@@ -98,10 +107,31 @@ class _LlmClientStub:
     def lm_complete(*a, **k):
         return None
 
+    @staticmethod
+    def provider_priority_order(_config):
+        # Legacy default: the provider_priority_order setting is absent, so
+        # apply_ai_fix's local_first branch keeps the openrouter_free_first
+        # knob's OpenRouter-only shortcut.
+        return ()
+
+    @staticmethod
+    def openrouter_free_first_enabled(_config):
+        # The legacy knob's real default is ON.
+        return True
+
+    @staticmethod
+    def try_openrouter_free(*a, **k):
+        # Nothing configured in these tests: no free reply, fall through.
+        return None
+
 
 def main():
+    with tempfile.TemporaryDirectory() as tmp:
+        return _run_checks(tmp)
+
+
+def _run_checks(tmp):
     ok = True
-    tmp = tempfile.mkdtemp()
 
     # A typed human-escalation signal must propagate UNCHANGED (not re-wrapped).
     def _raise_escalation(*a, **k):
@@ -177,44 +207,41 @@ def main():
     return 0 if ok else 1
 
 
-def test_escalation_propagates():
+def test_escalation_propagates(tmp_path):
     """LlmHumanEscalationNeeded propagates with type intact, not re-wrapped."""
     def _raise_escalation(*a, **k):
         raise _LlmClientStub.LlmHumanEscalationNeeded(
             "No candidate satisfies requirements (reqs=LlmRequirements(...))")
 
     fn = _load_apply_ai_fix(_raise_escalation, _LlmClientStub)
-    tmp = tempfile.mkdtemp()
     try:
-        fn(tmp, "some issue", files_override=["nope.py"])
+        fn(str(tmp_path), "some issue", files_override=["nope.py"])
         assert False, "expected LlmHumanEscalationNeeded to propagate"
     except _LlmClientStub.LlmHumanEscalationNeeded:
         pass
 
 
-def test_credit_exhausted_propagates():
+def test_credit_exhausted_propagates(tmp_path):
     """LLMCreditExhausted propagates with type intact."""
     def _raise_credit(*a, **k):
         raise _LlmClientStub.LLMCreditExhausted("out of credit")
 
     fn = _load_apply_ai_fix(_raise_credit, _LlmClientStub)
-    tmp = tempfile.mkdtemp()
     try:
-        fn(tmp, "some issue", files_override=["nope.py"])
+        fn(str(tmp_path), "some issue", files_override=["nope.py"])
         assert False, "expected LLMCreditExhausted to propagate"
     except _LlmClientStub.LLMCreditExhausted:
         pass
 
 
-def test_ordinary_error_is_wrapped():
+def test_ordinary_error_is_wrapped(tmp_path):
     """An ordinary exception is wrapped as 'Fix generation failed: …'."""
     def _raise_value(*a, **k):
         raise ValueError("boom")
 
     fn = _load_apply_ai_fix(_raise_value, _LlmClientStub)
-    tmp = tempfile.mkdtemp()
     try:
-        fn(tmp, "some issue", files_override=["nope.py"])
+        fn(str(tmp_path), "some issue", files_override=["nope.py"])
         assert False, "expected an exception"
     except _LlmClientStub.LlmHumanEscalationNeeded:
         assert False, "ordinary error must not be mistaken for escalation"
@@ -223,36 +250,88 @@ def test_ordinary_error_is_wrapped():
         assert "boom" in str(e)
 
 
-def test_pool_signals_propagate():
+def test_pool_signals_propagate(tmp_path):
     """LmPoolDeferred and LmPoolDispatchUnknown keep their type."""
     for exc_name in ("LmPoolDeferred", "LmPoolDispatchUnknown"):
         def _raise_pool(*a, _n=exc_name, **k):
             raise getattr(_LlmClientStub, _n)("pool signal")
 
         fn = _load_apply_ai_fix(_raise_pool, _LlmClientStub)
-        tmp = tempfile.mkdtemp()
         try:
-            fn(tmp, "some issue", files_override=["nope.py"])
+            fn(str(tmp_path), "some issue", files_override=["nope.py"])
             assert False, f"expected {exc_name} to propagate"
         except getattr(_LlmClientStub, exc_name):
             pass
 
 
-def test_plain_pool_unavailable_is_wrapped():
+def test_plain_pool_unavailable_is_wrapped(tmp_path):
     """A plain LmPoolUnavailable is wrapped as an ordinary attempt failure."""
     def _raise_plain_pool(*a, **k):
         raise _LlmClientStub.LmPoolUnavailable("LM pool x unavailable: not_configured")
 
     fn = _load_apply_ai_fix(_raise_plain_pool, _LlmClientStub)
-    tmp = tempfile.mkdtemp()
     try:
-        fn(tmp, "some issue", files_override=["nope.py"])
+        fn(str(tmp_path), "some issue", files_override=["nope.py"])
         assert False, "expected an exception"
     except _LlmClientStub.LmPoolUnavailable:
         assert False, "plain LmPoolUnavailable should be wrapped, not escape"
     except Exception as e:
         assert str(e).startswith("Fix generation failed:")
         assert "not_configured" in str(e)
+
+
+# ---------------------------------------------------------------------------
+# #1058: the pytest tests above were added assuming `_load_apply_ai_fix` and
+# `_LlmClientStub` already exist in this file (they do — they predate the
+# pytest-style tests). That assumption was implicit; these tests pin it so a
+# later rename/removal fails loudly here instead of as a confusing NameError
+# inside every test below, and so the stub cannot drift from llm_client.py.
+# ---------------------------------------------------------------------------
+
+_STUB_EXCEPTION_NAMES = (
+    "LmPoolUnavailable",
+    "LmPoolDeferred",
+    "LmPoolDispatchUnknown",
+    "LlmHumanEscalationNeeded",
+    "LLMCreditExhausted",
+)
+
+
+def test_helpers_exist():
+    """The extraction helper and client stub the tests above rely on exist."""
+    assert callable(_load_apply_ai_fix), (
+        "_load_apply_ai_fix must remain a module-level helper: every pytest "
+        "test in this file extracts apply_ai_fix through it")
+    for name in _STUB_EXCEPTION_NAMES:
+        assert hasattr(_LlmClientStub, name), f"_LlmClientStub must define {name}"
+    assert hasattr(_LlmClientStub, "lm_complete"), "_LlmClientStub must define lm_complete"
+
+
+def test_stub_mirrors_llm_client_exceptions():
+    """_LlmClientStub's exception surface matches llm_client.py exactly.
+
+    llm_client cannot be imported here (it circularly imports main, which has
+    heavy app-init side effects), so the real class names and bases are read
+    from source with ast -- the same extraction pattern as the rest of the
+    suite. If llm_client.py renames, removes, or re-parents any of these
+    exceptions, this test fails and forces the stub (and the passthrough
+    contract it pins) to be updated in the same change.
+    """
+    src = (_REPO_ROOT / "llm_client.py").read_text(encoding="utf-8")
+    wanted = set(_STUB_EXCEPTION_NAMES)
+    real = {}
+    for node in ast.parse(src).body:
+        if isinstance(node, ast.ClassDef) and node.name in wanted:
+            real[node.name] = {b.id for b in node.bases if isinstance(b, ast.Name)}
+    assert set(real) == wanted, (
+        f"llm_client.py exception surface changed: found {sorted(real)}, "
+        f"expected {sorted(wanted)} — update _LlmClientStub and _STUB_EXCEPTION_NAMES")
+    for name in wanted:
+        stub_cls = getattr(_LlmClientStub, name)
+        stub_bases = {b.__name__ for b in stub_cls.__bases__}
+        assert stub_bases == real[name], (
+            f"{name} hierarchy drift: stub bases {stub_bases}, "
+            f"llm_client bases {real[name]}")
 
 
 if __name__ == "__main__":

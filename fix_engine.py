@@ -2387,12 +2387,31 @@ def prepare_environment(repo_path):
                            attempt, SPOKE_CORE_RETRIES, result.returncode,
                            (result.stderr or result.stdout or "").strip()[-500:])
         if not provisioned:
+            # The primary clone with --filter=blob:none may fail on servers
+            # that do not support partial clones (git 2.19+ / server-side
+            # uploadpackfilter capability).  Fall back to a regular clone.
+            fallback = (f"rm -rf {SPOKE_CORE_DIRNAME} && "
+                        f"git clone --depth 1 --sparse {SPOKE_CORE_URL} "
+                        f"{SPOKE_CORE_DIRNAME} && "
+                        f"git -C {SPOKE_CORE_DIRNAME} sparse-checkout set core .github")
+            result = run_sandboxed_command(fallback, repo_path, network=True,
+                                           timeout=SANDBOX_INSTALL_TIMEOUT)
+            if _sandbox_infra_failure(result):
+                return f"{VERIFICATION_INFRA_PREFIX} {result.stderr}"
+            if result.returncode == 0 and _spoke_core_ready(repo_path):
+                provisioned = True
+            else:
+                logger.warning("lm core fallback clone also failed (rc %s): %s",
+                               result.returncode,
+                               (result.stderr or result.stdout or "").strip()[-500:])
+        if not provisioned:
             # Without BaseSpoke every test module fails to import, so the whole
             # suite errors at collection -- reported to the model as a code
             # defect that is not in the diff.
             detail = (result.stderr or result.stdout or "").strip()[-2000:]
             return (f"{VERIFICATION_INFRA_PREFIX} could not check out the lm core dependency "
-                    f"(rc {result.returncode} after {SPOKE_CORE_RETRIES} attempts): {detail}")
+                    f"(after {SPOKE_CORE_RETRIES} primary attempts + 1 fallback, "
+                    f"rc {result.returncode}): {detail}")
 
     # The fleet smoke test, for repos with a CI workflow. Re-fetched every
     # time so a fix is tested with the current script. Best-effort: without it
@@ -4507,10 +4526,21 @@ _FOLLOWUP_ITEM_RE = re.compile(r"^\s*(?:[-*•]|\d{1,2}[.)])\s+(.+?)\s*$")
 # A follow-up is only worth filing if it carries at least one letter/digit. A
 # line that is just markdown markers ("**", "-", "...") is a formatting
 # artifact the reviewer emitted, not a corner case; filing one produced the
-# junk issues GitHub #1097 ("Review follow-up (#1057): **"), #1174
-# ("Review follow-up (#883): **") and #1130 ("Review follow-up (#1066): **",
-# filed alongside the substantive #1131/#1132/#1133 from the same review).
+# junk issues GitHub #1084 ("Review follow-up (#882): **"), #1091
+# ("Review follow-up (#1081): **"), #1065 and #1097 (both "Review
+# follow-up (#1057): **"; #1065 is the earlier instance),
+# #1174 ("Review follow-up (#883): **"), #1074 ("Review follow-up (#1003): **",
+# filed from the #1003 review alongside the substantive #1075-#1078),
+# #1069 ("Review follow-up (#1007): **", filed from the #1007 review),
+# #1056 ("Review follow-up (#1050): **", filed from the #1050 review) and
+# #1130 ("Review follow-up (#1066): **", filed alongside the substantive
+# #1131/#1132/#1133 from the same review).
 _FOLLOWUP_MEANINGFUL_RE = re.compile(r"[A-Za-z0-9]")
+# The stamp the filer (_file_review_followups) puts on the first line of every
+# review-followup issue body. The filer builds its body from this constant and
+# _is_junk_review_followup (#1084) matches on it, so detection can never drift
+# from the template.
+_FOLLOWUP_BODY_MARK = "**Review follow-up** — filed automatically by the review panel."
 
 
 def _parse_review_followups(critique):
@@ -4557,6 +4587,78 @@ def _parse_review_followups(critique):
             seen.add(item.lower())
             out.append(item)
     return out[:_FOLLOWUP_FILE_MAX]
+
+
+def _is_junk_review_followup(issue):
+    """True when ``issue`` is a review-followup whose flagged corner case is a
+    marker-only formatting artifact (GitHub #1084, "Review follow-up (#882): **";
+    the same shape as #1074, "Review follow-up (#1003): **", #1069,
+    "Review follow-up (#1007): **", and #1056, "Review follow-up (#1050): **").
+
+    ``_FOLLOWUP_MEANINGFUL_RE`` stops NEW junk of this shape from being filed,
+    but the issues filed before the filter landed stay open — and the engine
+    then churns on them forever: there is no corner case to describe, so no
+    reporter can ever supply the "missing details" the non-actionable triage
+    asks for, and the issue cycles triage -> bounded retry -> ab-needs-human
+    (#1174 had to be closed by a person by hand).
+
+    Detection is deliberately narrow and provable: the body carries the filer's
+    template AND every non-empty quoted ("> ") line of the flagged content
+    carries no letter/digit — the same criterion the filer's filter uses.
+    Everything else is left alone: a substantive follow-up such as #882 ("the
+    ranks dict should be serialized alongside the events data") is never junk.
+    """
+    body = getattr(issue, "body", None) or ""
+    if _FOLLOWUP_BODY_MARK not in body:
+        return False
+    quoted = [ln.lstrip().lstrip(">").strip()
+              for ln in body.splitlines() if ln.lstrip().startswith(">")]
+    quoted = [ln for ln in quoted if ln]
+    if not quoted:
+        return False  # No provable flagged content — leave it alone.
+    return not any(_FOLLOWUP_MEANINGFUL_RE.search(ln) for ln in quoted)
+
+
+def _close_junk_review_followup(repo_obj, issue, issue_id):
+    """Close a junk review-followup artifact (GitHub #1084) and record it
+    terminal. The comment is fixed text — never model-written prose. The close
+    is attempted first: if GitHub refuses it, nothing is recorded and no
+    comment is posted, so the issue stays in the normal lane and the close is
+    attempted again on the next cycle."""
+    try:
+        issue.edit(state="closed")
+    except Exception as ce:  # noqa: BLE001 - a refused close must not record a lie
+        logger.warning("Could not close junk follow-up %s: %s",
+                       issue_id, type(ce).__name__)
+        return False, "Junk review-followup detected, but GitHub refused the close"
+    try:
+        issue.create_comment(
+            "🤖 **AppBuilder Triage**\n\nThis 'Review follow-up' issue carries only a "
+            "markdown formatting artifact where the flagged corner case should be — "
+            "there is nothing to fix, and no details can ever be supplied. The review "
+            "panel's follow-up parser now drops marker-only items, so this class of "
+            "junk issue is no longer filed. Closing as an artifact.")
+    except Exception as ce:  # noqa: BLE001 - the comment is best effort
+        logger.warning("Could not post junk-followup comment to %s: %s",
+                       issue_id, type(ce).__name__)
+    # Best effort internally: a labeling failure never undoes the close.
+    _apply_closed_label(repo_obj, issue, issue_id)
+    stamp = datetime.now().isoformat()
+
+    def record(current):
+        """Terminal 'closed' record, mirroring what the GitHub state sync writes
+        when it observes a close, so no retry lane picks the issue up again."""
+        cur = current.get(issue_id) or {}
+        current[issue_id] = {**cur,
+                             "status": "closed",
+                             "status_before_close": cur.get("status") or "non-actionable",
+                             "timestamp": stamp, "closed_at": stamp,
+                             "reason": "Junk review-followup: the flagged corner "
+                                       "case is a marker-only artifact (GitHub #1084)"}
+
+    update_processed(record)
+    update_task_state(task_id=issue_id, action="end")
+    return False, "Closed junk review-followup artifact"
 
 
 def _followup_title_exists(gh_current, repo_name, title):
@@ -4610,7 +4712,7 @@ def _file_review_followups(gh_current, repo_name, gh_repo, issue, issue_id, crit
             for lbl in ("automated-fix", "review-followup"):
                 github_ops._ensure_label(gh_repo, lbl)
             for title, item in todo:
-                body = ("🤖 **Review follow-up** — filed automatically by the review panel.\n\n"
+                body = ("🤖 " + _FOLLOWUP_BODY_MARK + "\n\n"
                         "The reviewers approved the fix but flagged this corner case as "
                         "non-blocking. It is tracked here so it is worked separately and "
                         "never holds up a fix again.\n\n"
@@ -5926,12 +6028,20 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
                                                     fallback=_fix_excl)
             if _fix_excl != tuple(requirements.exclude_models or ()):
                 requirements = dataclasses.replace(requirements, exclude_models=_fix_excl)
-        # Free-first for coding: try OpenRouter :free (Nemotron priority, rotating
-        # until exhausted) first, then fall back to the LM pool workers; a miss
-        # falls through to the cloud picker only when authorized.
+        # Free-first for coding. An explicit provider_priority_order governs when
+        # set: ("free_cloud", "lm_pool") tries the free-cloud seats (NVIDIA NIM +
+        # OpenRouter :free, rotating until exhausted) before the LM pool workers;
+        # ("lm_pool", "free_cloud") skips free cloud entirely. Absent setting: the
+        # legacy openrouter_free_first knob (OpenRouter-only) keeps governing. A
+        # miss falls through to the cloud picker only when authorized.
         if local_first:
-            _try_or_free = getattr(llm_client, "try_openrouter_free", None)
-            if callable(_try_or_free) and llm_client.openrouter_free_first_enabled(config):
+            _prio = llm_client.provider_priority_order(config)
+            _try_or_free = None
+            if _prio == ("free_cloud", "lm_pool"):
+                _try_or_free = getattr(llm_client, "try_free_cloud", None)
+            elif not _prio and llm_client.openrouter_free_first_enabled(config):
+                _try_or_free = getattr(llm_client, "try_openrouter_free", None)
+            if callable(_try_or_free):
                 _or_reply = _try_or_free(
                     prompt, "You are a master coder. Only return a JSON object.",
                     config, task_id=task_id, used_model_out=used_model_out,
@@ -5941,7 +6051,8 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
                     json_schema=_FIX_GENERATION_JSON_SCHEMA,
                 )
                 if _or_reply is not None:
-                    logger.info("Fix generated by OpenRouter free (%s); no paid cloud model used.",
+                    logger.info("Fix generated by a free cloud seat (%s/%s); no paid cloud model used.",
+                                (used_model_out or {}).get("provider"),
                                 (used_model_out or {}).get("model"))
                     return _or_reply
             if isinstance(used_model_out, dict):
@@ -7427,6 +7538,13 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                     pass
             logger.info(f"Resuming review for {issue_id} after 1 hour timeout.")
             # We will use the saved fixes later in the loop.
+
+        # A review-followup whose flagged corner case is a marker-only
+        # artifact (GitHub #1084) can never be fixed, and no reporter can ever
+        # supply the details its non-actionable triage would ask for: close it
+        # as junk before it consumes a triage or fix attempt.
+        if _is_junk_review_followup(issue):
+            return _close_junk_review_followup(repo_obj, issue, issue_id)
 
         # Surface the issue in the Status table AS SOON AS work starts, so a long CPU
         # fix isn't invisible there (it's otherwise only an Active Task until it reaches
