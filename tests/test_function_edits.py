@@ -226,7 +226,6 @@ def _capture_fix_prompt(monkeypatch, tmp_path, error_context):
         return '{"confidence": 0.9, "edits": []}'
 
     monkeypatch.setattr(fix_engine, "load_config", lambda: cfg)
-    monkeypatch.setattr(fix_engine.llm_client, "lm_pool_only", lambda c: True)
     monkeypatch.setattr(fix_engine.llm_client, "lm_complete", lm_complete)
     monkeypatch.setattr(fix_engine, "_ladder_exclusions", lambda c, excl: None)
     monkeypatch.setattr(fix_engine, "_fix_model_exclusions", lambda c, excl: ())
