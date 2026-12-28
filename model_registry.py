@@ -806,11 +806,16 @@ def upgrade_copilot_model_rules(rules):
     return _append_missing_default_rules(rules, _COPILOT_MODEL_RULE_IDS)
 
 
+#: LM worker-pool rule ID. A module-level constant so the frozenset is
+#: allocated once at import time rather than on every call.
+_LM_POOL_MODEL_RULE_IDS = frozenset({"lm-pool"})
+
+
 def upgrade_lm_pool_rule(rules):
     """Return (new_rules, added_ids): a COPY of `rules` with the LM worker-pool rule appended.
 
     Append-only and idempotent, like the other per-provider upgrades."""
-    return _append_missing_default_rules(rules, frozenset({"lm-pool"}))
+    return _append_missing_default_rules(rules, _LM_POOL_MODEL_RULE_IDS)
 
 
 #: Per-model ollama_cloud capability rules (see DEFAULT_MODEL_RULES). Appended
