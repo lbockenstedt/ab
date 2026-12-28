@@ -1,5 +1,5 @@
 """Cloud escalation depends on completed local coding evidence, never queue pressure."""
-from fix_progress import FixProgress
+from fix_progress import FixProgress, _FAILURE_KIND_RANKS
 
 
 def test_stagnation_and_advancing_gates():
@@ -64,6 +64,20 @@ def test_unknown_kinds_are_rejected_without_touching_state():
     # A rejected record leaves the gate intact: the next known kind still scores.
     assert progress.record({"kind": "no_json"}) is True
     assert [event["kind"] for event in progress.data["events"]] == ["no_json"]
+
+
+def test_missing_kind_is_rejected_and_rank_vocabulary_is_not_mutated():
+    """Fleet-rule-9.1 pin for the #883/#1114 chain: a failure with no kind (or
+    ``None``) is rejected like any out-of-vocabulary kind, ``record()`` touches
+    no state, and it never grows the hoisted ``_FAILURE_KIND_RANKS`` dict."""
+    progress = FixProgress("request")
+    vocabulary_before = dict(_FAILURE_KIND_RANKS)
+    untouched = dict(progress.data)
+    untouched["events"] = list(progress.data["events"])
+    for failure in ({}, {"kind": None}, {"kind": "not_a_real_kind"}):
+        assert progress.record(failure) is False
+    assert progress.data == untouched
+    assert dict(_FAILURE_KIND_RANKS) == vocabulary_before
 
 
 def test_recovered_receipt_cannot_count_as_a_second_local_failure():
