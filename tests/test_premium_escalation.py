@@ -287,14 +287,16 @@ from test_feature_settings_roundtrip import (  # noqa: E402
 def _fix_engine_ns():
     """fix_engine cannot be imported here (it pulls in main.py), so lift the
     premium-policy functions out of the source the same way the rest of this
-    suite lifts save_settings."""
+    suite lifts save_settings. model_families is provided because _model_allowed
+    resolves exact ids, globs and family wildcards ("Opus*") through it."""
     import fnmatch as _fnmatch
     import re as _re
+    import model_families
     src = open("fix_engine.py").read()
     tree = ast.parse(src)
     want = {"_model_allowed", "_premium_allowlist", "is_premium_fix_model",
             "_fix_allowlist", "_panel_allowlist"}
-    ns = {"fnmatch": _fnmatch, "re": _re}
+    ns = {"fnmatch": _fnmatch, "re": _re, "model_families": model_families}
     for node in tree.body:
         if isinstance(node, ast.FunctionDef) and node.name in want:
             exec(compile(ast.Module([node], []), "fix_engine.py", "exec"), ns)
@@ -383,15 +385,27 @@ def test_defaults_cover_the_models_the_operator_called_top_tier():
 def test_settings_get_pre_ticks_the_effective_allowlist():
     """The GET must render defaults ticked. Without it, saving any unrelated
     setting would submit an empty allowlist and silently un-reserve the
-    most expensive models on the roster."""
+    most expensive models on the roster.
+
+    Since the Models & Ladders rebuild the category is checkboxes ONLY: globs
+    and family wildcards ("Opus*") echo back through checked boxes under the
+    same "premium_models" name instead of a free-text field, so a save
+    round-trips every pattern the operator can see."""
     src = open("routes.py").read()
     assert "premium_model_options" in src and "premium_models_set" in src
+    # The save path still merges premium_models_extra when an API client posts
+    # it (backward compatibility), even though the template no longer renders it.
     assert "premium_models_extra" in src
     tpl = open("templates/index.html").read()
     assert 'name="premium_models"' in tpl and 'in premium_models_set %}checked' in tpl
     assert 'name="pr_remediate_premium_attempts"' in tpl
-    assert 'value="{{ premium_models_extra }}"' in tpl, (
-        "globs live only in the text field; not echoing it back drops them on save")
+    assert 'name="premium_models" value="{{ f.pattern }}"' in tpl, (
+        "family wildcards must render as checkboxes under the same name")
+    assert 'name="premium_models" value="{{ p.pattern }}"' in tpl, (
+        "saved globs/patterns must echo back as checked boxes; not echoing "
+        "them drops them on save")
+    assert 'name="premium_models_extra"' not in tpl, (
+        "the free-text field is gone: the category is checkboxes only")
 
 
 def test_the_fix_floor_admits_the_premium_tier():
