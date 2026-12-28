@@ -2435,22 +2435,43 @@ def prepare_environment(repo_path):
         # later test run.
         logger.info(f"Detected Python project ({len(reqs)} requirements file(s)). "
                     "Building sandbox venv...")
-        steps = [f"python3 -m venv {venv}", f"{venv}/bin/python3 -m pip install --upgrade pip"]
+        import shutil
+        # Every pip invocation goes through `python3 -m pip`, never the venv's
+        # bin/pip console script: a failed self-upgrade can leave that script
+        # half-uninstalled ("ERROR: Failed to restore .../bin/pip", rc 126 --
+        # issue #1190) and a broken console script would then block every
+        # later step of the chain.
+        py = f"{venv}/bin/python3"
+        # The pip upgrade is best-effort: it only speeds up modern pyproject
+        # builds, and a failed self-uninstall is exactly what corrupts the venv.
+        steps = [f"python3 -m venv {venv}",
+                 f"{py} -m pip install --upgrade pip || true"]
         for req in reqs:
             # Non-fatal, as in CI: a transient index failure must not gate the
             # merge, while a genuinely missing import still fails the tests.
-            steps.append(f"{venv}/bin/pip install -r {shlex.quote(req)} || true")
+            steps.append(f"{py} -m pip install -r {shlex.quote(req)} || true")
         if "pyproject.toml" in files:
-            steps.append(f"{venv}/bin/pip install . || true")
+            steps.append(f"{py} -m pip install . || true")
         # verify_fix runs pytest; install it explicitly so verification cannot
         # fail merely because the repo does not pin its own test runner.
-        steps.append(f"{venv}/bin/pip install pytest pytest-timeout")
+        steps.append(f"{py} -m pip install pytest pytest-timeout")
         # Run the whole chain in the sandbox.
-        result = run_sandboxed_command(" && ".join(steps), repo_path, network=True,
+        chain = " && ".join(steps)
+        result = run_sandboxed_command(chain, repo_path, network=True,
                                        timeout=SANDBOX_INSTALL_TIMEOUT)
         # Sandbox failure stops preparation.
         if _sandbox_infra_failure(result):
             return f"{VERIFICATION_INFRA_PREFIX} {result.stderr}"
+        if result.returncode != 0:
+            # A corrupted venv (a failed pip self-upgrade once left bin/pip
+            # non-executable, rc 126) can poison the entire chain. Rebuild the
+            # venv from scratch once before declaring the sandbox unusable.
+            logger.warning("Sandbox venv build failed (rc %s); rebuilding it once: %s",
+                           result.returncode,
+                           (result.stderr or result.stdout or "").strip()[-500:])
+            shutil.rmtree(os.path.join(repo_path, venv), ignore_errors=True)
+            result = run_sandboxed_command(chain, repo_path, network=True,
+                                           timeout=SANDBOX_INSTALL_TIMEOUT)
         if result.returncode != 0:
             # This chain is `&&`-joined and ends with the pytest install, so a
             # non-zero rc means the venv or the test runner is missing. Letting
