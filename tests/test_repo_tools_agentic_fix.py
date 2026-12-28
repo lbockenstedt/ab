@@ -166,6 +166,10 @@ def _load_llm_ns():
         "_routed_model_dead", "_get_category_semaphore",
         "_record_llm_failure", "_record_llm_success", "_entry_is_unhealthy",
         "_is_unsupported_model_error", "_min_capability_rank", "_apply_capability_floor",
+        # _call_llm_with_requirements consults the provider priority order; the
+        # real normalizer is injected below (ast-extracted from config_store.py,
+        # since importing it imports main).
+        "provider_priority_order",
     }
     want_assign = {
         "_ALL_SLOTS", "_CODE_SLOTS", "_LOG_SLOTS", "_REVIEW_SLOTS", "_TOOL_400_MARKERS",
@@ -211,8 +215,23 @@ def _load_llm_ns():
             return {"text": json.dumps({"confidence": 1, "edits": []}), "tool_calls": None}
         return "plain result"
 
+    # The REAL provider-priority normalizer, ast-extracted from config_store.py
+    # (importing config_store imports main, which this harness avoids). The
+    # function only needs PROVIDER_PRIORITY_GROUPS, extracted alongside it.
+    _cs_src = Path("config_store.py").read_text(encoding="utf-8")
+    _cs_ns = {}
+    for _node in ast.parse(_cs_src).body:
+        if (isinstance(_node, ast.FunctionDef)
+                and _node.name == "normalize_provider_priority_order") or (
+                isinstance(_node, ast.Assign)
+                and any(getattr(_t, "id", "") == "PROVIDER_PRIORITY_GROUPS"
+                        for _t in _node.targets)):
+            exec(ast.get_source_segment(_cs_src, _node), _cs_ns)
+    assert "normalize_provider_priority_order" in _cs_ns, "config_store.py normalizer not found"
+
     ns = {
         "threading": threading, "time": time, "os": os,
+        "dataclasses": __import__("dataclasses"),
         "logger": _NoLog(), "datetime": __import__("datetime").datetime,
         "model_registry": model_registry, "model_selection": model_selection,
         "main": type("M", (), {"state": {}})(),
@@ -223,7 +242,11 @@ def _load_llm_ns():
             "snapshot": staticmethod(lambda store: {}),
             "load": staticmethod(lambda path: {}),
         })(),
-        "config_store": type("FakeConfigStore", (), {"LLM_PERF_FILE": "local-test"})(),
+        "config_store": type("FakeConfigStore", (), {
+            "LLM_PERF_FILE": "local-test",
+            "normalize_provider_priority_order": staticmethod(
+                _cs_ns["normalize_provider_priority_order"]),
+        })(),
         "load_config": lambda: {},
         "repo_tools": repo_tools,
         # The daily spend gate stays open here; tests/test_ai_spend.py covers it.

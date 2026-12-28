@@ -15,15 +15,13 @@ the operator's hand-edited list — a background scan appending to the same
 list the operator has open in a Settings textarea is a lost-update race; two
 keys make it impossible.
 
-`match` is always a wildcard pattern (fnmatch glob or model-family wildcard
-like "Opus*"), NEVER a dated model ID. This is the direct
+`match` is always an fnmatch glob, NEVER a dated model ID. This is the direct
 lesson from the model this module replaces (model_router.py's `_DEFAULT_MODELS
 ["google"] = {}`, deliberately left empty after a pinned Gemini model ID went
 stale and 404'd every routed call account-wide) — a specific model release
 must never be required for the picker to keep working.
 """
-# re parses names and patterns; model_families matches model names against
-# rule globs (fnmatch) and family wildcards ("Opus*").
+# fnmatch matches model names against rule globs; re parses names and patterns.
 import re
 
 import model_families
@@ -72,6 +70,30 @@ def is_nokey_provider(provider):
     # Normalise the name, then check the no-key provider kinds.
     p = (provider or "").lower().strip()
     return p == "claude_cli" or is_local_provider(p)
+
+
+def provider_group(provider, model=""):
+    """Classify an endpoint into a NAMED provider-priority group, or None.
+
+    The ``provider_priority_order`` setting (Settings -> Models & Ladders) only
+    reorders these two groups against each other:
+
+      - "lm_pool"    — the LabManager worker pool (local CPU models).
+      - "free_cloud" — the free cloud seats: NVIDIA NIM, and OpenRouter's
+        ``:free`` models (a paid OpenRouter model is NOT free cloud).
+
+    Everything else (claude_cli, ollama, anthropic, ...) returns None and keeps
+    its existing performance-based position — the setting never moves it."""
+    p = (provider or "").lower().strip()
+    if _is_lm_pool(p):
+        return "lm_pool"
+    if p == "nvidia":
+        return "free_cloud"
+    if p == "openrouter":
+        m = (model or "").lower().strip()
+        if m.endswith(":free") or m == "openrouter/free":
+            return "free_cloud"
+    return None
 
 
 # Orderings used for comparing complexity levels and cost tiers (lower first).
@@ -1204,11 +1226,11 @@ def _effective_rules(config):
 
 def find_matching_rules(provider, model, config):
     """All ENABLED rules whose provider matches exactly and whose `match`
-    pattern matches the model name (case-insensitive; exact id, glob or
-    family wildcard like "Opus*"), from config["model_registry"]
+    glob matches the model name (case-insensitive), from config["model_registry"]
     (falling back to DEFAULT_MODEL_RULES if that key is absent)."""
     # Compare names case-insensitively.
     provider = (provider or "").lower().strip()
+    model_l = (model or "").lower().strip()
     out = []
     # Keep enabled rules for this provider whose glob matches the model.
     for rule in _effective_rules(config):
@@ -1216,7 +1238,7 @@ def find_matching_rules(provider, model, config):
             continue
         if (rule.get("provider") or "").lower().strip() != provider:
             continue
-        if model_families.pattern_matches(rule.get("match") or "*", model):
+        if model_families.pattern_matches(rule.get("match") or "*", model_l):
             out.append(rule)
     return out
 
