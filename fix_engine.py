@@ -2435,7 +2435,7 @@ def prepare_environment(repo_path):
         # later test run.
         logger.info(f"Detected Python project ({len(reqs)} requirements file(s)). "
                     "Building sandbox venv...")
-        steps = [f"python3 -m venv {venv}", f"{venv}/bin/pip install --upgrade pip"]
+        steps = [f"python3 -m venv {venv}", f"{venv}/bin/python3 -m pip install --upgrade pip"]
         for req in reqs:
             # Non-fatal, as in CI: a transient index failure must not gate the
             # merge, while a genuinely missing import still fails the tests.
@@ -2965,8 +2965,7 @@ def _run_reviewer_turn(prompt, system_prompt, reviewer_candidate, task_id, repo,
             # Default to free-pool spillover (LM pool + free NIM/OpenRouter) unless explicitly pinned.
             return llm_client.lm_complete(
                 task, serialized, POOL_TOOL_SYSTEM,
-                {**config, "lm_llm_tasks": {task: task},
-                 "lm_pool_only": config.get("lm_pool_only", False), "lm_pool_wait_s": 0},
+                {**config, "lm_llm_tasks": {task: task}},
                 defer_local=True, response_format="json", request_scope=task_id)
 
         local_adapter = PoolToolAdapter(complete_turn, review_file_alias=True)
@@ -4480,8 +4479,9 @@ _FOLLOWUP_ITEM_RE = re.compile(r"^\s*(?:[-*•]|\d{1,2}[.)])\s+(.+?)\s*$")
 # A follow-up is only worth filing if it carries at least one letter/digit. A
 # line that is just markdown markers ("**", "-", "...") is a formatting
 # artifact the reviewer emitted, not a corner case; filing one produced the
-# junk issues GitHub #1097 ("Review follow-up (#1057): **") and #1174
-# ("Review follow-up (#883): **").
+# junk issues GitHub #1097 ("Review follow-up (#1057): **"), #1174
+# ("Review follow-up (#883): **") and #1130 ("Review follow-up (#1066): **",
+# filed alongside the substantive #1131/#1132/#1133 from the same review).
 _FOLLOWUP_MEANINGFUL_RE = re.compile(r"[A-Za-z0-9]")
 
 
@@ -5851,15 +5851,12 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
         from model_selection import LlmRequirements
         if requirements is None:
             requirements = LlmRequirements(complexity="large", needs_structured_output=True)
-        # A fresh fix (no earlier-attempt exclusions, no pin) goes to the LM pool
-        # first; the checkout path below bypasses call_llm's lm_task routing.
-        # cloud_ok requires measured local stagnation, never an attempt number or busy worker.
-        local_first = (local_first or (llm_client.lm_pool_only(config) and not cloud_ok)
+        # A fresh fix (no earlier-attempt exclusions, no pin) goes to the free pool
+        # first; the checkout path below bypasses call_llm's lm_task routing. The
+        # picker already chooses among the unified free pool, so cloud_ok is moot.
+        local_first = (local_first
                        or not (requirements.exclude_models or requirements.pin_key or requirements.restrict))
         if requirements.pin_key or requirements.restrict in ("cloud", "claude"):
-            local_first = False
-        # Only pool-only mode changes: with it off the picker already chooses, so cloud_ok is moot.
-        if cloud_ok and llm_client.lm_pool_only(config):
             local_first = False
         requirements = dataclasses.replace(
             requirements, min_context_tokens=max(requirements.min_context_tokens, len(prompt) // 4))

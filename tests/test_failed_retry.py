@@ -55,7 +55,6 @@ def test_local_issue_routing_is_not_blocked_by_cloud_cooldowns():
     assert workers._can_attempt_local_issue({})
     assert workers._can_attempt_local_issue({"lm_llm_tasks": {"fix": "coding"}})
     assert not workers._can_attempt_local_issue({"lm_llm_tasks": {}})
-    assert not workers._can_attempt_local_issue({"lm_pool_only": False})
 
 
 class _Issue:

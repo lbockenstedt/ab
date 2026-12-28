@@ -1,12 +1,9 @@
-"""The local build agent must respect config["lm_pool_only"] instead of
-re-pinning itself to the LM pool.
+"""The local build agent rides the unified free pool and spills over on a miss.
 
-_run_build_agent's local_agent branch used to hard-code lm_pool_only=True in
-the config it handed lm_complete, so an operator setting lm_pool_only=False
-(spillover to NVIDIA NIM / OpenRouter :free when the pool is busy or out of
-capacity) was silently overridden and the build kept holding on lm_pool.
-Same class of override as the reviewer tool turn in fix_engine._run_reviewer_turn
-(guarded in test_reviewer_full_file_context.py).
+_run_build_agent's local_agent branch used to re-pin itself to the LM pool with
+lm_pool_only=True; that flag is gone (issue #1193). A pool miss now returns
+None from lm_complete and the build falls through to the normal picker chain
+(free NVIDIA NIM / OpenRouter :free) instead of holding on lm_pool.
 
 feature_build imports main/fix_engine/llm_client/github_ops, whose import
 boots the live app as a side effect in this checkout — conftest.py sets
@@ -35,31 +32,38 @@ def _run_local_build(monkeypatch, config):
     return captured
 
 
-def test_local_build_respects_lm_pool_only_false(monkeypatch):
-    """lm_pool_only=False must reach lm_complete untouched — no forced True."""
+def test_local_build_passes_config_through_untouched(monkeypatch):
+    """No legacy pool-only pin is injected: the caller's config rides along as-is."""
     captured = _run_local_build(
-        monkeypatch, {"lm_llm_tasks": {"fix": "coding"}, "lm_pool_only": False})
-    assert captured["config"]["lm_pool_only"] is False
+        monkeypatch, {"lm_llm_tasks": {"fix": "coding"}})
+    assert "lm_pool_only" not in captured["config"]
+    assert captured["config"]["lm_llm_tasks"] == {"fix": "coding"}
 
 
-def test_local_build_defaults_to_pool_only(monkeypatch):
-    """Without an explicit pin the build stays pool-only (the safe default)."""
-    captured = _run_local_build(monkeypatch, {"lm_llm_tasks": {"fix": "coding"}})
-    assert captured["config"]["lm_pool_only"] is True
+def test_local_build_spills_over_to_the_picker_on_a_pool_miss(monkeypatch):
+    """A pool miss returns None and the build falls through to the normal chain."""
+    monkeypatch.setattr(feature_build.llm_client, "lm_complete", lambda *a, **k: None)
+    seen = {}
 
+    def fake_call_llm(prompt, **kwargs):
+        """Record the picker request the spill-over made."""
+        seen["prompt"] = prompt
+        seen["requirements"] = kwargs.get("requirements")
+        return "{}"
 
-def test_local_build_keeps_pool_only_when_set_true(monkeypatch):
-    """An explicit True pin is honored unchanged."""
-    captured = _run_local_build(
-        monkeypatch, {"lm_llm_tasks": {"fix": "coding"}, "lm_pool_only": True})
-    assert captured["config"]["lm_pool_only"] is True
+    monkeypatch.setattr(feature_build, "call_llm", fake_call_llm)
+    raw = feature_build._run_build_agent(
+        "build prompt", {"lm_llm_tasks": {"fix": "coding"}}, "/tmp/does-not-matter",
+        None, 120, mode="local_agent")
+    assert raw == "{}"
+    assert seen["prompt"] == "build prompt"
+    assert seen["requirements"] is not None
 
 
 def test_local_build_threads_role_and_build_timeout(monkeypatch):
     """The pinned role and the copied build timeout still ride along."""
     captured = _run_local_build(
-        monkeypatch, {"lm_llm_tasks": {"fix": "review_deep"}, "lm_pool_only": False,
-                      "LLM_TIMEOUT": 1})
+        monkeypatch, {"lm_llm_tasks": {"fix": "review_deep"}, "LLM_TIMEOUT": 1})
     cfg = captured["config"]
     assert captured["lm_task"] == "fix"
     assert cfg["LLM_TIMEOUT"] == 120, "the build timeout must not leak the caller's"
