@@ -1660,22 +1660,91 @@
                                     {% endfor %}
                                 </div>
                                 {% endif %}
-                                <input type="text" name="premium_models_extra" value="{{ premium_models_extra }}" title="Extra premium-model patterns (fnmatch globs) or model ids that are not configured yet, comma-separated. Added to the premium escalation allowlist alongside the ticked models." placeholder="Patterns or unconfigured models, comma-separated (e.g. claude-fable-*, gpt-6*)" class="w-full p-2 text-xs rounded-lg border border-slate-300 outline-none focus:ring-1 focus:ring-brand">
-                                <p class="text-xs text-amber-700">Wildcards are matched against the model name, so <code>gpt-6*</code> keeps covering new GPT-6 variants as they appear — preferable to ticking today's names and silently missing tomorrow's. <strong>Clearing every box and this field disables the reservation:</strong> these models then compete for ordinary work at their frontier rank.</p>
+                                <!-- Model family wildcards: one tick covers the whole family across
+                                     OpenRouter (:free), NVIDIA NIM, the LM pool and Claude, so the same
+                                     family never needs duplicate entries. -->
+                                <p class="text-xs font-bold text-slate-500 mt-3">Model families <span class="font-normal">(one tick covers every model of the family — any provider, any new variant)</span></p>
+                                <div class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-1 p-3 rounded-lg bg-slate-50 border border-slate-200">
+                                    {% for f in premium_family_boxes %}
+                                    <label class="flex items-center gap-2 text-xs cursor-pointer hover:text-primary-text" title="Family wildcard {{ f.pattern }}: every {{ f.label }} model, including variants not listed above">
+                                        <input type="checkbox" name="premium_models" value="{{ f.pattern }}" {% if f.checked %}checked{% endif %} title="Tick to reserve every {{ f.label }} model ({{ f.pattern }}) for the premium escalation turn" class="w-3 h-3 flex-shrink-0 text-primary-text">
+                                        <span class="font-mono">{{ f.label }}*</span>
+                                    </label>
+                                    {% endfor %}
+                                </div>
+                                {% if premium_custom_boxes %}
+                                <!-- Saved patterns that are neither a configured model nor a family
+                                     wildcard (globs, models not configured yet): checked boxes so a
+                                     save round-trips them. Replaces the old free-text field. -->
+                                <p class="text-xs font-bold text-slate-500 mt-3">Other patterns <span class="font-normal">(saved globs and models not configured yet — untick to remove)</span></p>
+                                <div class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-1 p-3 rounded-lg bg-slate-50 border border-slate-200">
+                                    {% for p in premium_custom_boxes %}
+                                    <label class="flex items-center gap-2 text-xs cursor-pointer hover:text-primary-text truncate" title="Pattern saved earlier — it round-trips through this box; untick to remove it">
+                                        <input type="checkbox" name="premium_models" value="{{ p.pattern }}" {% if p.checked %}checked{% endif %} title="Premium pattern {{ p.pattern }} — ticked models matching it are reserved for the escalation turn" class="w-3 h-3 flex-shrink-0 text-primary-text">
+                                        <span class="truncate font-mono">{{ p.pattern }}</span>
+                                    </label>
+                                    {% endfor %}
+                                </div>
+                                {% endif %}
+                                <p class="text-xs text-amber-700">Wildcards are matched against the model name, so <code>gpt-6*</code> keeps covering new GPT-6 variants as they appear — and a family tick like <code>Opus*</code> covers every Opus model without duplicate entries. <strong>Clearing every box disables the reservation:</strong> these models then compete for ordinary work at their frontier rank.</p>
                             </div>
                         </div>
 
                         <div class="space-y-2 mt-6 pt-4 border-t border-slate-200">
                             <label class="text-sm font-semibold text-slate-700">Hub health-check findings: model ladder <span class="text-slate-500 font-normal">(tried top to bottom)</span></label>
-                            <p class="text-xs text-slate-500">Health-check findings are diagnosis problems, so these stages use stronger models than ordinary issues. Each field is a comma-separated list of model names or wildcards. <strong>When a new model is released, add its name or a wildcard here</strong>; leave a field blank to go back to the default.</p>
+                            <p class="text-xs text-slate-500">Health-check findings are diagnosis problems, so these stages use stronger models than ordinary issues. Tick the checkboxes below: a <strong>model family</strong> tick (e.g. <code>Opus*</code>) covers every model of that family across providers and new variants, and a <strong>configured model</strong> tick allows exactly that model. <strong>When a new model is released, tick its family</strong> — no list editing. Untick every box in a stage to go back to its default.</p>
                             {% for st in model_stages %}
-                            <div class="space-y-1 mt-2">
-                                <label class="text-sm font-medium text-slate-600" for="{{ st.field }}">{{ st.label }}</label>
-                                <input type="text" id="{{ st.field }}" name="{{ st.field }}" value="{{ st.value }}" title="{{ st.help }}" placeholder="{{ st.default }}" class="w-full p-2 text-xs rounded-lg border border-slate-300 outline-none focus:ring-1 focus:ring-brand">
+                            <div class="space-y-1 mt-2" id="stage-boxes-{{ st.stage }}">
+                                {# Presence marker (same convention as LM_REPO_TOOLS_present): an
+                                   all-unticked stage posts no checkbox values at all, and only this
+                                   hidden field tells the save path "the form was submitted, the
+                                   operator unticked everything" (-> back to the default) from "an
+                                   older form never touched this stage" (-> keep the saved list). #}
+                                <input type="hidden" name="{{ st.field }}_present" value="1">
+                                <label class="text-sm font-medium text-slate-600">{{ st.label }}</label>
                                 <p class="text-xs text-slate-500">{{ st.help }} Default: <code>{{ st.default }}</code>.</p>
                                 <p class="text-xs text-slate-500">{{ st.suited }}</p>
                                 {% if st.overridden %}
-                                <p class="text-xs text-amber-700">This list was saved earlier and overrides the new default above. <button type="button" class="underline" onclick="document.getElementById('{{ st.field }}').value='{{ st.default }}'">Reset to default</button>, then Save.</p>
+                                <p class="text-xs text-amber-700">This list was saved earlier and overrides the new default above. <button type="button" class="underline" title="Untick every box in this stage so the next Save restores the default list" onclick="resetStageModels('{{ st.stage }}')">Reset to default</button>, then Save.</p>
+                                {% endif %}
+                                <!-- Model family wildcards: checkboxes only (the old free-text list
+                                     and "+ model" buttons are gone). One tick per family covers every
+                                     model of that family on OpenRouter (:free), NVIDIA NIM, LM pool
+                                     and Claude, so overlapping models need no duplicate entries. -->
+                                <p class="text-xs font-bold text-slate-500 mt-2">Model families <span class="font-normal">(wildcards — one tick covers the whole family)</span></p>
+                                <div class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-1 p-3 rounded-lg bg-slate-50 border border-slate-200">
+                                    {% for f in st.family_boxes %}
+                                    <label class="flex items-center gap-2 text-xs cursor-pointer hover:text-primary-text" title="Family wildcard {{ f.pattern }}: every {{ f.label }} model, any provider, any new variant">
+                                        <input type="checkbox" name="{{ st.field }}" value="{{ f.pattern }}" {% if f.checked %}checked{% endif %} title="Allow every {{ f.label }} model in this stage" class="w-3 h-3 flex-shrink-0 text-primary-text stage-model-box">
+                                        <span class="font-mono">{{ f.label }}*</span>
+                                    </label>
+                                    {% endfor %}
+                                </div>
+                                {% if st.model_boxes %}
+                                <!-- Exact configured models. -->
+                                <p class="text-xs font-bold text-slate-500 mt-2">Configured models</p>
+                                <div class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-1 p-3 rounded-lg bg-slate-50 border border-slate-200 max-h-40 overflow-y-auto">
+                                    {% for m in st.model_boxes %}
+                                    <label class="flex items-center gap-2 text-xs cursor-pointer hover:text-primary-text truncate" title="Allow this exact model in this stage">
+                                        <input type="checkbox" name="{{ st.field }}" value="{{ m.model }}" {% if m.checked %}checked{% endif %} title="Allow {{ m.model }} in this stage" class="w-3 h-3 flex-shrink-0 text-primary-text stage-model-box">
+                                        <span class="truncate font-mono">{{ m.model }}</span>
+                                    </label>
+                                    {% endfor %}
+                                </div>
+                                {% endif %}
+                                {% if st.custom_boxes %}
+                                <!-- Saved patterns that are neither a family nor a configured model
+                                     (globs, pool tasks, models not configured yet): checked boxes so
+                                     a save round-trips every value the operator can see. -->
+                                <p class="text-xs font-bold text-slate-500 mt-2">Other patterns <span class="font-normal">(saved globs / models not configured yet — untick to remove)</span></p>
+                                <div class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-1 p-3 rounded-lg bg-slate-50 border border-slate-200">
+                                    {% for p in st.custom_boxes %}
+                                    <label class="flex items-center gap-2 text-xs cursor-pointer hover:text-primary-text truncate" title="Pattern saved earlier — it round-trips through this box; untick to remove it from this stage">
+                                        <input type="checkbox" name="{{ st.field }}" value="{{ p.pattern }}" {% if p.checked %}checked{% endif %} title="Allow models matching {{ p.pattern }} in this stage" class="w-3 h-3 flex-shrink-0 text-primary-text stage-model-box">
+                                        <span class="truncate font-mono">{{ p.pattern }}</span>
+                                    </label>
+                                    {% endfor %}
+                                </div>
                                 {% endif %}
                                 <table class="w-full text-left text-xs rounded-lg border border-slate-200 overflow-hidden" title="The picker tries free local models first, then cheap, then frontier. A model is skipped when it is down or out of credit.">
                                     <thead class="bg-slate-50 text-slate-500"><tr><th class="px-3 py-1.5 font-medium">Tried</th><th class="px-3 py-1.5 font-medium">Model</th><th class="px-3 py-1.5 font-medium">Where</th><th class="px-3 py-1.5 font-medium">Cost tier</th></tr></thead>
@@ -1687,13 +1756,6 @@
                                         {% endfor %}
                                     </tbody>
                                 </table>
-                                {% if st.models %}
-                                <div class="flex flex-wrap gap-1">
-                                    {% for m in st.models %}
-                                    <button type="button" class="px-2 py-0.5 text-xs rounded btn-sec" title="Add {{ m }} to this list" onclick="var i=document.getElementById('{{ st.field }}');i.value=i.value.trim()?i.value.replace(/[,\s]+$/,'')+', {{ m }}':'{{ m }}';">+ {{ m }}</button>
-                                    {% endfor %}
-                                </div>
-                                {% endif %}
                             </div>
                             {% endfor %}
                             <p class="text-xs text-amber-700">If none of the configured models match a list, AppBuilder logs a warning and uses the normal model pool rather than stopping.</p>
@@ -4179,6 +4241,16 @@
         // The single <form> wraps every section; a Save from any tab submits the
         // whole form (all fields) so hidden-tab fields persist too. routes.py
         // returns JSON when the request sends Accept: application/json.
+        // Models & Ladders: untick every checkbox in one diagnostic-stage
+        // ladder so the next Save restores the built-in default list (an empty
+        // stage list means "use the default"). Replaces the old text-field
+        // "Reset to default" button, which wrote the default into an input.
+        window.resetStageModels = function (stageKey) {
+            const host = document.getElementById('stage-boxes-' + stageKey);
+            if (!host) return;
+            host.querySelectorAll('input[type="checkbox"]').forEach(function (b) { b.checked = false; });
+        };
+
         window.saveSettingsAjax = function (btn) {
             const form = document.getElementById('settings-form');
             if (!form) return;

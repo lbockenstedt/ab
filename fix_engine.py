@@ -1,11 +1,13 @@
 """AI fix pipeline: issue analysis, sandboxed fix generation/application, verification, and per-issue orchestration (extracted from main.py)."""
 # Standard library and third-party modules used across the pipeline (git = GitPython).
-import base64, contextlib, dataclasses, fnmatch, git, json, os, posixpath, re, requests, shutil, tempfile, threading, time, traceback
+import base64, contextlib, dataclasses, git, json, os, posixpath, re, requests, shutil, tempfile, threading, time, traceback
 from datetime import datetime, timedelta
 # PyGithub client and its API error type.
 from github import Github, GithubException
 
 # Boundary rules, the LLM client, and branch-naming/push policy.
+# (model_families is imported function-local inside _model_allowed so that
+# matcher stays self-contained for the source-extraction test harnesses.)
 import ai_spend
 import feature_boundary
 import fix_update_guard
@@ -3269,8 +3271,9 @@ def _ensure_review_checkout(repo_path, repo, head_sha, config):
 _REVIEW_PANEL_MAX = 4  # bounded like the largest configured pool this replaces (4 code slots)
 _REVIEW_PANEL_MIN = 2  # a lone reviewer is a single opinion; get a second whenever one exists
 
-#: Reviewer models allowed on the panels (fnmatch patterns, case-insensitive, matched against the
-#: model id with any "vendor/" prefix removed). Override with config `pr_review_panel_allowlist`
+#: Reviewer models allowed on the panels (exact ids / glob / family-wildcard patterns,
+#: case-insensitive, matched against the model id with any "vendor/" prefix removed).
+#: Override with config `pr_review_panel_allowlist`
 #: (list or comma/space-separated string); an explicit empty list DISABLES the policy (legacy picker).
 #: "gpt-5.6-*" (not "gpt-5.6-sol*") deliberately: Copilot serves this family under several
 #: variant suffixes (sol, terra, ...) and a suffix-pinned pattern silently locks the panel out
@@ -3293,11 +3296,15 @@ def _panel_allowlist(config):
 
 
 def _model_allowed(model, patterns):
-    """True when `model` matches any pattern in `patterns` (case-insensitive fnmatch on the id
-    with any leading "vendor/" removed)."""
-    # Lower-case the model id and drop any "vendor/" prefix, then match.
-    m = (model or "").lower().split("/")[-1]
-    return any(fnmatch.fnmatchcase(m, p) for p in patterns or ())
+    """True when `model` matches any pattern in `patterns` (case-insensitive, on the id
+    with any leading "vendor/" removed). Patterns are exact ids, fnmatch globs and --
+    since the Models & Ladders rebuild -- family wildcards like "Opus*" or "Nemotron*",
+    all resolved by :func:`model_families.pattern_matches`.
+
+    The import is function-local so this matcher stays self-contained: several test
+    harnesses lift it out of the source by name and exec it in a minimal namespace."""
+    import model_families
+    return any(model_families.pattern_matches(p, model) for p in patterns or ())
 
 
 #: Defaults only -- the operator sets this from Settings -> "Premium escalation

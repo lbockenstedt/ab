@@ -24,16 +24,40 @@ router = APIRouter()
 
 
 def _model_stage_rows(config, model_options):
-    """Rows for Settings -> Model policy: one editable pattern list per stage."""
+    """Rows for Settings -> Models & Ladders: one checkbox pattern list per stage.
+
+    Each row carries the stage's active patterns split into the three checkbox
+    groups the tab renders: ``family_boxes`` (model-family wildcards like
+    "Opus*"), ``model_boxes`` (exact configured model ids) and ``custom_boxes``
+    (saved patterns that are neither -- globs or models not configured yet --
+    so a save round-trips every value the operator can see). ``value``/
+    ``default``/``models`` remain for the ladder table and existing callers.
+    """
     import stage_models
+    import model_families
     rows = []
     for key, (cfg_key, default, label, help_) in stage_models.STAGES.items():
+        pats = tuple(stage_models.patterns(config, key))
+        family_boxes = [{"pattern": model_families.family_pattern(f), "label": f,
+                         "checked": model_families.family_pattern(f) in pats or f.lower() in pats}
+                        for f in model_families.FAMILIES]
+        model_boxes = [{"model": m, "checked": str(m).strip().lower() in pats}
+                       for m in (model_options or [])]
+        _fam_pats = {fb["pattern"] for fb in family_boxes}
+        _model_names = {str(m).strip().lower() for m in (model_options or [])}
+        # Saved patterns that are neither a family wildcard nor a configured
+        # model id (globs like "claude-opus-5*", pool tasks, unconfigured
+        # models): rendered as checked boxes so saving cannot drop them.
+        custom_boxes = [{"pattern": p, "checked": True} for p in pats
+                        if p not in _model_names and p not in _fam_pats]
         rows.append({"stage": key, "field": f"model_stage_{key}", "label": label, "help": help_,
-                     "value": ", ".join(stage_models.patterns(config, key)),
+                     "value": ", ".join(pats),
                      "default": ", ".join(default), "models": model_options,
-                     "overridden": tuple(stage_models.patterns(config, key)) != tuple(default),
+                     "overridden": pats != tuple(default),
                      "suited": stage_models.SUITED.get(key, ""),
-                     "ladder": stage_models.ladder(config, key)})
+                     "ladder": stage_models.ladder(config, key),
+                     "family_boxes": family_boxes, "model_boxes": model_boxes,
+                     "custom_boxes": custom_boxes})
     return rows
 
 
@@ -3217,6 +3241,7 @@ async def settings_page(request: Request):
     # the cost-first picker spend the most expensive models on routine work --
     # exactly the failure this tier exists to prevent.
     from fix_engine import _premium_allowlist as _prem_patterns  # local: heavy import chain
+    import model_families as _mf
     # Current premium patterns.
     _premium_patterns = list(_prem_patterns(config))
     # Configured model names, and which of them are premium.
@@ -3227,13 +3252,31 @@ async def settings_page(request: Request):
     })
     premium_models_set = {
         m for m in premium_model_options
-        if any(fnmatch.fnmatchcase(m.lower().split("/")[-1], p) for p in _premium_patterns)
+        if any(_mf.pattern_matches(p, m) for p in _premium_patterns)
     }
     # Any pattern that is a glob (or names a model not currently configured)
-    # has no checkbox to live in. Surface it in the free-text field so opening
-    # Settings cannot silently drop a value the operator set.
+    # has no configured-model checkbox to live in. The Models & Ladders rebuild
+    # renders those as checked "other pattern" boxes (premium_custom_boxes) so
+    # opening Settings cannot silently drop a value the operator set; the old
+    # free-text field is gone from the template, and premium_models_extra stays
+    # computed here for the save path's backward-compatible merge and for any
+    # caller/API that still reads it.
+    _prem_model_names = {m.lower() for m in premium_models_set}
     premium_models_extra = ", ".join(
-        p for p in _premium_patterns if p not in {m.lower() for m in premium_models_set})
+        p for p in _premium_patterns if p not in _prem_model_names)
+    # Model-family wildcard checkboxes ("Opus*", "Nemotron*", ...): one tick
+    # covers the whole family across OpenRouter :free, NVIDIA NIM, LM pool and
+    # Claude. Checked when the family pattern is itself in the allowlist.
+    premium_family_boxes = [
+        {"pattern": _mf.family_pattern(f), "label": f,
+         "checked": _mf.family_pattern(f) in _premium_patterns or f.lower() in _premium_patterns}
+        for f in _mf.FAMILIES]
+    # Saved patterns that are neither a configured model nor a family wildcard:
+    # checked boxes, so a save round-trips them (replaces the old text field).
+    _prem_family_pats = {fb["pattern"] for fb in premium_family_boxes}
+    premium_custom_boxes = [
+        {"pattern": p, "checked": True} for p in _premium_patterns
+        if p not in _prem_model_names and p not in _prem_family_pats]
 
     # SECURITY: llm_credentials/llm_entries carry plaintext api_key values.
     # They used to flow into the template raw via the **config merge below,
@@ -3367,6 +3410,8 @@ async def settings_page(request: Request):
         "premium_model_options": premium_model_options,
         "premium_models_set": premium_models_set,
         "premium_models_extra": premium_models_extra,
+        "premium_family_boxes": premium_family_boxes,
+        "premium_custom_boxes": premium_custom_boxes,
         "model_stages": _model_stage_rows(config, premium_model_options),
         "log_module_options": log_module_options,
         "health_check_fields": [
@@ -3975,8 +4020,11 @@ async def save_settings(request: Request):
             max(0, min(3, int(float(_prem_n)))) if _prem_n else 1)
     except (TypeError, ValueError):
         config_data["pr_remediate_premium_attempts"] = 1
-    # Allowlist: checkbox selector over the configured models plus a free-text
-    # field for globs (claude-fable-*, gpt-6*) and models not configured yet.
+    # Allowlist: checkboxes only -- configured models, model-family wildcards
+    # ("Opus*", "Nemotron*") and saved custom patterns (globs like
+    # claude-fable-*, models not configured yet) all post under the same
+    # "premium_models" name. The old free-text field is gone from the template;
+    # premium_models_extra is still merged when an API client posts it.
     # Same shape as the branch selector above.
     if hasattr(form_data, "getlist"):
         _prem_checked = form_data.getlist("premium_models")
@@ -3997,14 +4045,32 @@ async def save_settings(request: Request):
     # only because the GET renders the effective defaults ALREADY TICKED, so
     # saving an unrelated setting cannot empty this by omission.
     config_data["pr_remediate_premium_model_allowlist"] = list(dict.fromkeys(_prem))
-    # Model policy: blank or equal-to-default clears the override so new defaults flow.
+    # Model policy: the diagnostic-stage ladders are checkbox groups now (family
+    # wildcards + exact configured models + saved custom patterns, every box
+    # named model_stage_<stage>), replacing the old free-text field. A blank
+    # selection or one equal-to-default clears the override so new defaults
+    # flow. The historic comma-separated string is still accepted (API clients,
+    # old cached pages). Presence is checked against `data` (dict(form_data))
+    # because getlist() cannot distinguish "absent" from "unchecked".
     import stage_models as _sm
+    # normalize_model_patterns comes from model_families, NOT config_store:
+    # model_families imports nothing from the repository, so this import is
+    # safe even in the AST-extraction test harnesses that exec save_settings
+    # in a namespace where main has never been imported (importing
+    # config_store there would trip config_store -> main -> llm_client ->
+    # main as a circular import).
+    import model_families as _mfam
     for _k, (_ck, _dflt, _l, _h) in _sm.STAGES.items():
-        _raw = data.get(f"model_stage_{_k}")
-        if _raw is None:
+        _fname = f"model_stage_{_k}"
+        # An all-unticked stage posts no checkbox values; the hidden
+        # "_present" marker (rendered with the checkbox group) is what tells
+        # "unticked everything -> back to the default" apart from "an older
+        # form / API client never touched this stage -> keep the saved list".
+        if _fname not in data and f"{_fname}_present" not in data:
             continue
-        _pats = list(_sm._split(_raw))
-        if not _pats or tuple(_pats) == tuple(_dflt):
+        _raw = form_data.getlist(_fname) if hasattr(form_data, "getlist") else data.get(_fname, "")
+        _pats = list(_mfam.normalize_model_patterns(_raw))
+        if not _pats or tuple(_pats) == tuple(_mfam.normalize_model_patterns(_dflt)):
             config_data.pop(_ck, None)
         else:
             config_data[_ck] = _pats

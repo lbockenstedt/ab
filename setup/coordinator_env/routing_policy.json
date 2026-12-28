@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "description": "Shared generic-task routing policy. Each task defines an ordered ladder of capability:tier tags. Local providers.json supplies API keys, enabled providers, and model tags; missing/disabled tiers are skipped.",
+  "task_ladders": {
+    "coder": [
+      "coder:free",
+      "coder:local",
+      "coder:remote",
+      "coder:cli",
+      "coder:paid"
+    ],
+    "reviewer": [
+      "reviewer:free",
+      "reviewer:local",
+      "reviewer:remote",
+      "reviewer:cli",
+      "reviewer:paid"
+    ],
+    "scout": [
+      "scout:free",
+      "scout:local",
+      "scout:remote",
+      "scout:paid"
+    ],
+    "summary": [
+      "summary:free",
+      "summary:local",
+      "summary:paid"
+    ],
+    "reasoning": [
+      "reasoning:free",
+      "reasoning:local",
+      "reasoning:cli",
+      "reasoning:paid"
+    ]
+  },
+  "default_provider_order": [
+    "nvidia",
+    "openrouter",
+    "google-aistudio",
+    "lm",
+    "ollama",
+    "ollama-remote",
+    "claude",
+    "google"
+  ]
+}
