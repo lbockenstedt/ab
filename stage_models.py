@@ -2,15 +2,18 @@
 
 A health-check issue is a diagnosis problem: the hard part is finding which
 repo and file a symptom comes from, so the file-finding step and the fix step
-use stronger models than ordinary issues. Patterns are fnmatch globs matched
-against the model name (a leading "vendor/" is ignored), so ``claude-opus-5*``
-keeps covering new releases. Operators edit them in Settings (Model policy);
-a blank field means "use the default below".
+use stronger models than ordinary issues. Patterns are exact ids, fnmatch
+globs and family wildcards (``Opus*``) matched against the model name (a
+leading "vendor/" is ignored), so ``claude-opus-5*`` keeps covering new
+releases and a single ``Opus*`` tick covers the whole family. Operators edit
+them in Settings (Models & Ladders); a blank field means "use the default
+below".
 """
-import fnmatch
 import logging
 import re
 from typing import Any, Dict, Iterable, Tuple
+
+import model_families
 
 logger = logging.getLogger(__name__)
 
@@ -60,8 +63,8 @@ def ladder(config: Dict[str, Any], stage: str) -> list:
         if not _allowed(c.get("model"), pats):
             continue
         tier = (c.get("caps") or {}).get("cost_tier", "unknown")
-        m = str(c.get("model") or "").lower().split("/")[-1]
-        idx = next(i for i, p in enumerate(pats) if fnmatch.fnmatchcase(m, p))
+        idx = next(i for i, p in enumerate(pats)
+                   if model_families.pattern_matches(p, c.get("model")))
         rows.append((model_registry.COST_TIER_RANK.get(tier, 99), idx, {
             "model": c.get("model"), "provider": c.get("provider"), "tier": tier,
             "where": "Local (free)" if model_registry.is_local_provider(c.get("provider")) else "Cloud"}))
@@ -89,8 +92,12 @@ def patterns(config: Dict[str, Any], stage: str) -> Tuple[str, ...]:
 
 
 def _allowed(model: Any, pats: Iterable[str]) -> bool:
-    m = str(model or "").lower().split("/")[-1]
-    return any(fnmatch.fnmatchcase(m, p) for p in pats)
+    """True when *model* is selected by any of the stage's patterns.
+
+    Patterns are exact ids, fnmatch globs (``claude-opus-5*``) and -- since the
+    Models & Ladders rebuild -- family wildcards (``Opus*``), all resolved by
+    :func:`model_families.pattern_matches` case-insensitively."""
+    return any(model_families.pattern_matches(p, model) for p in pats)
 
 
 def exclusions(config: Dict[str, Any], stage: str, existing: Iterable[Any] = (),

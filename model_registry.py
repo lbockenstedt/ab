@@ -15,15 +15,18 @@ the operator's hand-edited list — a background scan appending to the same
 list the operator has open in a Settings textarea is a lost-update race; two
 keys make it impossible.
 
-`match` is always an fnmatch glob, NEVER a dated model ID. This is the direct
+`match` is always a wildcard pattern (fnmatch glob or model-family wildcard
+like "Opus*"), NEVER a dated model ID. This is the direct
 lesson from the model this module replaces (model_router.py's `_DEFAULT_MODELS
 ["google"] = {}`, deliberately left empty after a pinned Gemini model ID went
 stale and 404'd every routed call account-wide) — a specific model release
 must never be required for the picker to keep working.
 """
-# fnmatch matches model names against rule globs; re parses names and patterns.
-import fnmatch
+# re parses names and patterns; model_families matches model names against
+# rule globs (fnmatch) and family wildcards ("Opus*").
 import re
+
+import model_families
 
 # --- provider family helpers -----------------------------------------------
 # Deliberately duplicated from llm_client.py rather than imported (llm_client
@@ -1201,11 +1204,11 @@ def _effective_rules(config):
 
 def find_matching_rules(provider, model, config):
     """All ENABLED rules whose provider matches exactly and whose `match`
-    glob matches the model name (case-insensitive), from config["model_registry"]
+    pattern matches the model name (case-insensitive; exact id, glob or
+    family wildcard like "Opus*"), from config["model_registry"]
     (falling back to DEFAULT_MODEL_RULES if that key is absent)."""
     # Compare names case-insensitively.
     provider = (provider or "").lower().strip()
-    model_l = (model or "").lower().strip()
     out = []
     # Keep enabled rules for this provider whose glob matches the model.
     for rule in _effective_rules(config):
@@ -1213,7 +1216,7 @@ def find_matching_rules(provider, model, config):
             continue
         if (rule.get("provider") or "").lower().strip() != provider:
             continue
-        if fnmatch.fnmatch(model_l, (rule.get("match") or "*").lower()):
+        if model_families.pattern_matches(rule.get("match") or "*", model):
             out.append(rule)
     return out
 

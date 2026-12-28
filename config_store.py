@@ -26,6 +26,16 @@ from datetime import datetime
 # Shared AppBuilder logger (main defines it before importing this module).
 from main import logger
 
+# Canonical model-pattern normalizer for the Settings -> Models & Ladders save
+# path. Defined in model_families -- which imports nothing from the repository
+# -- and re-exported here so "from config_store import normalize_model_patterns"
+# keeps working. save_settings itself imports it from model_families directly:
+# importing THIS module from inside save_settings would drag in the
+# config_store -> main -> llm_client -> main chain, which is a circular-import
+# failure in the AST-extraction test harnesses (they exec save_settings in a
+# namespace where main has never been imported).
+from model_families import normalize_model_patterns  # noqa: F401
+
 # Directory that holds every persistent AppBuilder file.
 # Persistent Configuration Paths
 CONFIG_DIR = "/etc/ab"
@@ -808,4 +818,5 @@ __all__ = [
     "clear_feature_publication",
     "get_version",
     "write_startup_stamp",
+    "normalize_model_patterns",
 ]
