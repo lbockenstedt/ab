@@ -413,7 +413,37 @@ def test_install_phase_gets_network(tmp_path):
 def test_python_install_builds_a_venv(tmp_path):
     cmd = _capture_prepare(tmp_path, ["requirements.txt"])[0][0]
     assert "python3 -m venv .ab-venv" in cmd
-    assert ".ab-venv/bin/pip install -r requirements.txt" in cmd
+    assert ".ab-venv/bin/python3 -m pip install -r requirements.txt" in cmd
+
+
+def test_pip_steps_never_use_the_console_script(tmp_path):
+    """A failed pip self-upgrade can leave bin/pip half-uninstalled
+    ("Failed to restore .../bin/pip", rc 126 -- issue #1190); running pip as
+    `python3 -m pip` keeps a broken console script from blocking the chain."""
+    cmd = _capture_prepare(tmp_path, ["requirements.txt"])[0][0]
+    assert ".ab-venv/bin/pip " not in cmd
+    assert ".ab-venv/bin/python3 -m pip install --upgrade pip || true" in cmd
+
+
+def test_corrupted_venv_chain_is_rebuilt_once(tmp_path):
+    """rc 126 means the venv's pip was found but not executable; the chain is
+    retried once against a freshly rebuilt venv before giving up."""
+    (tmp_path / ".ab-venv" / "bin").mkdir(parents=True)
+    (tmp_path / ".ab-venv" / "bin" / "pip").write_text("#!/nonexistent\n")
+    broken = FakeCompleted("", "sh: .ab-venv/bin/pip: Permission denied", 126)
+    seen, out = _invoke_prepare(tmp_path, ["requirements.txt"],
+                                results=[broken, FakeCompleted("ok", "", 0)])
+    assert out is None
+    assert len(seen) == 2 and seen[0][0] == seen[1][0]
+    assert not (tmp_path / ".ab-venv").exists(), "the corrupted venv must be removed"
+
+
+def test_venv_rebuild_failure_is_still_infra(tmp_path):
+    _, out = _invoke_prepare(tmp_path, ["requirements.txt"],
+                             results=[FakeCompleted("", "Permission denied", 126),
+                                      FakeCompleted("", "Permission denied", 126)])
+    assert MOD["is_verification_infra_failure"](out)
+    assert "rc 126" in out
 
 
 def test_pytest_is_always_installed(tmp_path):
@@ -879,9 +909,10 @@ def test_prepare_reports_infra_failure_without_raising(tmp_path):
 def test_failed_venv_or_pytest_install_is_infra(tmp_path):
     """The chain is &&-joined and ends with the pytest install, so a non-zero
     rc means there is no test runner; letting it through yields a
-    'pytest: not found' failure reported to the model as a code defect."""
-    _, out = _invoke_prepare(tmp_path, ["requirements.txt"],
-                             results=[FakeCompleted("", "no module venv", 1)])
+    'pytest: not found' failure reported to the model as a code defect.
+    (Two results: the chain is retried once on a fresh venv first.)"""
+    fail = FakeCompleted("", "no module venv", 1)
+    _, out = _invoke_prepare(tmp_path, ["requirements.txt"], results=[fail, fail])
     assert MOD["is_verification_infra_failure"](out)
 
 
