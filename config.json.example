@@ -28,6 +28,9 @@
     "key_path": ""
   },
   "delete_merged_branches": true,
+  "model_rotation_enabled": false,
+  "pr_hygiene_enabled": false,
+  "ops_triage_enabled": false,
   "protected_branches": [
     "main",
     "master",
