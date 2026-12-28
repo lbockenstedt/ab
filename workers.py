@@ -1269,7 +1269,24 @@ NONRECURRING_FIX_FAILURES = frozenset({
     "pr_closed_unmerged",
 })
 # Transient infrastructure failures that should retry with backoff, never needs_human.
-TRANSIENT_INFRA_FAILURES = frozenset({"empty_response", "lm_pool_deferred", "provider_timeout", "rate_limited"})
+#
+# "sandbox_unavailable" is the failure_kind a spoke repo (one of the ten fleet
+# repos that inherit BaseSpoke from lm) records when prepare_environment cannot
+# check the lm core out into _lm -- a network blip or a bwrap hiccup on the 1-vCPU
+# LM-AB box, not a defect in the diff. feature_build.py:341 and test_fix_progress.py
+# already treat it as "not the code's fault"; the retry lane must agree. Before it
+# was listed here, a spoke-repo issue that failed verification on the _lm checkout
+# landed in FAILED_RETRY_STATUSES with a kind in neither retry set, so
+# failed_retry_decision returned "wait" until that exact error recurred -- which it
+# may never do -- and the issue was stranded: no fix PR was ever opened, so
+# close_merged_ai_fixes / close_shipped_features had nothing to close and the
+# backlog would not shrink (netbox#371: "could not check out the lm core dependency
+# (rc 254)"). Retrying it with backoff lets the next scan verify and fix it once the
+# blip clears.
+TRANSIENT_INFRA_FAILURES = frozenset({
+    "empty_response", "lm_pool_deferred", "provider_timeout", "rate_limited",
+    "sandbox_unavailable",
+})
 
 
 def failed_retry_decision(rec, config, now=None):

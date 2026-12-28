@@ -51,6 +51,36 @@ def test_known_fix_failures_retry_without_recurrence_but_handoffs_do_not():
     assert workers.failed_retry_decision(_rec(last_recurrence_at=None, failure_kind="error"), CFG, NOW) == "wait"
 
 
+def test_sandbox_unavailable_retries_as_transient_infra_not_a_fix_failure():
+    """A spoke repo (one that inherits BaseSpoke from lm) fails verification when
+    prepare_environment cannot check the lm core out into _lm -- a network blip or
+    bwrap hiccup on the 1-vCPU box, not a defect in the diff (netbox#371: "could
+    not check out the lm core dependency (rc 254)"). Before this it landed in a
+    kind in neither retry set, so the issue waited for a recurrence that may never
+    come and the backlog would not shrink. feature_build.py:341 and
+    test_fix_progress.py already treat it as "not the code's fault"; the retry lane
+    must agree: retry with backoff, never hand it to a human."""
+    assert "sandbox_unavailable" in workers.TRANSIENT_INFRA_FAILURES
+    assert "sandbox_unavailable" not in workers.NONRECURRING_FIX_FAILURES
+    # Past the retry window with no recurrence: retry -- the unblock. The issue is
+    # re-picked and re-verified once the _lm checkout blip clears.
+    assert workers.failed_retry_decision(
+        _rec(last_recurrence_at=None, failure_kind="sandbox_unavailable"), CFG, NOW) == "retry"
+    # A transient never reaches a human even past the cap -- it just backs off and
+    # retries again.
+    assert workers.failed_retry_decision(
+        _rec(last_recurrence_at=None, failure_kind="sandbox_unavailable", auto_retries=9),
+        CFG, NOW) == "retry"
+    # Retries switched off -> no retry.
+    assert workers.failed_retry_decision(
+        _rec(last_recurrence_at=None, failure_kind="sandbox_unavailable"),
+        {"failed_retry_max": 0}, NOW) == "wait"
+    # A non-actionable record is not recoverable without a recurrence.
+    assert workers.failed_retry_decision(
+        dict(_rec(last_recurrence_at=None, failure_kind="sandbox_unavailable"),
+             status="non-actionable"), CFG, NOW) == "wait"
+
+
 def test_local_issue_routing_is_not_blocked_by_cloud_cooldowns():
     assert workers._can_attempt_local_issue({})
     assert workers._can_attempt_local_issue({"lm_llm_tasks": {"fix": "coding"}})
