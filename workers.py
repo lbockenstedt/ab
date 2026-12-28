@@ -1957,11 +1957,11 @@ def reap_stale_issues(gh_current, config, limit=STALE_REAP_PER_CYCLE, shared=Non
 
 def _can_attempt_local_issue(config):
     """Local hub tasks are independent of the cloud-provider cooldown gate."""
-    from llm_client import DEFAULT_LM_TASKS, lm_pool_only
+    from llm_client import DEFAULT_LM_TASKS
     mapping = config.get("lm_llm_tasks")
     if not isinstance(mapping, dict):
         mapping = DEFAULT_LM_TASKS
-    return lm_pool_only(config) and any(mapping.get(key) for key in ("triage", "identify_files", "fix"))
+    return any(mapping.get(key) for key in ("triage", "identify_files", "fix"))
 
 
 def scan_repo_issues(gh_current, config, processed):

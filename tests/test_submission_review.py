@@ -60,7 +60,7 @@ def test_private_preliminary_review_never_executes_patch(queued, monkeypatch):
     assert result["status"] == "quarantined" and result["review_status"] == "complete"
     assert len(result["preliminary_reviews"]) == 2
     assert [call[0] for call in calls] == ["review", "review_deep"]
-    assert all(PATCH in call[1] and call[2]["lm_pool_only"] and call[3]["defer_local"]
+    assert all(PATCH in call[1] and call[3]["defer_local"]
                and call[3]["response_format"] == "json" for call in calls)
     assert store.status(token, submission_id)["review_status"] == "complete"
 

@@ -97,10 +97,12 @@ def _preliminary_review(store, claim):
             reviews.append(previous["vote"])
             continue
         text = llm_client.lm_complete(
-            task, prompt, system, {**config, "lm_llm_tasks": {task: task},
-                                   "lm_pool_only": True, "lm_pool_wait_s": 0},
+            task, prompt, system, {**config, "lm_llm_tasks": {task: task}},
             defer_local=True, response_format="json",
         )
+        if text is None:
+            # A private reviewer never spills to the free pool: a miss stays retryable.
+            raise llm_client.LmPoolUnavailable("Private review pool returned no reply")
         vote = fix_engine._extract_reviewer_verdict(text)
         if not isinstance(vote, dict):
             raise ReviewUnavailable("A private reviewer returned an invalid verdict")

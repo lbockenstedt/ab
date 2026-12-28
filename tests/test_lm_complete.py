@@ -1,4 +1,4 @@
-"""lm_complete tries the LM hub only for mapped, prompt-only work and falls through on any miss."""
+"""lm_complete tries the LM hub only for mapped, prompt-only work and returns None on any miss."""
 import ast
 import sys
 import threading
@@ -11,11 +11,13 @@ import json
 
 import pytest
 
+from local_repo_agent import LocalAgentResponseError
+
 def _load(client):
     """Exec lm_complete and its map from llm_client.py with a fake hub client."""
     src = Path(__file__).resolve().parents[1].joinpath("llm_client.py").read_text(encoding="utf-8")
     segs = [ast.get_source_segment(src, n) for n in ast.parse(src).body
-            if (isinstance(n, ast.FunctionDef) and n.name in ("lm_complete", "_lm_hub_request", "_lm_try", "lm_pool_only", "_fit_lm_prompt"))
+            if (isinstance(n, ast.FunctionDef) and n.name in ("lm_complete", "_lm_hub_request", "_lm_try", "_fit_lm_prompt"))
             or (isinstance(n, ast.ClassDef) and n.name in ("LmPoolUnavailable", "LmPoolDeferred", "LmPoolDispatchUnknown"))
             or (isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") in
                 ("LM_COMPLETE_TIMEOUT_S", "DEFAULT_LM_TASKS", "LM_PROMPT_MAX_BYTES"))]
@@ -168,7 +170,7 @@ def test_long_tool_read_counts_as_source_inspection(tmp_path):
     "dispatch_outcome_unknown", "invalid_response"])
 @pytest.mark.parametrize("after_read", [False, True])
 def test_failed_tool_turn_never_replays_or_falls_through(tmp_path, code, after_read):
-    """Queue capacity and preserve uncertain dispatch even when ordinary fallback is on."""
+    """Queue capacity and preserve uncertain dispatch instead of replaying a turn."""
     class Client(_Client):
         """Optionally fail after a completed repository read."""
 
@@ -188,9 +190,9 @@ def test_failed_tool_turn_never_replays_or_falls_through(tmp_path, code, after_r
     expected = (ns["LmPoolDeferred"] if code in (
                     "no_capacity", "no_hub", "request_running", "request_status_unavailable")
                 else ns["LmPoolDispatchUnknown"] if code == "dispatch_outcome_unknown"
-                else ns["LmPoolUnavailable"])
+                else LocalAgentResponseError)
     with pytest.raises(expected):
-        run("fix", "inspect", "", {"lm_pool_only": False}, repo_checkout_path=str(tmp_path))
+        run("fix", "inspect", "", {}, repo_checkout_path=str(tmp_path))
     assert len(client.sent) == (2 if after_read else 1)
     assert sleeps == []
 
@@ -224,36 +226,24 @@ def test_completion_diagnostics_are_safe_and_handle_old_peers():
         run, ns = _load(client)
         logs = []
         ns["logger"].info = lambda fmt, *args, logs=logs: logs.append(fmt % args)
-        run("fix", "private prompt", "", {"lm_pool_only": False})
+        run("fix", "private prompt", "", {})
         line = next(line for line in logs if line.startswith("LM completion diagnostics"))
         assert all(value in line for value in expected)
         assert "private" not in line
 
 
-def test_unmapped_disabled_and_failed_calls_fall_through_when_pool_only_is_off():
+def test_unmapped_disabled_and_failed_calls_return_none_on_a_miss():
+    """Every pool miss returns None so the caller's chain spills to the free pool."""
     client = _Client({"status": "ERROR", "code": "no_capacity"})
     fn = _load(client)[0]
-    off = {"lm_pool_only": False}
-    assert fn("identify_files", "p", "", off) is None
-    assert fn("chat", "p", "", off) is None and len(client.sent) == 1
+    assert fn("identify_files", "p", "", {}) is None
+    assert fn("chat", "p", "", {}) is None and len(client.sent) == 1
     assert fn("identify_files", "p", "", {"lm_llm_tasks": {}}) is None and len(client.sent) == 1
-    assert _load(None)[0]("identify_files", "p", "", off) is None
-
-
-def test_pool_only_waits_then_raises_and_never_returns_none():
-    import pytest
-    client = _Client({"status": "ERROR", "code": "no_capacity"})
-    fn, ns = _load(client)
-    with pytest.raises(ns["LmPoolUnavailable"]):
-        fn("identify_files", "p", "", {"lm_pool_wait_s": 0})
-    fn_none, ns_none = _load(None)
-    with pytest.raises(ns_none["LmPoolUnavailable"]):
-        fn_none("identify_files", "p", "", {"lm_pool_wait_s": 0})
-    # A misconfigured hub raises at once instead of waiting.
+    assert _load(None)[0]("identify_files", "p", "", {}) is None
+    # A misconfigured hub is an ordinary miss too: None, never a synchronous wait.
     cfg = _Client({"status": "ERROR", "code": "not_configured"})
-    fn_cfg, ns_cfg = _load(cfg)
-    with pytest.raises(ns_cfg["LmPoolUnavailable"]):
-        fn_cfg("identify_files", "p", "", {})
+    fn_cfg = _load(cfg)[0]
+    assert fn_cfg("identify_files", "p", "", {}) is None
     assert len(cfg.sent) == 1
 
 
@@ -264,23 +254,14 @@ def test_oversized_prompt_is_trimmed_to_the_hub_limit():
     assert len(sent.encode()) < 192 * 1024 and sent.startswith("H") and sent.endswith("T")
 
 
-def test_busy_pool_is_retried_on_the_poll_interval_until_a_worker_frees():
-    """A busy pool is polled every lm_pool_poll_s (default 15s), not every minute, and the job
-    runs as soon as a worker answers."""
-    replies = [{"status": "ERROR", "code": "no_capacity"}] * 2 + [{"status": "SUCCESS", "text": "done"}]
-
-    class _Seq(_Client):
-        def request_sync(self, kind, data, timeout, report_failure=False):
-            self.sent.append((kind, data))
-            return replies[len(self.sent) - 1]
-
-    for cfg, wait in (({}, 15.0), ({"lm_pool_poll_s": 5}, 5.0)):
-        client = _Seq(None)
-        fn, ns = _load(client)
-        sleeps = []
-        ns["time"].sleep = sleeps.append
-        assert fn("log_review", "p", "", cfg) == "done"
-        assert sleeps == [wait, wait] and len(client.sent) == 3
+def test_busy_pool_miss_returns_none_without_polling():
+    """A busy pool is a single miss: None returns at once so the free pool spills over."""
+    client = _Client({"status": "ERROR", "code": "no_capacity"})
+    fn, ns = _load(client)
+    sleeps = []
+    ns["time"].sleep = sleeps.append
+    assert fn("log_review", "p", "", {}) is None
+    assert len(client.sent) == 1 and sleeps == []
 
 
 def test_dispatch_outcome_unknown_raises_immediately_no_retry():
@@ -295,17 +276,15 @@ def test_dispatch_outcome_unknown_raises_immediately_no_retry():
             self.sent.append((kind, data))
             return replies[len(self.sent) - 1]
 
-    for pool_only in (True, False):
-        client = _Seq(None)
-        fn, ns = _load(client)
-        sleeps = []
-        ns["time"].sleep = sleeps.append
-        cfg = {"lm_pool_wait_s": 3600, "lm_pool_poll_s": 15, "lm_pool_only": pool_only}
-        with pytest.raises(ns["LmPoolDispatchUnknown"]):
-            fn("identify_files", "p", "", cfg)
-        # Exactly one request: the initial attempt that raised.
-        assert len(client.sent) == 1, f"pool_only={pool_only} should make exactly 1 request"
-        assert len(sleeps) == 0, f"pool_only={pool_only} should not sleep"
+    client = _Seq(None)
+    fn, ns = _load(client)
+    sleeps = []
+    ns["time"].sleep = sleeps.append
+    with pytest.raises(ns["LmPoolDispatchUnknown"]):
+        fn("identify_files", "p", "", {})
+    # Exactly one request: the initial attempt that raised.
+    assert len(client.sent) == 1
+    assert len(sleeps) == 0
 
 
 def test_capacity_wait_can_be_deferred_without_sleeping_or_falling_back():
@@ -319,7 +298,8 @@ def test_capacity_wait_can_be_deferred_without_sleeping_or_falling_back():
         assert len(client.sent) == 1
 
 
-def test_empty_and_error_responses_retry_before_succeeding():
+def test_empty_and_error_responses_are_misses_without_replay():
+    """An empty or errored completion is one miss: None returns, never a replay."""
     replies = [{"status": "SUCCESS", "text": ""}, {"status": "ERROR", "code": "error"},
                {"status": "SUCCESS", "text": "fixed"}]
 
@@ -329,12 +309,9 @@ def test_empty_and_error_responses_retry_before_succeeding():
             return replies[len(self.sent) - 1]
 
     client = _Seq(None)
-    fn, ns = _load(client)
-    sleeps = []
-    ns["time"].sleep = sleeps.append
-    assert fn("fix", "p", "", {}, defer_local=True) == "fixed"
-    assert len(client.sent) == 3
-    assert sleeps == [15.0, 15.0]
+    fn = _load(client)[0]
+    assert fn("fix", "p", "", {}, defer_local=True) is None
+    assert len(client.sent) == 1
 
 
 def test_missing_reply_is_unknown_not_replayed():
@@ -342,7 +319,7 @@ def test_missing_reply_is_unknown_not_replayed():
     client = _Client(None)
     fn, ns = _load(client)
     with pytest.raises(ns["LmPoolDispatchUnknown"]):
-        fn("fix", "p", "", {"lm_pool_only": False})
+        fn("fix", "p", "", {})
     assert len(client.sent) == 1
 
 
