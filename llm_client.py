@@ -3895,11 +3895,6 @@ class LmPoolDeferred(LmPoolUnavailable):
     """No eligible local capacity was available; the caller can queue this work."""
 
 
-def lm_pool_only(config):
-    """True (the default) when LM-routed tasks must run on the pool and never fall to cloud."""
-    return (config or {}).get("lm_pool_only", True) is not False
-
-
 def _lm_try(target, prompt, response_format=None, request_scope=None, *, task_id=None):
     """One hub attempt: (text, code); text is None on any miss."""
     try:
@@ -3933,15 +3928,12 @@ def lm_complete(lm_task, prompt, system_prompt, config, defer_local=False,
 
     The AB task maps through config["lm_llm_tasks"] ({ab_task: lm_task}); the hub
     decides the tenant and the allowed tasks from the AppBuilder client certificate.
-    With lm_pool_only (default) a busy or unreachable pool is retried every
-    config["lm_pool_poll_s"] seconds (default 15, so a freed worker is used within
-    seconds) until config["lm_pool_wait_s"] (default 3600) passes, then LmPoolUnavailable is raised
-    so the caller never silently spends cloud tokens. A misconfigured hub
-    (not_configured) raises at once, since waiting cannot fix it. With
-    lm_pool_only off, a miss returns None and the normal chain runs, except
-    an unknown dispatch outcome raises rather than replaying within this call.
-    When defer_local is true, a known capacity or disconnected-hub miss raises
-    LmPoolDeferred instead of holding the caller in the polling loop.
+    A pool miss returns None so the caller's normal chain runs and zero-cost work
+    spills over to the unified free pool (free NVIDIA NIM and OpenRouter :free)
+    automatically. A dispatch with an unknown outcome raises rather than replaying
+    within this call. When defer_local is true, a known capacity or
+    disconnected-hub miss raises LmPoolDeferred so the caller can queue this work
+    instead of burning a synchronous wait.
     A checkout enables the existing bounded repository loop (LM_REPO_TOOLS
     defaults on). Its JSON turns never trim structured input, retry a failed
     completion, or fall back to cloud. Busy turns defer the whole local job.
@@ -3961,10 +3953,9 @@ def lm_complete(lm_task, prompt, system_prompt, config, defer_local=False,
 
         def complete_turn(serialized):
             """Keep every tool turn local and propagate queue/unknown outcomes."""
-            return lm_complete(lm_task, serialized, POOL_TOOL_SYSTEM,
-                               {**(config or {}), "lm_pool_only": True, "lm_pool_wait_s": 0},
-                               defer_local=True, response_format="json", request_scope=request_scope,
-                               task_id=effective_task_id)
+            return lm_complete(lm_task, serialized, POOL_TOOL_SYSTEM, config,
+                               defer_local=True, response_format="json",
+                               request_scope=request_scope, task_id=effective_task_id)
 
         messages = [{"role": "system", "content": system_prompt or ""},
                     {"role": "user", "content": prompt}]
@@ -3975,29 +3966,22 @@ def lm_complete(lm_task, prompt, system_prompt, config, defer_local=False,
     full = ("%s\n\n%s" % (system_prompt, prompt)) if system_prompt else prompt
     if response_format and len(full.encode("utf-8")) > LM_PROMPT_MAX_BYTES:
         raise ValueError("Local JSON conversation exceeds the pool prompt budget")
-    only = lm_pool_only(config)
-    deadline = time.monotonic() + float((config or {}).get("lm_pool_wait_s", 3600))
-    while True:
-        options = {}
-        if response_format:
-            options["response_format"] = response_format
-        if request_scope:
-            options["request_scope"] = request_scope
-        if effective_task_id:
-            options["task_id"] = effective_task_id
-        text, code = _lm_try(target, full, **options)
-        if text is not None:
-            return text
-        if code == "dispatch_outcome_unknown":
-            raise LmPoolDispatchUnknown("LM pool %s dispatch outcome unknown" % target)
-        if defer_local and only and code in (
-                "no_capacity", "no_hub", "request_running", "request_status_unavailable"):
-            raise LmPoolDeferred("Waiting for eligible local capacity for %s (%s)" % (target, code))
-        if not only:
-            return None
-        if code == "not_configured" or time.monotonic() >= deadline:
-            raise LmPoolUnavailable("LM pool %s unavailable: %s" % (target, code))
-        time.sleep(max(1.0, float((config or {}).get("lm_pool_poll_s", 15))))
+    options = {}
+    if response_format:
+        options["response_format"] = response_format
+    if request_scope:
+        options["request_scope"] = request_scope
+    if effective_task_id:
+        options["task_id"] = effective_task_id
+    text, code = _lm_try(target, full, **options)
+    if text is not None:
+        return text
+    if code == "dispatch_outcome_unknown":
+        raise LmPoolDispatchUnknown("LM pool %s dispatch outcome unknown" % target)
+    if defer_local and code in (
+            "no_capacity", "no_hub", "request_running", "request_status_unavailable"):
+        raise LmPoolDeferred("Waiting for eligible local capacity for %s (%s)" % (target, code))
+    return None
 
 
 def _openrouter_free_sort_key(candidate):

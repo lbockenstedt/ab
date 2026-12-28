@@ -1113,6 +1113,11 @@ SANDBOX_ENV_PASSTHROUGH = ("TZ", "TERM")
 # the sandbox deliberately has none).
 SPOKE_CORE_URL = "https://github.com/lbockenstedt/lm.git"
 SPOKE_CORE_DIRNAME = "_lm"
+# The clone is small (depth 1, blob:none) and idempotent, so a transient
+# network fault must not kill an otherwise good fix: the checkout is retried
+# this many times before the infrastructure is declared unavailable (#1200:
+# a single rc 254 clone failure ended the whole netbox attempt).
+SPOKE_CORE_RETRIES = 3
 
 # The fleet's local smoke test (lm .github/scripts/smoke.sh): the steps and
 # test command it reads from the repo's own ci.yml are the ones CI runs, and
@@ -1129,10 +1134,23 @@ _SPOKE_CORE_IMPORT_RE = re.compile(
     r"^\s*(?:from|import)\s+(?:core\.src\.base_spoke|core\.src|base_spoke)\b", re.M)
 
 
+def _spoke_core_ready(repo_path):
+    """True when _lm is a complete checkout: a git repo containing the module
+    the spokes import. A clone killed mid-flight (timeout, OOM) leaves a
+    partial directory with neither -- trusting it by name alone would skip
+    provisioning and fail every test module at import, reported to the model
+    as a code defect that is not in the diff."""
+    core = os.path.join(repo_path, SPOKE_CORE_DIRNAME)
+    return (os.path.exists(os.path.join(core, ".git"))
+            and os.path.isfile(os.path.join(core, "core", "src", "base_spoke.py")))
+
+
 def _needs_spoke_core(repo_path):
     """True when this repo imports BaseSpoke but does not contain it."""
-    # Repo already has _lm or contains BaseSpoke itself: not needed.
-    if os.path.isdir(os.path.join(repo_path, SPOKE_CORE_DIRNAME)):
+    # Repo already has a usable _lm or contains BaseSpoke itself: not needed.
+    # A _lm that exists but is not usable (a clone killed mid-flight) counts
+    # as missing, so provisioning runs again from scratch.
+    if _spoke_core_ready(repo_path):
         return False
     if os.path.exists(os.path.join(repo_path, "core", "src", "base_spoke.py")):
         return False
@@ -2340,21 +2358,39 @@ def prepare_environment(repo_path):
     if _needs_spoke_core(repo_path):
         logger.info("Repo imports BaseSpoke but does not contain it; "
                     "checking out lm core into %s (as its CI does)..." % SPOKE_CORE_DIRNAME)
-        clone = (f"git clone --depth 1 --filter=blob:none --sparse {SPOKE_CORE_URL} "
+        # rm -rf first: a clone killed mid-flight leaves a partial _lm, and
+        # git clone refuses a non-empty destination, so without this a repo
+        # interrupted once can never be provisioned again.
+        clone = (f"rm -rf {SPOKE_CORE_DIRNAME} && "
+                 f"git clone --depth 1 --filter=blob:none --sparse {SPOKE_CORE_URL} "
                  f"{SPOKE_CORE_DIRNAME} && "
                  f"git -C {SPOKE_CORE_DIRNAME} sparse-checkout set core .github")
-        result = run_sandboxed_command(clone, repo_path, network=True,
-                                       timeout=SANDBOX_INSTALL_TIMEOUT)
-        # Sandbox failure or a failed clone stops preparation.
-        if _sandbox_infra_failure(result):
-            return f"{VERIFICATION_INFRA_PREFIX} {result.stderr}"
-        if result.returncode != 0:
+        # A transient network fault must not kill an otherwise good fix: the
+        # clone is small and idempotent, so retry it a bounded number of
+        # times before declaring the infrastructure unavailable (#1200).
+        provisioned, result = False, None
+        for attempt in range(1, SPOKE_CORE_RETRIES + 1):
+            result = run_sandboxed_command(clone, repo_path, network=True,
+                                           timeout=SANDBOX_INSTALL_TIMEOUT)
+            # A broken sandbox will not heal on a retry; stop at once.
+            if _sandbox_infra_failure(result):
+                return f"{VERIFICATION_INFRA_PREFIX} {result.stderr}"
+            # rc 0 with the module still missing counts as a failed attempt
+            # too: without BaseSpoke every test module fails to import, which
+            # the model would chase as a code defect that is not in the diff.
+            if result.returncode == 0 and _spoke_core_ready(repo_path):
+                provisioned = True
+                break
+            logger.warning("lm core checkout attempt %d/%d failed (rc %s): %s",
+                           attempt, SPOKE_CORE_RETRIES, result.returncode,
+                           (result.stderr or result.stdout or "").strip()[-500:])
+        if not provisioned:
             # Without BaseSpoke every test module fails to import, so the whole
             # suite errors at collection -- reported to the model as a code
             # defect that is not in the diff.
             detail = (result.stderr or result.stdout or "").strip()[-2000:]
             return (f"{VERIFICATION_INFRA_PREFIX} could not check out the lm core dependency "
-                    f"(rc {result.returncode}): {detail}")
+                    f"(rc {result.returncode} after {SPOKE_CORE_RETRIES} attempts): {detail}")
 
     # The fleet smoke test, for repos with a CI workflow. Re-fetched every
     # time so a fix is tested with the current script. Best-effort: without it
@@ -2399,7 +2435,7 @@ def prepare_environment(repo_path):
         # later test run.
         logger.info(f"Detected Python project ({len(reqs)} requirements file(s)). "
                     "Building sandbox venv...")
-        steps = [f"python3 -m venv {venv}", f"{venv}/bin/pip install --upgrade pip"]
+        steps = [f"python3 -m venv {venv}", f"{venv}/bin/python3 -m pip install --upgrade pip"]
         for req in reqs:
             # Non-fatal, as in CI: a transient index failure must not gate the
             # merge, while a genuinely missing import still fails the tests.
@@ -2929,8 +2965,7 @@ def _run_reviewer_turn(prompt, system_prompt, reviewer_candidate, task_id, repo,
             # Default to free-pool spillover (LM pool + free NIM/OpenRouter) unless explicitly pinned.
             return llm_client.lm_complete(
                 task, serialized, POOL_TOOL_SYSTEM,
-                {**config, "lm_llm_tasks": {task: task},
-                 "lm_pool_only": config.get("lm_pool_only", False), "lm_pool_wait_s": 0},
+                {**config, "lm_llm_tasks": {task: task}},
                 defer_local=True, response_format="json", request_scope=task_id)
 
         local_adapter = PoolToolAdapter(complete_turn, review_file_alias=True)
@@ -4444,8 +4479,9 @@ _FOLLOWUP_ITEM_RE = re.compile(r"^\s*(?:[-*•]|\d{1,2}[.)])\s+(.+?)\s*$")
 # A follow-up is only worth filing if it carries at least one letter/digit. A
 # line that is just markdown markers ("**", "-", "...") is a formatting
 # artifact the reviewer emitted, not a corner case; filing one produced the
-# junk issues GitHub #1097 ("Review follow-up (#1057): **") and #1174
-# ("Review follow-up (#883): **").
+# junk issues GitHub #1097 ("Review follow-up (#1057): **"), #1174
+# ("Review follow-up (#883): **") and #1130 ("Review follow-up (#1066): **",
+# filed alongside the substantive #1131/#1132/#1133 from the same review).
 _FOLLOWUP_MEANINGFUL_RE = re.compile(r"[A-Za-z0-9]")
 
 
@@ -5815,15 +5851,12 @@ def apply_ai_fix(repo_path, issue_body, error_context=None, task_id=None, files_
         from model_selection import LlmRequirements
         if requirements is None:
             requirements = LlmRequirements(complexity="large", needs_structured_output=True)
-        # A fresh fix (no earlier-attempt exclusions, no pin) goes to the LM pool
-        # first; the checkout path below bypasses call_llm's lm_task routing.
-        # cloud_ok requires measured local stagnation, never an attempt number or busy worker.
-        local_first = (local_first or (llm_client.lm_pool_only(config) and not cloud_ok)
+        # A fresh fix (no earlier-attempt exclusions, no pin) goes to the free pool
+        # first; the checkout path below bypasses call_llm's lm_task routing. The
+        # picker already chooses among the unified free pool, so cloud_ok is moot.
+        local_first = (local_first
                        or not (requirements.exclude_models or requirements.pin_key or requirements.restrict))
         if requirements.pin_key or requirements.restrict in ("cloud", "claude"):
-            local_first = False
-        # Only pool-only mode changes: with it off the picker already chooses, so cloud_ok is moot.
-        if cloud_ok and llm_client.lm_pool_only(config):
             local_first = False
         requirements = dataclasses.replace(
             requirements, min_context_tokens=max(requirements.min_context_tokens, len(prompt) // 4))

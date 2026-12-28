@@ -1,11 +1,13 @@
-"""Review 'Follow-ups' parsing never files a marker-only junk issue (GitHub #1097).
+"""Review 'Follow-ups' parsing never files a marker-only junk issue (#1097, #1130).
 
 A reviewer that Approves may list non-blocking corner cases under 'Follow-ups';
 each is filed as its own tracked issue. But the parser also picked up stray
 markdown-marker lines ("**", "-", "...") that carry no corner-case text, and
 _file_review_followups filed each one — producing junk issues such as
-"Review follow-up (#1057): **". An item must carry at least one letter/digit to
-be filed; a formatting artifact is not a follow-up.
+"Review follow-up (#1057): **", "Review follow-up (#883): **" (#1174) and
+"Review follow-up (#1066): **" (#1130, filed alongside the substantive
+#1131/#1132/#1133 from the same review). An item must carry at least one
+letter/digit to be filed; a formatting artifact is not a follow-up.
 
 Run: pytest tests/test_review_followups.py -q
 """
@@ -50,6 +52,23 @@ def test_substantive_items_are_kept():
 def test_no_followups_section_returns_empty():
     """A critique with no 'Follow-ups' section yields nothing."""
     assert fix_engine._parse_review_followups("Approved. The fix looks correct.") == []
+
+
+def test_issue_1130_shape_is_dropped():
+    """The #1130 regression: the #1066 review's Follow-ups section led with a
+    bare '**' bullet, which the pre-filter parser filed as
+    "Review follow-up (#1066): **". The meaningful-item filter must drop that
+    artifact while keeping the substantive items filed alongside it
+    (#1131/#1132/#1133)."""
+    critique = ("**Follow-ups**\n"
+                "- **\n"
+                "- `tests/conftest.py` is missing a trailing newline.\n"
+                "- The restore only covers `tempfile.mkdtemp`.\n"
+                "- The `_orig_mkdtemp` capture assumes no prior patch exists.")
+    assert fix_engine._parse_review_followups(critique) == [
+        "`tests/conftest.py` is missing a trailing newline.",
+        "The restore only covers `tempfile.mkdtemp`.",
+        "The `_orig_mkdtemp` capture assumes no prior patch exists."]
 
 
 # ---------------------------------------------------------------------------

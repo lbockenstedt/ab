@@ -308,10 +308,8 @@ def test_local_review_fetches_additional_source_through_existing_loop(task):
         turns.append(request)
         assert role == task
         assert config["lm_llm_tasks"] == {task: task}
-        # Free-pool default: without an operator pin the reviewer turn rides the
-        # spillover pool (lm_pool_only=False), so a busy LM pool spills to the
-        # free NIM/OpenRouter :free tiers instead of holding this turn.
-        assert config["lm_pool_only"] is False and config["lm_pool_wait_s"] == 0
+        # The reviewer turn rides the unified free pool: the legacy pool-only pin is gone.
+        assert "lm_pool_only" not in config and "lm_pool_wait_s" not in config
         assert kwargs == {"defer_local": True, "response_format": "json", "request_scope": "t"}
         if len(turns) == 1:
             assert request["tools"][0]["function"]["name"] == "fetch_repo_file"

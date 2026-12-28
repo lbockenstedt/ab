@@ -125,7 +125,6 @@ def _stub_fix_env(monkeypatch, identify_result):
     monkeypatch.setattr(fix_engine, "_issue_identifiers", identifiers)
     monkeypatch.setattr(fix_engine, "_targeted_file_context", window)
     monkeypatch.setattr(fix_engine, "_repo_grep_context", grep)
-    monkeypatch.setattr(fix_engine.llm_client, "lm_pool_only", lambda cfg: True)
     monkeypatch.setattr(fix_engine.llm_client, "lm_complete", lm_complete)
     monkeypatch.setattr(fix_engine, "_ladder_exclusions", lambda cfg, excl: None)
     monkeypatch.setattr(fix_engine, "_fix_model_exclusions", lambda cfg, excl: ())

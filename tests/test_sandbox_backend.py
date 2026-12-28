@@ -28,6 +28,7 @@ TARGETS = {
     "run_sandboxed_command",
     "prepare_environment",
     "_needs_spoke_core",
+    "_spoke_core_ready",
     "_spoke_core_pythonpath",
     "_smoke_available",
     "_smoke_command",
@@ -45,7 +46,7 @@ CONSTANTS = {
     "SANDBOX_UNAVAILABLE_RC", "SANDBOX_TIMEOUT_RC",
     "_SANDBOX_UNAVAILABLE_MARKER", "_SANDBOX_TIMEOUT_MARKER",
     "VERIFICATION_INFRA_PREFIX",
-    "SPOKE_CORE_URL", "SPOKE_CORE_DIRNAME", "_SPOKE_CORE_IMPORT_RE",
+    "SPOKE_CORE_URL", "SPOKE_CORE_DIRNAME", "SPOKE_CORE_RETRIES", "_SPOKE_CORE_IMPORT_RE",
     "_CAP_CLEAR_ARGV",
     "SMOKE_HELPERS_DIRNAME", "SMOKE_LM_REF", "SMOKE_SCRIPT", "SMOKE_CI_FILE",
 }
@@ -958,6 +959,16 @@ def _spoke(tmp_path, body="from core.src.base_spoke import BaseSpoke\n"):
     return str(tmp_path)
 
 
+def _usable_lm(tmp_path):
+    """A _lm directory a real clone would leave behind: a git repo with the
+    module the spokes import."""
+    core = tmp_path / MOD["SPOKE_CORE_DIRNAME"]
+    (core / ".git").mkdir(parents=True, exist_ok=True)
+    (core / "core" / "src").mkdir(parents=True, exist_ok=True)
+    (core / "core" / "src" / "base_spoke.py").write_text("class BaseSpoke: pass\n")
+    return core
+
+
 def test_spoke_importing_base_spoke_needs_core(tmp_path):
     assert MOD["_needs_spoke_core"](_spoke(tmp_path)) is True
 
@@ -977,8 +988,27 @@ def test_repo_that_owns_base_spoke_does_not_need_a_checkout(tmp_path):
 
 def test_already_provisioned_repo_is_not_recloned(tmp_path):
     p = _spoke(tmp_path)
-    (tmp_path / MOD["SPOKE_CORE_DIRNAME"]).mkdir()
+    _usable_lm(tmp_path)
     assert MOD["_needs_spoke_core"](p) is False
+
+
+def test_partial_lm_checkout_counts_as_missing(tmp_path):
+    """A clone killed mid-flight (timeout, OOM) leaves a bare _lm directory;
+    trusting it by name alone would skip provisioning and fail every test
+    module at import -- a phantom code defect (#1200 family)."""
+    p = _spoke(tmp_path)
+    (tmp_path / MOD["SPOKE_CORE_DIRNAME"]).mkdir()
+    assert MOD["_needs_spoke_core"](p) is True
+    assert MOD["_spoke_core_ready"](p) is False
+
+
+def test_lm_without_the_module_counts_as_missing(tmp_path):
+    """A _lm that is a git repo but has no BaseSpoke module (layout drift,
+    interrupted sparse-checkout) is not a usable checkout either."""
+    p = _spoke(tmp_path)
+    core = tmp_path / MOD["SPOKE_CORE_DIRNAME"]
+    (core / ".git").mkdir(parents=True)
+    assert MOD["_needs_spoke_core"](p) is True
 
 
 def test_standalone_repo_does_not_need_core(tmp_path):
@@ -986,19 +1016,82 @@ def test_standalone_repo_does_not_need_core(tmp_path):
     assert MOD["_needs_spoke_core"](str(tmp_path)) is False
 
 
+def _prepare_with_runner(tmp_path, runner):
+    """Runs prepare_environment with an arbitrary stubbed runner."""
+    os.makedirs(tmp_path / ".git" / "info", exist_ok=True)
+    ns = dict(MOD, run_sandboxed_command=runner)
+    fn = types.FunctionType(MOD["prepare_environment"].__code__, ns,
+                            "prepare_environment")
+    return fn(str(tmp_path))
+
+
 def test_prepare_checks_out_lm_core_for_a_spoke(tmp_path):
     _spoke(tmp_path)
-    seen, out = _invoke_prepare(tmp_path, ["requirements.txt"])
+    seen = []
+
+    def runner(c, p, network=True, timeout=None):
+        seen.append((c, network))
+        # A real clone leaves the checkout behind; materialize it so the
+        # readiness gate sees a provisioned repo.
+        _usable_lm(tmp_path)
+        return FakeCompleted("", "", 0)
+
+    out = _prepare_with_runner(tmp_path, runner)
     assert out is None
     assert MOD["SPOKE_CORE_URL"] in seen[0][0]
     assert "sparse-checkout set core .github" in seen[0][0]
     assert seen[0][1] is True, "the checkout needs network"
+    assert seen[0][0].startswith(f"rm -rf {MOD['SPOKE_CORE_DIRNAME']}"), (
+        "a stale partial checkout must be cleared before cloning")
 
 
 def test_failed_core_checkout_is_infra_not_a_code_defect(tmp_path):
     _spoke(tmp_path)
-    _, out = _invoke_prepare(tmp_path, ["requirements.txt"],
-                             results=[FakeCompleted("", "could not resolve host", 128)])
+    _, out = _invoke_prepare(
+        tmp_path, ["requirements.txt"],
+        results=[FakeCompleted("", "could not resolve host", 128)]
+        * MOD["SPOKE_CORE_RETRIES"])
+    assert MOD["is_verification_infra_failure"](out)
+
+
+def test_transient_checkout_failure_is_retried(tmp_path):
+    """A single transient network fault must not kill an otherwise good fix:
+    the checkout is retried until it succeeds or the budget runs out (#1200)."""
+    _spoke(tmp_path)
+    seen = []
+
+    def runner(c, p, network=True, timeout=None):
+        seen.append(c)
+        if len(seen) < MOD["SPOKE_CORE_RETRIES"]:
+            return FakeCompleted("", "Connection was reset by peer", 128)
+        _usable_lm(tmp_path)
+        return FakeCompleted("", "", 0)
+
+    out = _prepare_with_runner(tmp_path, runner)
+    assert out is None
+    assert len(seen) == MOD["SPOKE_CORE_RETRIES"]
+
+
+def test_persistent_checkout_failure_exhausts_the_retry_budget(tmp_path):
+    _spoke(tmp_path)
+    seen = []
+
+    def runner(c, p, network=True, timeout=None):
+        seen.append(c)
+        return FakeCompleted("", "could not resolve host", 254)
+
+    out = _prepare_with_runner(tmp_path, runner)
+    assert MOD["is_verification_infra_failure"](out)
+    assert "could not check out the lm core dependency" in out
+    assert len(seen) == MOD["SPOKE_CORE_RETRIES"], (
+        "the budget is bounded; it must not retry forever")
+
+
+def test_rc_zero_without_the_module_is_not_a_provisioned_checkout(tmp_path):
+    """A clone that exits 0 but leaves no BaseSpoke module must not be trusted:
+    every test module would fail at import -- a phantom code defect."""
+    _spoke(tmp_path)
+    _, out = _invoke_prepare(tmp_path, ["requirements.txt"])
     assert MOD["is_verification_infra_failure"](out)
 
 

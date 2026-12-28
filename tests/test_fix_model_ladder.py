@@ -214,7 +214,7 @@ def test_diagnostic_retry_can_leave_exhausted_local_stage(monkeypatch, tmp_path)
     pool = {"key": ("lm_pool", "", "coding"), "model": "coding"}
     cloud = {"key": ("copilot", "", "claude-opus-5.5"), "model": "claude-opus-5.5"}
     monkeypatch.setattr(fix_engine, "load_config", lambda: {
-        "lm_pool_only": True, "diagnostic_fix_models": ["coding"]})
+        "diagnostic_fix_models": ["coding"]})
     monkeypatch.setattr(llm_client, "_enumerate_candidates", lambda config: [pool, cloud])
     monkeypatch.setattr(llm_client, "lm_complete", lambda *a, **k: '{"confidence": 0.9, "edits": []}')
     monkeypatch.setattr(fix_engine, "_fix_model_exclusions", lambda config, existing: tuple(existing))
@@ -238,7 +238,7 @@ def test_cloud_retry_after_cloud_failure_does_not_repeat_local_coder(monkeypatch
     from fix_progress import FixProgress
     from model_selection import LlmRequirements
 
-    config = {"lm_pool_only": True}
+    config = {}
     monkeypatch.setattr(fix_engine, "load_config", lambda: config)
     monkeypatch.setattr(fix_engine, "_ladder_exclusions", lambda *a: None)
     monkeypatch.setattr(fix_engine, "_fix_model_exclusions", lambda config, existing: tuple(existing))
@@ -261,13 +261,13 @@ def test_cloud_retry_after_cloud_failure_does_not_repeat_local_coder(monkeypatch
     {"restrict": "cloud"}, {"restrict": "claude"}, {"pin_key": ("copilot", "", "model")},
 ])
 def test_explicit_coder_routing_is_not_overridden_by_local_first(monkeypatch, tmp_path, routing):
-    """Pool-only defaults cannot override a user's explicit cloud or pinned provider."""
+    """Local-first defaults cannot override a user's explicit cloud or pinned provider."""
     import main  # noqa: F401
     import fix_engine
     import llm_client
     from model_selection import LlmRequirements
 
-    monkeypatch.setattr(fix_engine, "load_config", lambda: {"lm_pool_only": True})
+    monkeypatch.setattr(fix_engine, "load_config", lambda: {})
     monkeypatch.setattr(fix_engine, "_fix_model_exclusions", lambda config, existing: tuple(existing))
     monkeypatch.setattr(llm_client, "lm_complete", lambda *a: pytest.fail("explicit route ignored"))
     monkeypatch.setattr(fix_engine, "call_llm", lambda *a, **kw: "cloud")
@@ -284,7 +284,7 @@ def test_local_fix_edit_setting_selects_the_pool_profile(monkeypatch, tmp_path, 
     import llm_client
 
     monkeypatch.setattr(fix_engine, "load_config", lambda: {
-        "lm_pool_only": True, "LOCAL_FIX_EDIT_TOOLS": enabled})
+        "LOCAL_FIX_EDIT_TOOLS": enabled})
     monkeypatch.setattr(fix_engine, "_ladder_exclusions", lambda *a: None)
     monkeypatch.setattr(fix_engine, "_fix_model_exclusions", lambda config, existing: tuple(existing))
     calls = []
