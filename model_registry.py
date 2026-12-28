@@ -22,8 +22,9 @@ stale and 404'd every routed call account-wide) — a specific model release
 must never be required for the picker to keep working.
 """
 # fnmatch matches model names against rule globs; re parses names and patterns.
-import fnmatch
 import re
+
+import model_families
 
 # --- provider family helpers -----------------------------------------------
 # Deliberately duplicated from llm_client.py rather than imported (llm_client
@@ -1237,7 +1238,7 @@ def find_matching_rules(provider, model, config):
             continue
         if (rule.get("provider") or "").lower().strip() != provider:
             continue
-        if fnmatch.fnmatch(model_l, (rule.get("match") or "*").lower()):
+        if model_families.pattern_matches(rule.get("match") or "*", model_l):
             out.append(rule)
     return out
 
