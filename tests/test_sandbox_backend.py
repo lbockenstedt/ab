@@ -46,6 +46,7 @@ CONSTANTS = {
     "_SANDBOX_UNAVAILABLE_MARKER", "_SANDBOX_TIMEOUT_MARKER",
     "VERIFICATION_INFRA_PREFIX",
     "SPOKE_CORE_URL", "SPOKE_CORE_DIRNAME", "_SPOKE_CORE_IMPORT_RE",
+    "SPOKE_CORE_CHECKOUT_ATTEMPTS", "SPOKE_CORE_RETRY_DELAY_S",
     "_CAP_CLEAR_ARGV",
     "SMOKE_HELPERS_DIRNAME", "SMOKE_LM_REF", "SMOKE_SCRIPT", "SMOKE_CI_FILE",
 }
@@ -70,10 +71,23 @@ def _load():
     logger = types.SimpleNamespace(
         info=lambda *a, **k: None, error=lambda *a, **k: None,
         warning=lambda *a, **k: None, debug=lambda *a, **k: None)
+    # prepare_environment retries the _lm checkout with a pause between
+    # attempts; the extracted functions must not really sleep in tests.
     ns = {"os": os, "re": __import__("re"), "shutil": __import__("shutil"),
-          "logger": logger}
+          "logger": logger, "time": _FakeTime()}
     exec(compile(ast.Module(body=wanted, type_ignores=[]), "<fix_engine>", "exec"), ns)
     return ns
+
+
+class _FakeTime:
+    """Records sleep() calls instead of pausing; MOD is loaded once, so tests
+    that assert the pause clear .slept first."""
+
+    def __init__(self):
+        self.slept = []
+
+    def sleep(self, seconds):
+        self.slept.append(seconds)
 
 
 MOD = _load()
@@ -977,8 +991,24 @@ def test_repo_that_owns_base_spoke_does_not_need_a_checkout(tmp_path):
 
 def test_already_provisioned_repo_is_not_recloned(tmp_path):
     p = _spoke(tmp_path)
-    (tmp_path / MOD["SPOKE_CORE_DIRNAME"]).mkdir()
+    core = tmp_path / MOD["SPOKE_CORE_DIRNAME"] / "core" / "src"
+    core.mkdir(parents=True)
+    (core / "base_spoke.py").write_text("class BaseSpoke: pass\n")
     assert MOD["_needs_spoke_core"](p) is False
+
+
+def test_partial_lm_checkout_still_needs_a_fresh_one(tmp_path):
+    """An _lm folder WITHOUT core/src/base_spoke.py is a remnant of a run
+    interrupted mid-clone (the rc-254 class, issue #1200). Trusting it would
+    put an import-less tree on PYTHONPATH and every spoke test would fail at
+    collection -- a phantom defect charged to the diff."""
+    p = _spoke(tmp_path)
+    (tmp_path / MOD["SPOKE_CORE_DIRNAME"]).mkdir()
+    assert MOD["_needs_spoke_core"](p) is True
+    # The remnant is removed before the fresh clone, or git clone refuses the
+    # non-empty destination.
+    seen = _capture_prepare(tmp_path, ["requirements.txt"])
+    assert seen[0][0].startswith(f"rm -rf {MOD['SPOKE_CORE_DIRNAME']} &&")
 
 
 def test_standalone_repo_does_not_need_core(tmp_path):
@@ -996,10 +1026,47 @@ def test_prepare_checks_out_lm_core_for_a_spoke(tmp_path):
 
 
 def test_failed_core_checkout_is_infra_not_a_code_defect(tmp_path):
+    """Every attempt fails: still an infrastructure failure, reported once the
+    bounded retry (issue #1200) is exhausted -- never fed to the model as a
+    code defect."""
     _spoke(tmp_path)
-    _, out = _invoke_prepare(tmp_path, ["requirements.txt"],
-                             results=[FakeCompleted("", "could not resolve host", 128)])
+    attempts = MOD["SPOKE_CORE_CHECKOUT_ATTEMPTS"]
+    _, out = _invoke_prepare(
+        tmp_path, ["requirements.txt"],
+        results=[FakeCompleted("", "could not resolve host", 128)] * attempts)
     assert MOD["is_verification_infra_failure"](out)
+    assert str(attempts) in out, "the report must say the retry was exhausted"
+
+
+def test_transient_core_checkout_failure_is_retried_in_place(tmp_path):
+    """One network blip (netbox#369's rc 254) must not abort the run: the
+    checkout is retried within prepare_environment and a later attempt that
+    succeeds verifies normally."""
+    _spoke(tmp_path)
+    MOD["time"].slept.clear()
+    seen, out = _invoke_prepare(
+        tmp_path, ["requirements.txt"],
+        results=[FakeCompleted("", "RPC failed; curl 56", 254),
+                 FakeCompleted("", "", 0)])
+    assert out is None
+    clones = [c for c, _ in seen if MOD["SPOKE_CORE_URL"] in c]
+    assert len(clones) == 2, "the failed clone is retried once"
+    assert MOD["time"].slept == [MOD["SPOKE_CORE_RETRY_DELAY_S"]]
+
+
+def test_sandbox_infra_failure_is_not_retried(tmp_path):
+    """A missing backend or a timed-out clone is not a blip: no in-run retry
+    (a timeout would otherwise burn the install timeout per attempt); the
+    transient-infra retry lane in workers handles it across runs."""
+    _spoke(tmp_path)
+    unavailable = FakeCompleted(
+        "", f"{MOD['_SANDBOX_UNAVAILABLE_MARKER']}: bubblewrap could not start", 127)
+    MOD["time"].slept.clear()
+    seen, out = _invoke_prepare(tmp_path, ["requirements.txt"], results=[unavailable])
+    assert MOD["is_verification_infra_failure"](out)
+    clones = [c for c, _ in seen if MOD["SPOKE_CORE_URL"] in c]
+    assert len(clones) == 1, "no second checkout attempt after a sandbox failure"
+    assert MOD["time"].slept == []
 
 
 def test_non_spoke_repo_skips_the_checkout(tmp_path):

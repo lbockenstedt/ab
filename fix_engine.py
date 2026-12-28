@@ -1114,6 +1114,19 @@ SANDBOX_ENV_PASSTHROUGH = ("TZ", "TERM")
 SPOKE_CORE_URL = "https://github.com/lbockenstedt/lm.git"
 SPOKE_CORE_DIRNAME = "_lm"
 
+# Bounded retry for the _lm checkout (issue #1200). The clone is a single point
+# of failure for every spoke repo's verification: one network blip on the 1-vCPU
+# LM-AB box (netbox#369's "could not check out the lm core dependency (rc 254)")
+# aborted the whole run and filed a log alert. A failed checkout is retried this
+# many times with a short pause between attempts; only when every attempt fails
+# does prepare_environment report the infrastructure failure (which the workers'
+# transient-infra retry lane then backs off on -- see workers.TRANSIENT_
+# INFRA_FAILURES). A sandbox-level failure (unavailable backend, timeout) is
+# NEVER retried here: no in-run pause fixes a missing backend, and a timed-out
+# clone would otherwise burn the full install timeout once per attempt.
+SPOKE_CORE_CHECKOUT_ATTEMPTS = 3
+SPOKE_CORE_RETRY_DELAY_S = 10
+
 # The fleet's local smoke test (lm .github/scripts/smoke.sh): the steps and
 # test command it reads from the repo's own ci.yml are the ones CI runs, and
 # every developer's pre-push hook runs it. AB runs the same script in the
@@ -1130,11 +1143,21 @@ _SPOKE_CORE_IMPORT_RE = re.compile(
 
 
 def _needs_spoke_core(repo_path):
-    """True when this repo imports BaseSpoke but does not contain it."""
-    # Repo already has _lm or contains BaseSpoke itself: not needed.
-    if os.path.isdir(os.path.join(repo_path, SPOKE_CORE_DIRNAME)):
-        return False
+    """True when this repo imports BaseSpoke but does not contain it.
+
+    An _lm folder that does NOT carry core/src/base_spoke.py is a PARTIAL
+    checkout left by a run interrupted mid-clone (the rc-254 class of failure,
+    issue #1200). Trusting it would put an import-less tree on PYTHONPATH and
+    every spoke test would fail at collection -- a phantom defect charged to
+    the diff -- so a partial _lm still needs the checkout; prepare_environment
+    removes the remnant before cloning."""
+    # Repo contains BaseSpoke itself: not needed.
     if os.path.exists(os.path.join(repo_path, "core", "src", "base_spoke.py")):
+        return False
+    # _lm is already provisioned (a complete checkout): not needed.
+    core = os.path.join(repo_path, SPOKE_CORE_DIRNAME)
+    if os.path.isdir(core) and os.path.isfile(
+            os.path.join(core, "core", "src", "base_spoke.py")):
         return False
     # Directories not worth scanning.
     skip = {".git", "node_modules", "venv", ".venv", "__pycache__",
@@ -2340,21 +2363,38 @@ def prepare_environment(repo_path):
     if _needs_spoke_core(repo_path):
         logger.info("Repo imports BaseSpoke but does not contain it; "
                     "checking out lm core into %s (as its CI does)..." % SPOKE_CORE_DIRNAME)
-        clone = (f"git clone --depth 1 --filter=blob:none --sparse {SPOKE_CORE_URL} "
+        # rm -rf first: an interrupted run can leave a partial _lm behind, and
+        # git clone refuses a non-empty destination (issue #1200).
+        clone = (f"rm -rf {SPOKE_CORE_DIRNAME} && "
+                 f"git clone --depth 1 --filter=blob:none --sparse {SPOKE_CORE_URL} "
                  f"{SPOKE_CORE_DIRNAME} && "
                  f"git -C {SPOKE_CORE_DIRNAME} sparse-checkout set core .github")
-        result = run_sandboxed_command(clone, repo_path, network=True,
-                                       timeout=SANDBOX_INSTALL_TIMEOUT)
-        # Sandbox failure or a failed clone stops preparation.
-        if _sandbox_infra_failure(result):
-            return f"{VERIFICATION_INFRA_PREFIX} {result.stderr}"
+        result = None
+        for attempt in range(1, SPOKE_CORE_CHECKOUT_ATTEMPTS + 1):
+            result = run_sandboxed_command(clone, repo_path, network=True,
+                                           timeout=SANDBOX_INSTALL_TIMEOUT)
+            # Sandbox failure (missing backend / timeout) stops preparation:
+            # an in-run pause cannot fix it and a timed-out clone would
+            # otherwise burn the install timeout once per attempt.
+            if _sandbox_infra_failure(result):
+                return f"{VERIFICATION_INFRA_PREFIX} {result.stderr}"
+            if result.returncode == 0:
+                break
+            if attempt < SPOKE_CORE_CHECKOUT_ATTEMPTS:
+                logger.warning("lm core checkout attempt %d/%d failed (rc %s); "
+                               "retrying after %ss: %s", attempt,
+                               SPOKE_CORE_CHECKOUT_ATTEMPTS, result.returncode,
+                               SPOKE_CORE_RETRY_DELAY_S,
+                               (result.stderr or result.stdout or "").strip()[-300:])
+                time.sleep(SPOKE_CORE_RETRY_DELAY_S)
         if result.returncode != 0:
             # Without BaseSpoke every test module fails to import, so the whole
             # suite errors at collection -- reported to the model as a code
             # defect that is not in the diff.
             detail = (result.stderr or result.stdout or "").strip()[-2000:]
             return (f"{VERIFICATION_INFRA_PREFIX} could not check out the lm core dependency "
-                    f"(rc {result.returncode}): {detail}")
+                    f"(rc {result.returncode}) after {SPOKE_CORE_CHECKOUT_ATTEMPTS} "
+                    f"attempts: {detail}")
 
     # The fleet smoke test, for repos with a CI workflow. Re-fetched every
     # time so a fix is tested with the current script. Best-effort: without it
@@ -4444,8 +4484,10 @@ _FOLLOWUP_ITEM_RE = re.compile(r"^\s*(?:[-*•]|\d{1,2}[.)])\s+(.+?)\s*$")
 # A follow-up is only worth filing if it carries at least one letter/digit. A
 # line that is just markdown markers ("**", "-", "...") is a formatting
 # artifact the reviewer emitted, not a corner case; filing one produced the
-# junk issues GitHub #1097 ("Review follow-up (#1057): **") and #1174
-# ("Review follow-up (#883): **").
+# junk issues GitHub #1097 and #1168 (both "Review follow-up (#1057): **",
+# the latter filed by the pre-filter parser), #1174 ("Review follow-up
+# (#883): **") and #1145 ("Review follow-up (#882): **", filed alongside the
+# substantive #1146/#1147/#1148 from the same review batch).
 _FOLLOWUP_MEANINGFUL_RE = re.compile(r"[A-Za-z0-9]")
 
 

@@ -1,11 +1,13 @@
-"""Review 'Follow-ups' parsing never files a marker-only junk issue (GitHub #1097).
+"""Review 'Follow-ups' parsing never files a marker-only junk issue (GitHub #1097, #1145, #1168, #1174).
 
 A reviewer that Approves may list non-blocking corner cases under 'Follow-ups';
 each is filed as its own tracked issue. But the parser also picked up stray
 markdown-marker lines ("**", "-", "...") that carry no corner-case text, and
 _file_review_followups filed each one — producing junk issues such as
-"Review follow-up (#1057): **". An item must carry at least one letter/digit to
-be filed; a formatting artifact is not a follow-up.
+"Review follow-up (#1057): **" (#1097, #1145 for the #882 review batch, and
+#1168 filed by the pre-filter parser before the drop landed). An item must
+carry at least one letter/digit to be filed; a formatting artifact is not a
+follow-up.
 
 Run: pytest tests/test_review_followups.py -q
 """
@@ -102,3 +104,55 @@ def test_filer_files_nothing_for_marker_only(monkeypatch):
     """A marker-only critique files no issue at all."""
     repo = _run_filer(monkeypatch, "**Follow-ups**\n- **")
     assert repo.created == []
+
+
+def test_1168_stray_marker_among_real_items_never_filed(monkeypatch):
+    """The #1168 regression: a stray '**' line mixed among real findings
+    files only the real ones.
+
+    #1168 ("Review follow-up (#1057): **") was filed by the pre-filter
+    parser from a review of the #1057 fix whose Follow-ups section carried
+    both substantive mkdtemp findings and a bare '**' line; the artifact
+    became its own junk issue.  The meaningful-item filter must drop the
+    artifact and file the real findings untouched."""
+    critique = ("**Follow-ups**\n"
+                "- The monkey-patch of `tempfile.mkdtemp` is process-global.\n"
+                "- **\n"
+                "- The `atexit` handler is redundant with `pytest_sessionfinish`.\n")
+    repo = _run_filer(monkeypatch, critique)
+    titles = [c["title"] for c in repo.created]
+    assert titles == [
+        "Review follow-up (#1057): The monkey-patch of `tempfile.mkdtemp` "
+        "is process-global.",
+        "Review follow-up (#1057): The `atexit` handler is redundant with "
+        "`pytest_sessionfinish`.",
+    ]
+    assert not any("**" == t.split(": ", 1)[1] for t in titles)
+
+
+def test_1145_review_batch_marker_among_substantive_items_never_filed(monkeypatch):
+    """The #1145 regression: the #882 review batch's stray '**' is dropped.
+
+    #1145 ("Review follow-up (#882): **") was filed alongside #1146/#1147/
+    #1148 from one review of the #882 fix: the reviewer's Follow-ups section
+    carried real findings (unknown-kind behavior change, uncapped rank
+    growth) plus a bare '**' formatting artifact, which the pre-filter parser
+    promoted to its own junk issue with no recoverable content.  The
+    meaningful-item filter must drop the artifact and file the real findings
+    untouched, so a batch like this can never again yield a contentless
+    issue."""
+    critique = ("Follow-ups\n"
+                "- **Behavioral change for unknown kinds:** previously "
+                "`record()` returned `False` for any kind outside the rank "
+                "vocabulary; now unknown kinds are recorded and scored.\n"
+                "- **\n"
+                "- **No cap on `_kind_ranks` growth:** many distinct unknown "
+                "kinds would grow the dict unboundedly.\n")
+    repo = _run_filer(monkeypatch, critique)
+    titles = [c["title"] for c in repo.created]
+    assert len(titles) == 2
+    assert all(not t.endswith("**") for t in titles)
+    assert any("Behavioral change" in t for t in titles)
+    assert any("No cap" in t for t in titles)
+    bodies = [c["body"] for c in repo.created]
+    assert all(b.count("> ") == 1 and len(b) > 100 for b in bodies)
