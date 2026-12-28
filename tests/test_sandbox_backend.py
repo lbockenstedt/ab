@@ -1114,8 +1114,8 @@ def test_persistent_checkout_failure_exhausts_the_retry_budget(tmp_path):
     out = _prepare_with_runner(tmp_path, runner)
     assert MOD["is_verification_infra_failure"](out)
     assert "could not check out the lm core dependency" in out
-    assert len(seen) == MOD["SPOKE_CORE_RETRIES"], (
-        "the budget is bounded; it must not retry forever")
+    assert len(seen) == MOD["SPOKE_CORE_RETRIES"] + 1, (
+        "the budget is bounded (retries + 1 fallback); it must not retry forever")
 
 
 def test_rc_zero_without_the_module_is_not_a_provisioned_checkout(tmp_path):

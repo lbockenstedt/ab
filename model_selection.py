@@ -7,7 +7,9 @@ snapshot (from llm_perf.py), decides which model to use for one call.
 Pipeline: availability -> routing policy -> capability filter -> group by cost
 tier (free < cheap < frontier < unknown) -> within-tier performance ranking
 (cold-start neutral; reqs.deprioritize_local ranks explicitly eligible local
-endpoints below cloud peers in the same tier) ->
+endpoints below cloud peers in the same tier; reqs.provider_order — the
+provider_priority_order setting — partitions the tier into preferred-group /
+middle / fallback-group bands before that ranking runs) ->
 relative-exhaustion check (never empties a tier) -> first surviving tier's
 best candidate wins. Two-pass: a strict pass excludes
 unclassified ("unknown" cost_tier) models; if that yields nothing, a
@@ -71,6 +73,13 @@ class LlmRequirements:
                                                # neither — it wants the best FREE model.
     deprioritize_local: bool = False           # SOFT: rank opted-in local endpoints last within a tier
     explicit_local_keys: tuple = ()            # exact endpoint keys opted into by reviewer seat policy
+    provider_order: tuple = ()                 # SOFT: explicit provider-priority groups from the
+                                               # `provider_priority_order` setting, e.g.
+                                               # ("free_cloud", "lm_pool"). Within a tier, the
+                                               # FIRST named group wins, endpoints in NEITHER
+                                               # group keep a middle band, and the second named
+                                               # group (e.g. the LM-pool fallback) ranks last.
+                                               # Empty () = legacy performance ordering.
 
 
 @dataclass
@@ -273,6 +282,37 @@ def _rank_tier(tier_candidates, perf, reqs, min_samples):
     # that asks for speed and then escalates (chat) must actually get a stronger
     # model on the escalated call, so the escalation ladder for chat, builds,
     # feature requests and bugfixes cannot be flattened by a stale speed flag.
+    # An explicit provider priority order (the provider_priority_order setting)
+    # partitions the tier into bands FIRST: the preferred named group, then
+    # everything in neither group (unchanged relative behaviour), then the
+    # fallback named group. Each band is ordered by the usual axis below, so
+    # free-cloud endpoints beat the LM pool only when the operator asked for it
+    # — and an LM-pool-first config inverts that.
+    if reqs.provider_order:
+        bands = {}
+        for s in stats:
+            bands.setdefault(_provider_band(s, reqs.provider_order), []).append(s)
+        ordered = []
+        for band in sorted(bands):
+            ordered.extend(_order_stats(bands[band], reqs))
+        return ordered
+    return _order_stats(stats, reqs)
+
+
+def _provider_band(s, order):
+    """The priority band of one ranked stat under an explicit provider_order:
+    0 = the FIRST named group, 2 = the second (fallback) group, 1 = endpoints
+    in neither group (they keep a middle band, so the setting only ever
+    reorders the two named groups against each other)."""
+    group = registry.provider_group(s["c"].get("provider"), s["c"].get("model"))
+    if group in order:
+        return order.index(group) * 2
+    return 1
+
+
+def _order_stats(stats, reqs):
+    """Order one band's stats best-first: by capability, by declared speed, or
+    by measured score — the tier's usual ordering axis."""
     # Decide how the tier is ordered: by capability, by declared speed, or by measured score.
     demanding = (reqs.prefer_capable or reqs.prefer_capable_within_tier
                  or reqs.complexity == "large")

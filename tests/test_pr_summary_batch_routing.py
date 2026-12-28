@@ -79,6 +79,10 @@ def _load_llm_client_ns(enqueue_fn, batch_enabled=True):
         "_try_candidate": _try_candidate,
         "_get_category_semaphore": lambda name: _FakeSem(),
         "batch": type("batch_mod", (), {"enqueue": staticmethod(enqueue_fn)})(),
+        # Batch routing is what this file tests, not the free-pool ordering:
+        # stub the priority lookup to the legacy () state (setting absent).
+        "provider_priority_order": lambda config: (),
+        "dataclasses": __import__("dataclasses"),
     }
     exec(seg, ns)
     ns["__calls__"] = calls
@@ -87,7 +91,10 @@ def _load_llm_client_ns(enqueue_fn, batch_enabled=True):
 
 def _make_reqs(batch_ok=True):
     class _Reqs:
-        pass
+        # Mirrors LlmRequirements' provider_order field (the free-pool
+        # priority bands); () = the setting is absent.
+        provider_order = ()
+
     r = _Reqs()
     r.batch_ok = batch_ok
     return r

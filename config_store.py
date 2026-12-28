@@ -119,6 +119,54 @@ CHAT_CONFIG_DEFAULTS = {
     "llm_proxy_api_key": "",
 }
 
+#: The two named provider-priority groups the ``provider_priority_order`` setting
+#: may order: "free_cloud" (NVIDIA NIM + OpenRouter :free models) and "lm_pool"
+#: (the LabManager worker pool). Settings -> Models & Ladders offers exactly the
+#: two permutations; anything else normalizes to () — the ABSENT state, which
+#: keeps the picker's legacy performance ordering (backward compatible).
+PROVIDER_PRIORITY_GROUPS = ("free_cloud", "lm_pool")
+
+
+def normalize_provider_priority_order(value):
+    """Normalize a ``provider_priority_order`` value to a valid priority tuple.
+
+    Accepts the two UI form strings ("free_cloud_first" / "lm_pool_first"), a
+    list/tuple or comma-separated string of group names, and returns
+    ``("free_cloud", "lm_pool")`` or ``("lm_pool", "free_cloud")``. Any value
+    that is missing, unrecognized, or does not name BOTH groups exactly once
+    returns ``()`` — the legacy "no explicit ordering" state, so an old or
+    hand-edited config.json behaves exactly as before this setting existed.
+    """
+    # The UI form's two explicit mode strings.
+    if isinstance(value, str):
+        token = value.strip().lower()
+        if token == "free_cloud_first":
+            return ("free_cloud", "lm_pool")
+        if token == "lm_pool_first":
+            return ("lm_pool", "free_cloud")
+        # A comma-separated group list is the other accepted string form.
+        if "," not in token:
+            return ()
+        items = token.split(",")
+    elif isinstance(value, (list, tuple)):
+        items = [str(x).strip().lower() for x in value]
+    else:
+        # Absent (None), empty or any other type: legacy behavior.
+        return ()
+    # An UNKNOWN group name invalidates the whole value (a typo must not be
+    # silently half-applied); known names are kept, deduplicated, order preserved.
+    order = []
+    for item in items:
+        item = item.strip()
+        if item not in PROVIDER_PRIORITY_GROUPS:
+            return ()
+        if item not in order:
+            order.append(item)
+    # Both groups must be named exactly once, or this is not a valid ordering.
+    if len(order) != len(PROVIDER_PRIORITY_GROUPS):
+        return ()
+    return tuple(order)
+
 
 def _atomic_write_json(path, data, *, indent=2, chmod=None):
     """Write `data` as JSON to `path` atomically, creating its directory first.
@@ -819,4 +867,6 @@ __all__ = [
     "get_version",
     "write_startup_stamp",
     "normalize_model_patterns",
+    "PROVIDER_PRIORITY_GROUPS",
+    "normalize_provider_priority_order",
 ]

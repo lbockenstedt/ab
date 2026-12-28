@@ -13,7 +13,7 @@ from app_state import (ReviewPersistenceError, activity_feed_items, approve_pr_o
 from pr_actions import approve_pr, merge_pr
 from branch_policy import parse_names as parse_branch_names
 from fix_engine import _claim_issues, _release_issues
-from config_store import set_autonomous_paused
+from config_store import set_autonomous_paused, normalize_provider_priority_order
 import ai_spend
 import fix_outcomes
 import mission_control
@@ -3074,6 +3074,13 @@ async def settings_page(request: Request):
     config.setdefault("feature_drive_require_marker", True)
     config.setdefault("feature_drive_repos", [])
     config.setdefault("feature_drive_max_per_cycle", 1)
+    # Per-cycle cap for the close/ship sweeps (close_merged_ai_fixes /
+    # close_shipped_features). Default 20/cycle; raise it (close_sweep_per_cycle)
+    # so a large merged-but-unclosed tail drains faster than the default without
+    # a code change — the BACKLOG_NOT_CLOSING remedy the monitor names. Invalid or
+    # missing values fall back to the default in workers._close_sweep_limit.
+    from workers import SHIPPED_CHECK_PER_CYCLE
+    config.setdefault("close_sweep_per_cycle", SHIPPED_CHECK_PER_CYCLE)
     config.setdefault("feature_build_timeout_s", 1800)
     config.setdefault("feature_require_docs", True)
     # Seed the feature boundaries.
@@ -3669,6 +3676,18 @@ async def save_settings(request: Request):
                 config_data[key] = []
             else:
                 config_data[key] = transform(val)
+
+    # Provider priority order (Settings -> Models & Ladders): an explicit choice
+    # persists as the group list; the "Default" option (blank / unrecognized)
+    # REMOVES the key so the picker keeps its legacy performance ordering —
+    # absence is the backward-compatible state, handled here rather than in the
+    # updates dict because the transform must be able to delete the key.
+    if "provider_priority_order" in data:
+        _prio = normalize_provider_priority_order(data.get("provider_priority_order"))
+        if _prio:
+            config_data["provider_priority_order"] = list(_prio)
+        else:
+            config_data.pop("provider_priority_order", None)
 
     # Secret field, write-only in the UI. A blank submit means "the operator did
     # not retype it" and must KEEP the stored PAT — otherwise saving any
