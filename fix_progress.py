@@ -53,9 +53,12 @@ class FixProgress:
         Kinds outside ``_FAILURE_KIND_RANKS`` are rejected by design: ``record()``
         returns ``False`` and mutates no state, so callers bound unscored
         infrastructure separately (``unscored_errors``) instead of letting unknown
-        kinds drive stagnation or cloud authorization (issue #1146).
+        kinds drive stagnation or cloud authorization (issue #1146). A missing or
+        ``None`` kind is rejected by an explicit guard before any scoring (issue #1116).
         """
         kind = failure.get("kind")
+        if kind is None:
+            return False
         ranks = _FAILURE_KIND_RANKS
         if kind not in ranks:
             return False
