@@ -75,6 +75,8 @@ def _load_fix_engine(extra_ns=None):
           "ai_spend": _AiSpendOpen, "__file__": "fix_engine.py"}
     ns.update(extra_ns or {})
     exec("\n\n".join(segs), ns)
+    missing = _PANEL_NAMES - set(ns)
+    assert not missing, f"fix_engine.py is missing expected functions: {missing}"
     return ns
 
 
