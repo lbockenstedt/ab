@@ -69,15 +69,23 @@ def test_unknown_kinds_are_rejected_without_touching_state():
 def test_missing_kind_is_rejected_and_rank_vocabulary_is_not_mutated():
     """Fleet-rule-9.1 pin for the #883/#1114 chain: a failure with no kind (or
     ``None``) is rejected like any out-of-vocabulary kind, ``record()`` touches
-    no state, and it never grows the hoisted ``_FAILURE_KIND_RANKS`` dict."""
+    no state, and it never grows the hoisted ``_FAILURE_KIND_RANKS`` dict.
+    The explicit ``kind is None`` guard (issue #1116) must reject before any
+    scoring, even when the failure dict carries otherwise recordable fields."""
     progress = FixProgress("request")
     vocabulary_before = dict(_FAILURE_KIND_RANKS)
     untouched = dict(progress.data)
     untouched["events"] = list(progress.data["events"])
     for failure in ({}, {"kind": None}, {"kind": "not_a_real_kind"}):
         assert progress.record(failure) is False
+    # #1116: a None kind with full detail/receipts is still rejected, not scored.
+    assert progress.record({"kind": None, "detail": "3 failed",
+                            "receipt_ids": ["r-1"], "provider": "lm"}) is False
     assert progress.data == untouched
     assert dict(_FAILURE_KIND_RANKS) == vocabulary_before
+    # The gate remains intact afterwards: a valid kind still scores and counts.
+    assert progress.record({"kind": "no_json"}) is True
+    assert progress.data["events"][-1]["kind"] == "no_json"
 
 
 def test_recovered_receipt_cannot_count_as_a_second_local_failure():
