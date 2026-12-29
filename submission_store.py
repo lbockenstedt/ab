@@ -461,7 +461,9 @@ class SubmissionStore:
             record.pop("publication_attempt", None)
             record["publication_updated_at"] = now
             if status == "quarantined":
-                failures = record.get("publication_failures", 0) + 1
+                # Cap at the hard-stop threshold so repeated quarantines without
+                # an intervening success cannot grow the counter without bound.
+                failures = min(record.get("publication_failures", 0) + 1, 5)
                 record["publication_failures"] = failures
                 if failures >= 5:
                     record.pop("publication_retry_at", None)
