@@ -6758,6 +6758,7 @@ def parse_and_apply(content, repo_path, *, feedback_out=None, repo_full_name=Non
                                     len(data.get("edits") or []), threading.get_ident())
                             else:
                                 # This is a syntax heuristic, not evidence of a token limit.
+                                # Retained only for logging; does not influence last_reason.
                                 truncated = _looks_truncated_json(content)
                                 logger.error("Error parsing or applying JSON fix: %s (%d chars, thread=%s)",
                                              "unclosed JSON" if truncated else "invalid JSON",
