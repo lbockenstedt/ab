@@ -273,7 +273,7 @@ def _read_persistent_config():
     return _read_config_file(CONFIG_FILE)
 
 
-# Saved Stop/Resume state: true keeps automatic scans and promotion reviews paused across restarts.
+# Saved Stop/Resume state: true keeps automatic scans and promotion reviews paused across sessions.
 AUTONOMOUS_PAUSED_KEY = "autonomous_paused"
 
 
