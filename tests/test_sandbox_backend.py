@@ -413,7 +413,7 @@ def test_install_phase_gets_network(tmp_path):
 def test_python_install_builds_a_venv(tmp_path):
     cmd = _capture_prepare(tmp_path, ["requirements.txt"])[0][0]
     assert "python3 -m venv .ab-venv" in cmd
-    assert ".ab-venv/bin/python3 -m pip install -r requirements.txt" in cmd
+    assert ".ab-venv/bin/python3 -m pip install --no-cache-dir -r requirements.txt" in cmd
 
 
 def test_pip_steps_never_use_the_console_script(tmp_path):
@@ -422,7 +422,20 @@ def test_pip_steps_never_use_the_console_script(tmp_path):
     `python3 -m pip` keeps a broken console script from blocking the chain."""
     cmd = _capture_prepare(tmp_path, ["requirements.txt"])[0][0]
     assert ".ab-venv/bin/pip " not in cmd
-    assert ".ab-venv/bin/python3 -m pip install --upgrade pip || true" in cmd
+    assert ".ab-venv/bin/python3 -m pip install --no-cache-dir --upgrade pip || true" in cmd
+
+
+def test_every_pip_step_disables_the_cache(tmp_path):
+    """The sandbox sets HOME=/tmp, a size-limited tmpfs; pip's download/build
+    cache lands there and a cold install of a multi-component repo can fill
+    it, failing the chain with "[Errno 28] No space left on device" (#1196).
+    Every pip invocation must carry --no-cache-dir."""
+    cmd = _capture_prepare(
+        tmp_path, ["requirements.txt", "pyproject.toml"])[0][0]
+    pip_steps = [s for s in cmd.split(" && ") if "pip install" in s]
+    assert pip_steps, "expected pip install steps in the chain"
+    for step in pip_steps:
+        assert "--no-cache-dir" in step, f"pip step without --no-cache-dir: {step}"
 
 
 def test_corrupted_venv_chain_is_rebuilt_once(tmp_path):
@@ -449,7 +462,7 @@ def test_venv_rebuild_failure_is_still_infra(tmp_path):
 def test_pytest_is_always_installed(tmp_path):
     """verify_fix runs pytest; a repo that does not pin it must still verify."""
     cmd = _capture_prepare(tmp_path, ["pyproject.toml"])[0][0]
-    assert "pip install pytest pytest-timeout" in cmd
+    assert "pip install --no-cache-dir pytest pytest-timeout" in cmd
 
 
 def test_component_requirements_are_found_without_a_root_file(tmp_path):
@@ -463,7 +476,7 @@ def test_component_requirements_are_found_without_a_root_file(tmp_path):
 def test_requirement_installs_are_non_fatal(tmp_path):
     """A transient index failure must not gate the merge (as in CI)."""
     cmd = _capture_prepare(tmp_path, ["requirements.txt"])[0][0]
-    assert "pip install -r requirements.txt || true" in cmd
+    assert "pip install --no-cache-dir -r requirements.txt || true" in cmd
 
 
 def test_pytest_install_is_fatal(tmp_path):

@@ -2463,19 +2463,26 @@ def prepare_environment(repo_path):
         # issue #1190) and a broken console script would then block every
         # later step of the chain.
         py = f"{venv}/bin/python3"
+        # Every pip invocation carries --no-cache-dir: the sandbox sets
+        # HOME=/tmp, a size-limited tmpfs, and pip otherwise writes its
+        # download/build cache there -- a cold install of a multi-component
+        # repo (lm has eleven requirements files) can fill it and fail the
+        # whole chain with "[Errno 28] No space left on device" (#1196).
+        # The cache only speeds up repeat installs inside one sandbox run,
+        # which never happens: the venv is rebuilt from scratch on failure.
         # The pip upgrade is best-effort: it only speeds up modern pyproject
         # builds, and a failed self-uninstall is exactly what corrupts the venv.
         steps = [f"python3 -m venv {venv}",
-                 f"{py} -m pip install --upgrade pip || true"]
+                 f"{py} -m pip install --no-cache-dir --upgrade pip || true"]
         for req in reqs:
             # Non-fatal, as in CI: a transient index failure must not gate the
             # merge, while a genuinely missing import still fails the tests.
-            steps.append(f"{py} -m pip install -r {shlex.quote(req)} || true")
+            steps.append(f"{py} -m pip install --no-cache-dir -r {shlex.quote(req)} || true")
         if "pyproject.toml" in files:
-            steps.append(f"{py} -m pip install . || true")
+            steps.append(f"{py} -m pip install --no-cache-dir . || true")
         # verify_fix runs pytest; install it explicitly so verification cannot
         # fail merely because the repo does not pin its own test runner.
-        steps.append(f"{py} -m pip install pytest pytest-timeout")
+        steps.append(f"{py} -m pip install --no-cache-dir pytest pytest-timeout")
         # Run the whole chain in the sandbox.
         chain = " && ".join(steps)
         result = run_sandboxed_command(chain, repo_path, network=True,
