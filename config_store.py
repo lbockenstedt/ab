@@ -19,6 +19,7 @@ main module's file instead.
 import os
 import copy
 import json
+import stat
 import threading
 import git
 from datetime import datetime
