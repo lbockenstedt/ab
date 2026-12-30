@@ -8,12 +8,13 @@ so this checks the clone call itself.
 """
 import ast
 import os
+from pathlib import Path
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def _clone_calls(filename, function):
-    tree = ast.parse(open(os.path.join(_ROOT, filename)).read())
+    tree = ast.parse(Path(os.path.join(_ROOT, filename)).read_text())
     fn = next(n for n in ast.walk(tree)
               if isinstance(n, ast.FunctionDef) and n.name == function)
     return [n for n in ast.walk(fn) if isinstance(n, ast.Call)
@@ -33,7 +34,7 @@ def test_fix_and_feature_builds_clone_the_integration_branch():
 
 def test_fix_clone_sets_a_commit_identity_for_the_rebase():
     """`pull --rebase` failed "unable to auto-detect email address" (ab#556)."""
-    tree = ast.parse(open(os.path.join(_ROOT, "fix_engine.py")).read())
+    tree = ast.parse(Path(os.path.join(_ROOT, "fix_engine.py")).read_text())
     fn = next(n for n in ast.walk(tree)
               if isinstance(n, ast.FunctionDef) and n.name == "process_single_issue")
     sets = {(c.args[0].value, c.args[1].value) for c in ast.walk(fn)

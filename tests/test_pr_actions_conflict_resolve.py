@@ -21,10 +21,11 @@ import sys
 import tempfile
 
 import git
+from pathlib import Path
 
 
 def _load_ns():
-    src = open("pr_actions.py").read()
+    src = Path("pr_actions.py").read_text()
     tree = ast.parse(src)
     want_fn = {"_conflicted_paths", "_resolve_tree_conflicts"}
     ns = {}
@@ -76,9 +77,9 @@ def test_version_only_conflict_autoresolves_to_theirs():
         ok, detail = ns["_resolve_tree_conflicts"](r, base)
         if not ok:
             _fail("cosmetic VERSION conflict should auto-resolve, got: %s" % detail)
-        if open(os.path.join(tmp, "VERSION")).read().strip() != "1.10":
+        if Path(os.path.join(tmp, "VERSION")).read_text().strip() != "1.10":
             _fail("VERSION should resolve to the base's value (theirs=1.10)")
-        if "feat=1" not in open(os.path.join(tmp, "app.py")).read():
+        if "feat=1" not in Path(os.path.join(tmp, "app.py")).read_text():
             _fail("the branch's own change must be preserved through the merge")
         if os.path.exists(os.path.join(tmp, ".git", "MERGE_HEAD")):
             _fail("merge must be committed (no dangling MERGE_HEAD)")
@@ -110,7 +111,7 @@ def test_code_conflict_aborts_for_human():
             _fail("the unresolvable-conflict detail should name app.py, got: %s" % detail)
         if os.path.exists(os.path.join(tmp, ".git", "MERGE_HEAD")):
             _fail("aborted merge must leave no MERGE_HEAD")
-        if open(os.path.join(tmp, "VERSION")).read().strip() != "1.02":
+        if Path(os.path.join(tmp, "VERSION")).read_text().strip() != "1.02":
             _fail("abort must leave the branch untouched (VERSION still 1.02)")
         print("PASS: code conflict aborted for a human +", detail)
 

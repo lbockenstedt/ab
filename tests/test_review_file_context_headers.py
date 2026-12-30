@@ -22,10 +22,11 @@ import ast
 import re
 
 import pytest
+from pathlib import Path
 
 
 def _extract(path, funcs, assigns):
-    src = open(path, encoding="utf-8").read()
+    src = Path(path).read_text(encoding="utf-8")
     segs = []
     for node in ast.parse(src).body:
         if isinstance(node, ast.FunctionDef) and node.name in funcs:
@@ -110,7 +111,7 @@ def test_a_removed_line_is_not_mistaken_for_a_header(ns):
 def test_pr_review_diff_text_still_emits_the_matched_style():
     """Pin the producer against the consumer: if _pr_diff_text ever stops using
     the '--- <filename>' header, this fix stops working and this test says so."""
-    src = open("pr_review.py", encoding="utf-8").read()
+    src = Path("pr_review.py").read_text(encoding="utf-8")
     fn = next(n for n in ast.parse(src).body
               if isinstance(n, ast.FunctionDef) and n.name == "_pr_diff_text")
     body = ast.get_source_segment(src, fn)
@@ -122,7 +123,7 @@ def test_pr_review_diff_text_still_emits_the_matched_style():
 def test_full_file_context_uses_the_shared_helper():
     """_full_file_context must go through _diff_context_paths, not re-implement
     path extraction with the git-only regex."""
-    src = open("fix_engine.py", encoding="utf-8").read()
+    src = Path("fix_engine.py").read_text(encoding="utf-8")
     fn = next(n for n in ast.parse(src).body
               if isinstance(n, ast.FunctionDef) and n.name == "_full_file_context")
     body = ast.get_source_segment(src, fn)

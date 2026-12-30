@@ -23,10 +23,11 @@ import ast
 import json
 import re
 import sys
+from pathlib import Path
 
 
 def _load_filter():
-    src = open("log_scan.py").read()
+    src = Path("log_scan.py").read_text()
     tree = ast.parse(src)
     # filter_error_logs now calls _explicit_log_level, which in turn needs the
     # _LOG_LEVEL_* constants -- an extracted function only sees what is execed

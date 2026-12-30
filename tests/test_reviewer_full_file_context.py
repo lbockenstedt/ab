@@ -28,13 +28,14 @@ import json
 import re
 
 import pytest
+from pathlib import Path
 
 
 SRC_PATH = "fix_engine.py"
 
 
 def _extract(names):
-    src = open(SRC_PATH, encoding="utf-8").read()
+    src = Path(SRC_PATH).read_text(encoding="utf-8")
     segs = []
     for node in ast.parse(src).body:
         if isinstance(node, ast.FunctionDef) and node.name in names:

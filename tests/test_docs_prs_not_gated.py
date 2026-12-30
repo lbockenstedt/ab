@@ -25,6 +25,7 @@ import branch_policy
 import feature_allowlist as real_feature_allowlist
 import feature_boundary as real_feature_boundary
 import pr_remediate
+from pathlib import Path
 
 
 # ---------------------------------------------------------------------------
@@ -33,7 +34,7 @@ import pr_remediate
 
 @pytest.fixture(scope="module")
 def decide():
-    src = open("pr_review.py", encoding="utf-8").read()
+    src = Path("pr_review.py").read_text(encoding="utf-8")
     seg = None
     for node in ast.parse(src).body:
         if isinstance(node, ast.FunctionDef) and node.name == "_automerge_decision":

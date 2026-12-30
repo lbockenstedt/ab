@@ -9,6 +9,7 @@ import ast
 import os
 import tempfile
 import types
+from pathlib import Path
 
 import pytest
 
@@ -53,8 +54,7 @@ CONSTANTS = {
 
 
 def _load():
-    with open(os.path.join(HERE, "fix_engine.py")) as f:
-        tree = ast.parse(f.read())
+    tree = ast.parse((Path(HERE) / "fix_engine.py").read_text())
     def _is_const(node):
         return (isinstance(node, ast.Assign) and len(node.targets) == 1
                 and isinstance(node.targets[0], ast.Name)

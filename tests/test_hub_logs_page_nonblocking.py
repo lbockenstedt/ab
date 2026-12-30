@@ -27,10 +27,11 @@ in this repo."""
 import ast
 import asyncio
 import time
+from pathlib import Path
 
 
 def _load_ns(get_hub_logs_stub, total=0):
-    src = open("routes.py").read()
+    src = Path("routes.py").read_text()
     tree = ast.parse(src)
     segs = []
     for node in tree.body:

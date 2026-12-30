@@ -21,6 +21,7 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, HERE)
 
 from branch_policy import integration_branch  # noqa: E402
+from pathlib import Path
 
 
 class _Repo:
@@ -104,7 +105,7 @@ def test_transient_github_errors_keep_dev():
 
 def _assignments_to(path, target):
     """Every source line assigning to `target` in the file."""
-    src = open(os.path.join(HERE, path)).read()
+    src = Path(os.path.join(HERE, path)).read_text()
     out = []
     for node in ast.walk(ast.parse(src)):
         if isinstance(node, ast.Assign):

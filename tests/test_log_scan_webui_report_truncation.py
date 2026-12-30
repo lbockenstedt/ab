@@ -26,13 +26,14 @@ This test execs the ACTUAL construction lines out of log_scan.py's source
 docstring for why) so a future edit that reintroduces a raw slice at either
 site is what breaks this test, not a reimplementation of the fix."""
 import ast
+from pathlib import Path
 
 
 def _extract_exprs():
     """Pulls the _msg fallback assignment (the body's Error-line source) and
     the two title-construction lines out of scan_bugs()'s real source via
     ast."""
-    src = open("log_scan.py").read()
+    src = Path("log_scan.py").read_text()
     tree = ast.parse(src)
     node = next(n for n in tree.body
                 if isinstance(n, ast.FunctionDef) and n.name == "scan_bugs")

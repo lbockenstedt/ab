@@ -18,13 +18,14 @@ fix_engine imports the app (circular at import time), so the pure helpers are
 extracted with ast — the same harness pattern the other selftests use.
 """
 import ast
+from pathlib import Path
 
 _WANT_FUNCS = {"_should_check_already_resolved", "_resolved_gate"}
 _WANT_ASSIGNS = {"_RESOLVED_CHECK_KINDS"}
 
 
 def _load():
-    tree = ast.parse(open("fix_engine.py").read())
+    tree = ast.parse(Path("fix_engine.py").read_text())
     ns = {}
     mod = ast.Module(body=[], type_ignores=[])
     for node in tree.body:

@@ -7,11 +7,12 @@ import types
 import pytest
 
 import model_registry
+from pathlib import Path
 
 
 def _extract_funcs(path, func_names, assign_names=()):
     """AST-extract selected top-level functions and assignments from a module."""
-    src = open(path, encoding="utf-8").read()
+    src = Path(path).read_text(encoding="utf-8")
     segs = []
     for node in ast.parse(src).body:
         if isinstance(node, ast.FunctionDef) and node.name in func_names:
@@ -88,7 +89,7 @@ def _load_llm_free_helpers(candidates, try_fn, lm_fn=None):
     # The REAL provider-priority normalizer, ast-extracted from config_store.py
     # (importing config_store imports main — a circular import this file
     # deliberately avoids; the function only needs PROVIDER_PRIORITY_GROUPS).
-    _cs_src = open("config_store.py", encoding="utf-8").read()
+    _cs_src = Path("config_store.py").read_text(encoding="utf-8")
     _cs_ns = {}
     for _node in ast.parse(_cs_src).body:
         if (isinstance(_node, ast.FunctionDef)

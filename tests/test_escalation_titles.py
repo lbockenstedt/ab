@@ -8,10 +8,11 @@ helper is extracted via ast, as in test_log_scan_requirements.py.
 """
 import ast
 import re
+from pathlib import Path
 
 
 def _summary_fn():
-    tree = ast.parse(open("log_scan.py").read())
+    tree = ast.parse(Path("log_scan.py").read_text())
     keep = [n for n in tree.body
             if (isinstance(n, ast.FunctionDef) and n.name == "_escalation_summary_line")
             or (isinstance(n, ast.Assign) and any(getattr(t, "id", "") == "_ESCALATION_HEADER"
@@ -51,7 +52,7 @@ def test_rule_lines_are_skipped():
 def _recent_fn():
     import logging
     from datetime import datetime
-    tree = ast.parse(open("log_scan.py").read())
+    tree = ast.parse(Path("log_scan.py").read_text())
     keep = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "recent_deploy_changes"]
     ns = {"datetime": datetime, "logger": logging.getLogger("t")}
     exec(compile(ast.Module(body=keep, type_ignores=[]), "log_scan.py", "exec"), ns)
@@ -80,7 +81,7 @@ _CONSTS = ("_OPERATIONAL_FAULT", "OPS_ALERT_LABEL", "_PERFORMANCE_FINDING", "_SL
 
 def _fns(*names):
     names = names + ("is_performance_finding",)
-    tree = ast.parse(open("log_scan.py").read())
+    tree = ast.parse(Path("log_scan.py").read_text())
     keep = [n for n in tree.body
             if (isinstance(n, ast.FunctionDef) and n.name in names)
             or (isinstance(n, ast.Assign) and any(getattr(t, "id", "") in _CONSTS for t in n.targets))]

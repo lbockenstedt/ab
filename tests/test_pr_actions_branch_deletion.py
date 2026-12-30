@@ -17,6 +17,7 @@ import ast
 import pytest
 
 from branch_policy import may_delete
+from pathlib import Path
 
 
 class _Ref:
@@ -48,7 +49,7 @@ class _PR:
 
 def _load_delete_pr_branch(config):
     """Extract _delete_pr_branch from source, bound to stub collaborators."""
-    tree = ast.parse(open("pr_actions.py").read())
+    tree = ast.parse(Path("pr_actions.py").read_text())
     fn = next(n for n in tree.body
               if isinstance(n, ast.FunctionDef) and n.name == "_delete_pr_branch")
 

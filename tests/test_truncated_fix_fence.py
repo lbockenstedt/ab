@@ -43,8 +43,7 @@ _WANTED = {
 
 
 def _load():
-    with open(Path(__file__).parent.parent / "fix_engine.py") as f:
-        src = f.read()
+    src = (Path(__file__).parent.parent / "fix_engine.py").read_text()
     ns = {"json": json, "re": re, "_re": re, "sys": sys}
     found = set()
     for node in ast.parse(src).body:
@@ -171,8 +170,7 @@ def test_complete_response_is_left_alone():
 
 def test_call_site_passes_raw_not_content():
     """Pin the call site itself, so the bug cannot be reintroduced."""
-    with open(Path(__file__).parent.parent / "fix_engine.py") as f:
-        src = f.read()
+    src = (Path(__file__).parent.parent / "fix_engine.py").read_text()
     calls = re.findall(r"(?<!def )_close_truncated_json\((\w+)\)", src)
     assert calls, "call site not found -- did _close_truncated_json get renamed?"
     assert set(calls) == {"raw"}, (

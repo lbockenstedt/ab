@@ -17,6 +17,7 @@ import os
 import types
 
 import pytest
+from pathlib import Path
 
 # Names of the helpers we extract from fix_engine.py.
 _FIX_NAMES = {
@@ -43,7 +44,7 @@ class _NoLog:
 
 def _load(enumerate_fn, policy_data):
     """Extract ladder helpers into a namespace with a fake enumerator and policy."""
-    src = open("fix_engine.py", encoding="utf-8").read()
+    src = Path("fix_engine.py").read_text(encoding="utf-8")
     segs = []
     for node in ast.parse(src).body:
         if isinstance(node, ast.FunctionDef) and node.name in _FIX_NAMES:
@@ -51,7 +52,7 @@ def _load(enumerate_fn, policy_data):
         if isinstance(node, ast.Assign) and any(
                 getattr(t, "id", None) in _FIX_ASSIGNS for t in node.targets):
             segs.append(ast.get_source_segment(src, node))
-    llm_src = open("llm_client.py", encoding="utf-8").read()
+    llm_src = Path("llm_client.py").read_text(encoding="utf-8")
     llm_segs = [
         ast.get_source_segment(llm_src, node)
         for node in ast.parse(llm_src).body
@@ -340,7 +341,7 @@ def test_frontier_unusable_falls_back_to_panel(tmp_path, monkeypatch, builder, c
                                                 ("claude-sonnet-5.5", "gpt-5.6-sol")])
 def test_pr_fix_names_its_builder_to_the_ladder(ns, builder, frontier):
     """fix_one_pr passes the fix's model key, so the other vendor reviews it."""
-    tree = ast.parse(open("pr_review.py", encoding="utf-8").read())
+    tree = ast.parse(Path("pr_review.py").read_text(encoding="utf-8"))
     fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "fix_one_pr")
     calls = [c for c in ast.walk(fn) if isinstance(c, ast.Call) and getattr(c.func, "id", "") == "review_fix"]
     assert calls and all(any(k.arg == "builder_key" for k in c.keywords) for c in calls)
@@ -460,7 +461,7 @@ def test_issue_retry_remembers_frontier_builder(monkeypatch, provider, expected)
 
 def test_apply_ai_fix_tries_lm_before_the_cloud_when_local_first():
     """apply_ai_fix asks lm_complete('fix') first only when local_first is set."""
-    src = open("fix_engine.py", encoding="utf-8").read()
+    src = Path("fix_engine.py").read_text(encoding="utf-8")
     body = src[src.index("def apply_ai_fix("):]
     body = body[:body.index("\ndef ", 10)]
     assert "local_first=False" in body
@@ -1790,12 +1791,12 @@ def test_retry_escalation_skips_openai_compatible_openrouter(monkeypatch, url, r
 def test_review_filter_override_is_gone_from_ui_config_and_save():
     """The obsolete REVIEW_LADDER_MODELS field is not rendered, defaulted or saved; the others remain."""
     for path in ("templates/index.html", "routes.py", "config_store.py"):
-        assert "REVIEW_LADDER_MODELS" not in open(path, encoding="utf-8").read(), path
-    html = open("templates/index.html", encoding="utf-8").read()
+        assert "REVIEW_LADDER_MODELS" not in Path(path).read_text(encoding="utf-8"), path
+    html = Path("templates/index.html").read_text(encoding="utf-8")
     assert "Review filter models" not in html
     assert 'name="REVIEW_FRONTIER_FOR_CLAUDE"' in html and 'name="REVIEW_PASS_CONFIDENCE"' in html
     assert "LM pool review filters" in html
-    routes = open("routes.py", encoding="utf-8").read()
+    routes = Path("routes.py").read_text(encoding="utf-8")
     assert '"REVIEW_FRONTIER_FOR_CLAUDE", "REVIEW_FRONTIER_FOR_OTHER", "FIX_LADDER_MODELS"' in routes
 
 

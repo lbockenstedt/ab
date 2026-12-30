@@ -12,6 +12,7 @@ test_llm_client_* selftests use.
 """
 import ast
 import re
+from pathlib import Path
 
 
 class _FakeRef:
@@ -59,7 +60,7 @@ class _Logger:
 
 def _load(state, updates):
     """Extract the backfill function + its constant against injected fakes."""
-    tree = ast.parse(open("pr_review.py").read())
+    tree = ast.parse(Path("pr_review.py").read_text())
     ns = {"re": re, "state": state, "logger": _Logger()}
 
     def _update_pr_review(repo, number, **fields):

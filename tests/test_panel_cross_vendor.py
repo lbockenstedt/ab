@@ -16,6 +16,7 @@ out with ast and exec'd -- same convention as test_panel_allowlist.py.
 import pytest
 
 from test_panel_allowlist import _RecLog, _cand, _engine, _load_fix_engine, _models
+from pathlib import Path
 
 
 def _pool():
@@ -138,7 +139,7 @@ def test_max_reviewers_one_is_not_widened_by_the_rules():
 def test_vendor_family_classification(model, family):
     """_vendor_family is nested inside _select_review_panel, so it is exercised
     through the behaviour above; this pins the classification it relies on."""
-    src = open("fix_engine.py").read()
+    src = Path("fix_engine.py").read_text()
     assert "_FAMILY_KEYWORDS" in src
     keywords = (
         ("anthropic", ("claude", "opus", "sonnet", "haiku")),
@@ -153,7 +154,7 @@ def test_vendor_family_classification(model, family):
 
 def test_rules_are_present_in_source():
     """Guard against the rules being silently dropped in a refactor."""
-    src = open("fix_engine.py").read()
+    src = Path("fix_engine.py").read_text()
     assert "cross_vendor" in src
     assert 'builder_model.lower()' in src
     _load_fix_engine()  # still parses/execs cleanly

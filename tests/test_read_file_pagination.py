@@ -16,10 +16,11 @@ Covers:
 """
 import ast
 import re
+from pathlib import Path
 
 
 def _load(names):
-    src = open("chat.py").read()
+    src = Path("chat.py").read_text()
     tree = ast.parse(src)
     segs = [ast.get_source_segment(src, n) for n in tree.body
             if isinstance(n, ast.FunctionDef) and n.name in names]

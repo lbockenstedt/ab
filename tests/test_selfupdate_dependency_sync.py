@@ -15,12 +15,13 @@ test_automerge_refusal_reason.py.
 import ast
 import os
 import subprocess
+from pathlib import Path
 
 _WANT_FUNCS = {"_requirements_changed", "_sync_dependencies"}
 
 
 def _extract(path, funcs):
-    src = open(path, encoding="utf-8").read()
+    src = Path(path).read_text(encoding="utf-8")
     segs = []
     for node in ast.parse(src).body:
         if isinstance(node, ast.FunctionDef) and node.name in funcs:
@@ -174,8 +175,7 @@ def test_sync_never_raises_on_unexpected_error():
 def test_selfupdate_calls_dependency_sync_before_restart():
     """Guard the wiring: the restart signal must come AFTER the sync, otherwise
     the process reloads before its dependencies exist."""
-    src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "workers.py"),
-               encoding="utf-8").read()
+    src = Path(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "workers.py")).read_text(encoding="utf-8")
     body = src.split("def check_for_updates", 1)[1]
     assert "_requirements_changed(" in body
     assert "_sync_dependencies()" in body
@@ -194,8 +194,7 @@ def test_ruff_is_declared_in_requirements():
 def test_service_unit_puts_venv_bin_on_path():
     """The unit must export a PATH containing the venv bin dir so tools
     installed by requirements.txt (ruff) are reachable by bare name."""
-    inst = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "install.sh"),
-                encoding="utf-8").read()
+    inst = Path(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "install.sh")).read_text(encoding="utf-8")
     path_lines = [ln for ln in inst.splitlines() if ln.startswith("Environment=PATH=")]
     assert len(path_lines) >= 2, "both ab.service and ab-watchdog.service need PATH"
     for ln in path_lines:

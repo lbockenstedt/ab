@@ -28,6 +28,7 @@ import re
 import pytest
 
 import pr_template
+from pathlib import Path
 
 
 # -- rendering ---------------------------------------------------------------
@@ -210,24 +211,24 @@ def test_from_issue_truncates_a_huge_issue_body():
     ("pr_review.py", "stated_intent"),
 ])
 def test_pr_paths_reference_the_template(path, needle):
-    assert needle in open(path, encoding="utf-8").read()
+    assert needle in Path(path).read_text(encoding="utf-8")
 
 
 def test_fix_pr_body_is_no_longer_a_bare_one_liner():
-    src = open("fix_engine.py", encoding="utf-8").read()
+    src = Path("fix_engine.py").read_text(encoding="utf-8")
     assert 'body=f"Automated fix for issue #{issue.number}. Avg Confidence' not in src
 
 
 def test_fix_pr_body_is_defined_and_guarded():
     """PR creation must never fail because a body could not be rendered."""
-    src = open("fix_engine.py", encoding="utf-8").read()
+    src = Path("fix_engine.py").read_text(encoding="utf-8")
     fn = next(n for n in ast.parse(src).body
               if isinstance(n, ast.FunctionDef) and n.name == "_fix_pr_body")
     assert any(isinstance(n, ast.Try) for n in ast.walk(fn))
 
 
 def test_reviewer_prompt_states_when_intent_is_missing():
-    src = open("pr_review.py", encoding="utf-8").read()
+    src = Path("pr_review.py").read_text(encoding="utf-8")
     assert "STATED INTENT" in src
     assert re.search(r"STATED INTENT: none", src)
 
@@ -235,7 +236,7 @@ def test_reviewer_prompt_states_when_intent_is_missing():
 def test_repo_template_matches_the_module_headings():
     """If someone edits .github/pull_request_template.md, extraction must
     still find the sections."""
-    body = open(".github/pull_request_template.md", encoding="utf-8").read()
+    body = Path(".github/pull_request_template.md").read_text(encoding="utf-8")
     for name in pr_template.SECTIONS:
         assert pr_template.extract(body, name) == "", name
         assert pr_template._section_pattern(name).search(body), name

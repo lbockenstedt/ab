@@ -30,6 +30,7 @@ import os
 import re
 
 import pytest
+from pathlib import Path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -115,7 +116,7 @@ class _Github:
 
 def _load(workflow=None, token="tok", config=None, repos=None):
     """Build a namespace and return (promote_branch, workflow, logger, ns)."""
-    src = open(os.path.join(ROOT, "routes.py")).read()
+    src = Path(os.path.join(ROOT, "routes.py")).read_text()
     seg = _extract("promote_branch", src)
     wf = workflow if workflow is not None else _Workflow()
     logger = _NoLog()
@@ -318,7 +319,7 @@ def test_promote_routes_allowlist_is_exactly_the_three_known_routes():
 # branch-flow.yml: the guard that backs button 3
 # --------------------------------------------------------------------------
 def _branch_flow_allowlists():
-    text = open(os.path.join(ROOT, ".github", "workflows", "branch-flow.yml")).read()
+    text = Path(os.path.join(ROOT, ".github", "workflows", "branch-flow.yml")).read_text()
     out = {}
     for base in ("qa", "main"):
         m = re.search(rf'^\s*{base}\)\s*allowed="([^"]+)"', text, re.M)
@@ -434,7 +435,7 @@ def test_promote_yml_case_pattern_has_no_shell_redirection():
 # not the topbar Actions menu.
 # --------------------------------------------------------------------------
 def _index_html():
-    return open(os.path.join(ROOT, "templates", "index.html")).read()
+    return Path(os.path.join(ROOT, "templates", "index.html")).read_text()
 
 
 def _release_view_block(text):
@@ -514,7 +515,7 @@ def test_footer_actions_menu_does_not_carry_the_promotion_controls():
 
 
 def test_release_route_is_registered_and_renders_the_release_view():
-    src = open(os.path.join(ROOT, "routes.py")).read()
+    src = Path(os.path.join(ROOT, "routes.py")).read_text()
     assert '@router.get("/release")' in src
     m = re.search(r'@router\.get\("/release"\).*?"view":\s*"([a-z-]+)"', src, re.S)
     assert m and m.group(1) == "release", "/release must render view='release'"
@@ -648,7 +649,7 @@ def test_single_repo_response_shape_is_unchanged_by_the_fan_out():
 # The "All repositories" option is actually wired into the page
 # --------------------------------------------------------------------------
 def _index_html():
-    return open(os.path.join(ROOT, "templates", "index.html")).read()
+    return Path(os.path.join(ROOT, "templates", "index.html")).read_text()
 
 
 def test_repo_dropdown_offers_an_all_repositories_option():
@@ -684,7 +685,7 @@ def test_fan_out_does_not_open_one_browser_tab_per_repo():
 def test_get_repos_route_defaults_to_the_all_sentinel():
     """The GET must hand back the sentinel as the default, otherwise the
     dropdown's default and the POST's fan-out disagree."""
-    src = open(os.path.join(ROOT, "routes.py")).read()
+    src = Path(os.path.join(ROOT, "routes.py")).read_text()
     seg = _extract("promote_repos", src)
     assert '"default": PROMOTE_ALL' in seg
 
@@ -692,6 +693,6 @@ def test_get_repos_route_defaults_to_the_all_sentinel():
 def test_get_and_post_share_one_repo_list_helper():
     """Two copies of the repo list would let 'All' cover a different set than
     the dropdown showed."""
-    src = open(os.path.join(ROOT, "routes.py")).read()
+    src = Path(os.path.join(ROOT, "routes.py")).read_text()
     for fn in ("promote_repos", "promote_branch"):
         assert "_promotable_repos(" in _extract(fn, src), f"{fn} does not use the shared helper"

@@ -33,11 +33,12 @@ import os
 import shutil
 import tempfile
 import threading
+from pathlib import Path
 
 
 def _load_ns():
     src_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config_store.py")
-    src = open(src_path).read()
+    src = Path(src_path).read_text()
     tree = ast.parse(src)
 
     want_funcs = {
@@ -227,7 +228,7 @@ def main():
         pc = os.path.join(tmpdir, "mk", "compact.json")
         aw(pc, {"k": 1}, indent=None)
         ok &= _check("_atomic_write_json indent=None writes compact JSON",
-                      open(pc).read() == '{"k": 1}')
+                      Path(pc).read_text() == '{"k": 1}')
 
         pm = os.path.join(tmpdir, "mk", "mode.json")
         aw(pm, {"k": 1}, chmod=0o600)
@@ -313,7 +314,7 @@ def test_unreadable_config_keeps_last_good_and_is_never_overwritten(tmp_path, mo
     good = {"llm_entries": [{"id": "e1"}, {"id": "e2"}], "monitored_repos": ["a/b"]}
     ns["save_config"](good)
     assert len(ns["load_config"]()["llm_entries"]) == 2
-    stored = open(ns["CONFIG_FILE"], "rb").read()
+    stored = Path(ns["CONFIG_FILE"]).read_bytes()
 
     real_open = open
 
@@ -355,7 +356,7 @@ def test_unreadable_config_on_fresh_start_is_not_saved_over(tmp_path, monkeypatc
             pass
         else:
             raise AssertionError(f"save_config overwrote unreadable config {bad!r}")
-        assert open(ns["CONFIG_FILE"]).read() == bad
+        assert Path(ns["CONFIG_FILE"]).read_text() == bad
 
 
 def test_save_refreshes_the_last_good_config(tmp_path, monkeypatch):

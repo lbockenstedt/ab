@@ -32,10 +32,11 @@ these are source-level assertions over the extracted function.
 import ast
 import os
 import re
+from pathlib import Path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SRC = open(os.path.join(ROOT, "pr_review.py")).read()
-REM = open(os.path.join(ROOT, "pr_remediate.py")).read()
+SRC = Path(os.path.join(ROOT, "pr_review.py")).read_text()
+REM = Path(os.path.join(ROOT, "pr_remediate.py")).read_text()
 
 
 def _extract(name, src=SRC):
