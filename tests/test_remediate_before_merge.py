@@ -24,8 +24,9 @@ import threading  # noqa: F401 — parity with the sibling harnesses
 import types
 
 import pytest
+from pathlib import Path
 
-_SRC = open("pr_review.py", encoding="utf-8").read()
+_SRC = Path("pr_review.py").read_text(encoding="utf-8")
 _TREE = ast.parse(_SRC)
 
 _WANT_ASSIGNS = {"PR_REVIEW_MARKER", "_SUMMARY_HEADER", "_FEATURE_DRIVE_MARKER_RE",

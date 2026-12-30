@@ -34,10 +34,11 @@ Covers, for each of the 5 failure kinds the retry loop now recognizes
    are carried through unchanged (only complexity/exclude_models mutate).
 """
 import ast
+from pathlib import Path
 
 
 def _load_ns():
-    src = open("fix_engine.py").read()
+    src = Path("fix_engine.py").read_text()
     tree = ast.parse(src)
     segs = []
     want_funcs = {"next_attempt_requirements"}
@@ -116,7 +117,7 @@ def main():
     # not attempt N's rejected edits. Each failure kind's branch in the retry loop
     # must issue a `reset("--hard", "HEAD")` before its next_attempt_requirements
     # call. qa_failed and invalid_json were the two that silently skipped it.
-    src = open("fix_engine.py").read()
+    src = Path("fix_engine.py").read_text()
     for kind in ("invalid_json", "review_rejected", "low_confidence", "qa_failed", "error"):
         # The branch is anchored either by an inline literal (`"kind": "qa_failed"`)
         # or, where the kind is chosen by a preceding if/elif chain, by the

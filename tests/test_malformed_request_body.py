@@ -21,12 +21,13 @@ a fix that looks complete and changes nothing observable.
 """
 import ast
 import sys
+from pathlib import Path
 
 SRC = "main.py"
 
 
 def _load():
-    src = open(SRC).read()
+    src = Path(SRC).read_text()
     tree = ast.parse(src)
     ns = {}
     wanted = ("_MALFORMED_BODY_EXC",)
@@ -43,7 +44,7 @@ def _load():
 
 
 def _src_of(name, kind=ast.AsyncFunctionDef):
-    src = open(SRC).read()
+    src = Path(SRC).read_text()
     tree = ast.parse(src)
     node = next(n for n in ast.walk(tree) if isinstance(n, kind) and n.name == name)
     return ast.get_source_segment(src, node)
@@ -123,7 +124,7 @@ def main():
           "raise e" in inner)
 
     # Registration order is what makes the inner guard necessary at all.
-    src = open(SRC).read()
+    src = Path(SRC).read_text()
     check("log_requests is registered BEFORE catch_exceptions_mid (so it is inner)",
           src.index("async def log_requests") < src.index("async def catch_exceptions_mid"))
 

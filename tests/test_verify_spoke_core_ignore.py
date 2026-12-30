@@ -4,10 +4,11 @@ reason outside the diff)."""
 import ast
 import os
 import tempfile
+from pathlib import Path
 
 
 def _load():
-    src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "fix_engine.py")).read()
+    src = Path(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "fix_engine.py")).read_text()
     ns = {"os": os, "SPOKE_CORE_DIRNAME": "_lm"}
     for node in ast.parse(src).body:
         if isinstance(node, ast.FunctionDef) and node.name == "_exclude_spoke_core_from_pytest":

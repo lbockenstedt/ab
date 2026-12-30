@@ -28,6 +28,7 @@ import ast
 import asyncio
 import os
 import tempfile
+from pathlib import Path
 
 
 class _NoLog:
@@ -36,7 +37,7 @@ class _NoLog:
 
 
 def _load(names):
-    src = open("hub_agent.py").read()
+    src = Path("hub_agent.py").read_text()
     tree = ast.parse(src)
     import time
     import uuid as uuid_mod

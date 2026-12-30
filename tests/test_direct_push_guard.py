@@ -30,6 +30,7 @@ import os
 import pytest
 
 from branch_policy import is_protected, may_direct_push
+from pathlib import Path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -129,7 +130,7 @@ def test_guard_is_narrower_than_is_protected():
 # fix_engine wiring — the guard must actually be applied before the push
 # --------------------------------------------------------------------------
 def _fix_engine_src():
-    return open(os.path.join(ROOT, "fix_engine.py")).read()
+    return Path(os.path.join(ROOT, "fix_engine.py")).read_text()
 
 
 def test_fix_engine_imports_and_calls_the_guard():

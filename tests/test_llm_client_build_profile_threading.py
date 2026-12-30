@@ -19,10 +19,11 @@ chain, so feature_build.py THINKS it's requesting the mutating profile but
 claude_cli actually runs read-only and every build silently no-ops)."""
 import ast
 import sys
+from pathlib import Path
 
 
 def _load_ns():
-    src = open("llm_client.py").read()
+    src = Path("llm_client.py").read_text()
     tree = ast.parse(src)
     seg = None
     for node in tree.body:

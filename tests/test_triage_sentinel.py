@@ -3,10 +3,11 @@ asked for "the code" (lm#1876, ldap#63); the sentinel already triaged them."""
 import ast
 import json
 import re
+from pathlib import Path
 
 
 def _analyze_issue(call_llm):
-    src = open("fix_engine.py").read()
+    src = Path("fix_engine.py").read_text()
     segs = [ast.get_source_segment(src, n) for n in ast.parse(src).body
             if (isinstance(n, ast.FunctionDef) and n.name == "analyze_issue")
             or (isinstance(n, ast.Assign) and any(
@@ -53,7 +54,7 @@ def test_sentinel_empty_verdict_fails_safe_to_the_fixer():
 
 
 def test_no_change_hands_the_issue_to_ops_and_redacts_the_reason(monkeypatch):
-    src = open("fix_engine.py").read()
+    src = Path("fix_engine.py").read_text()
     node = next(n for n in ast.parse(src).body
                 if isinstance(n, ast.FunctionDef) and n.name == "_stop_no_code_change")
     store, comments, labelled = {"o/r:1": {"title": "T", "auto_retries": 1}}, [], []
@@ -110,7 +111,7 @@ def test_sentinel_prompt_does_not_ask_for_more_information():
 
 
 def test_public_reason_redacts_credentials_and_identities():
-    src = open("fix_engine.py").read()
+    src = Path("fix_engine.py").read_text()
     segs = [ast.get_source_segment(src, n) for n in ast.parse(src).body
             if (isinstance(n, ast.FunctionDef) and n.name == "_public_reason")
             or (isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "_CREDENTIAL_RE")]

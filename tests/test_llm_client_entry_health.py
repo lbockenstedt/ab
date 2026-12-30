@@ -20,10 +20,11 @@ import logging
 import threading
 import time
 from datetime import datetime
+from pathlib import Path
 
 
 def _load_ns():
-    src = open("llm_client.py").read()
+    src = Path("llm_client.py").read_text()
     tree = ast.parse(src)
     names = {"_model_key", "_record_llm_success", "_record_llm_failure",
               "get_llm_entry_health", "_entry_is_unhealthy",

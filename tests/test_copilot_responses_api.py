@@ -31,6 +31,7 @@ import ast
 import json
 import os
 import sys
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -41,7 +42,7 @@ _WANT = ("_to_responses_input", "_responses_output_text", "_usage_from_responses
 
 
 def _load():
-    src = open(_SRC).read()
+    src = Path(_SRC).read_text()
     segs = []
     for node in ast.parse(src).body:
         if isinstance(node, ast.FunctionDef) and node.name in _WANT:
@@ -305,8 +306,8 @@ def test_usage_is_never_fatal():
 def _wants(endpoints):
     ns = dict(NS)
     ns["_copilot_model_endpoints"] = lambda bearer, model: endpoints
-    src = ast.get_source_segment(open(_SRC).read(), next(
-        n for n in ast.parse(open(_SRC).read()).body
+    src = ast.get_source_segment(Path(_SRC).read_text(), next(
+        n for n in ast.parse(Path(_SRC).read_text()).body
         if isinstance(n, ast.FunctionDef) and n.name == "_copilot_wants_responses_api"))
     exec(compile(src, "llm_client.py", "exec"), ns)
     return ns["_copilot_wants_responses_api"]("bearer", "some-model")
@@ -334,7 +335,7 @@ def test_unknown_catalogue_falls_back_to_chat_completions():
 # ---------------------------------------------------------------------------
 
 def _request_copilot_src():
-    src = open(_SRC).read()
+    src = Path(_SRC).read_text()
     for node in ast.parse(src).body:
         if isinstance(node, ast.FunctionDef) and node.name == "_request_copilot":
             return ast.get_source_segment(src, node)
@@ -365,7 +366,7 @@ def test_tools_are_forwarded_to_the_responses_path():
 
 
 def test_responses_path_accepts_tools_and_returns_the_dict_contract():
-    src = open(_SRC).read()
+    src = Path(_SRC).read_text()
     for node in ast.parse(src).body:
         if isinstance(node, ast.FunctionDef) and node.name == "_request_copilot_responses":
             seg = ast.get_source_segment(src, node)

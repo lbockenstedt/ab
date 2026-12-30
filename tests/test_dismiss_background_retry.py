@@ -21,10 +21,11 @@ import asyncio
 import threading
 import time as real_time
 from _history import bind_history, bind_issue_actions
+from pathlib import Path
 
 
 def _load_ns():
-    routes_src = open("routes.py").read()
+    routes_src = Path("routes.py").read_text()
     routes_tree = ast.parse(routes_src)
 
     segs = []

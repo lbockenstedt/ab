@@ -31,6 +31,7 @@ import pytest
 
 import model_registry as reg
 from model_selection import LlmRequirements, select_model
+from pathlib import Path
 
 
 # --------------------------------------------------------------------------
@@ -49,7 +50,7 @@ class _NoLog:
 
 
 def _load():
-    src = open("fix_engine.py").read()
+    src = Path("fix_engine.py").read_text()
     segs = []
     for node in ast.parse(src).body:
         if isinstance(node, ast.FunctionDef) and node.name in _FNS:

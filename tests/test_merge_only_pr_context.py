@@ -25,9 +25,10 @@ namespace, the same approach test_twin_parity.py uses.
 """
 import ast
 import os
+from pathlib import Path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SRC = open(os.path.join(ROOT, "pr_review.py")).read()
+SRC = Path(os.path.join(ROOT, "pr_review.py")).read_text()
 
 
 def _extract(name, src=SRC):

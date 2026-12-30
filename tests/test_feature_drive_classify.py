@@ -21,11 +21,12 @@ from _history import bind_history, patch_history
 import sys
 
 import feature_boundary
+from pathlib import Path
 
 
 def _load_ns():
-    fd_src = open("feature_drive.py").read()
-    fe_src = open("fix_engine.py").read()
+    fd_src = Path("feature_drive.py").read_text()
+    fe_src = Path("fix_engine.py").read_text()
     fd_tree = ast.parse(fd_src)
     fe_tree = ast.parse(fe_src)
 

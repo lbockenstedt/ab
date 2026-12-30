@@ -28,10 +28,11 @@ import fix_failures
 # passing in isolation too. conftest sets AB_DISABLE_WORKERS=1, so no workers
 # start.
 import main  # noqa: F401,E402
+from pathlib import Path
 
 
 def _extract(path, funcs):
-    src = open(path, encoding="utf-8").read()
+    src = Path(path).read_text(encoding="utf-8")
     segs = []
     for node in ast.parse(src).body:
         if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in funcs:
@@ -42,7 +43,7 @@ def _extract(path, funcs):
 def _extract_assigns(path, names):
     """Module-level constants the extracted functions close over (_extract
     only lifts functions)."""
-    src = open(path, encoding="utf-8").read()
+    src = Path(path).read_text(encoding="utf-8")
     segs = []
     for node in ast.parse(src).body:
         if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", None) in names:

@@ -26,6 +26,7 @@ import ast
 import re
 import time
 from datetime import datetime, timedelta
+from pathlib import Path
 
 
 class _NoLog:
@@ -34,7 +35,7 @@ class _NoLog:
 
 
 def _extract(path, names, ns):
-    src = open(path).read()
+    src = Path(path).read_text()
     segs = []
     for node in ast.parse(src).body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in names:

@@ -9,13 +9,14 @@ import os
 import re
 import subprocess
 import sys
+from pathlib import Path
 
 INSTALL_SH = os.path.join(os.path.dirname(os.path.dirname(__file__)), "install.sh")
 
 
 def _bake(config_file, ws="lm-hub.example", query="", prelude=""):
     """Run install.sh's hub-bake heredoc against `config_file`; return the CompletedProcess."""
-    src = open(INSTALL_SH, encoding="utf-8").read()
+    src = Path(INSTALL_SH).read_text(encoding="utf-8")
     snippet = re.search(r"python3 - <<'PY'\n(.*?)\nPY\n", src, re.S).group(1)
     env = dict(os.environ, CONFIG_FILE=str(config_file), HUB_WS_URL=ws, HUB_QUERY_URL=query)
     return subprocess.run([sys.executable, "-c", prelude + snippet], env=env,

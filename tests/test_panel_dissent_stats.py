@@ -17,9 +17,10 @@ Generated on the remote Ollama GPU (qwen2.5-coder:14b), reviewed and pinned by h
 import pytest
 
 import ast
+from pathlib import Path
 
 def _load(path, name):
-    src = open(path, encoding="utf-8").read()
+    src = Path(path).read_text(encoding="utf-8")
     for node in ast.parse(src).body:
         if isinstance(node, ast.FunctionDef) and node.name == name:
             ns = {}

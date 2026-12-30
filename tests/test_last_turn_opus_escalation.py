@@ -18,6 +18,7 @@ import types
 import pytest
 
 import pr_remediate
+from pathlib import Path
 
 
 class _RecLog:
@@ -155,7 +156,7 @@ def test_escalation_is_logged(monkeypatch, fake_fix_engine):
 
 # ---- the caller actually passes attempts through ----
 def test_auto_remediate_passes_attempts_through():
-    src = open("pr_remediate.py").read()
+    src = Path("pr_remediate.py").read_text()
     call = next(n for n in ast.walk(ast.parse(src))
                 if isinstance(n, ast.Call)
                 and getattr(n.func, "id", None) == "next_remediation_requirements")
@@ -165,7 +166,7 @@ def test_auto_remediate_passes_attempts_through():
 
 # ---- the bar is a model allowlist, NOT a cost tier ----
 def test_default_last_turn_allowlist_is_opus_class_only():
-    src = open("fix_engine.py").read()
+    src = Path("fix_engine.py").read_text()
     tree = ast.parse(src)
     val = next(ast.literal_eval(n.value) for n in tree.body
                if isinstance(n, ast.Assign)
@@ -181,7 +182,7 @@ def test_default_last_turn_allowlist_is_opus_class_only():
 def test_sonnet_class_models_may_not_write_the_last_fix(model):
     """Sonnet is cost_tier=frontier but could not resolve findings Opus could.
     A cost-tier bar would admit it; the name allowlist must not."""
-    src = open("fix_engine.py").read()
+    src = Path("fix_engine.py").read_text()
     tree = ast.parse(src)
     ns = {"fnmatch": __import__("fnmatch")}
     for n in tree.body:
@@ -195,7 +196,7 @@ def test_sonnet_class_models_may_not_write_the_last_fix(model):
 
 @pytest.mark.parametrize("model", ["claude-opus-5", "claude-opus-5.5", "claude-opus-6"])
 def test_opus_models_may_write_the_last_fix(model):
-    src = open("fix_engine.py").read()
+    src = Path("fix_engine.py").read_text()
     tree = ast.parse(src)
     ns = {"fnmatch": __import__("fnmatch")}
     for n in tree.body:
@@ -210,7 +211,7 @@ def test_opus_models_may_write_the_last_fix(model):
 def test_capability_bars_are_never_expressed_as_a_cost_tier():
     """Pin the rule itself: no fix/review gate may key off cost_tier=frontier,
     because Opus and Sonnet share that tier."""
-    src = open("fix_engine.py").read()
+    src = Path("fix_engine.py").read_text()
     offenders = [ln.strip() for ln in src.splitlines()
                  if re.search(r'cost_tier.*==.*["\']frontier', ln)
                  or re.search(r'["\']frontier["\'].*==.*cost_tier', ln)]
@@ -220,7 +221,7 @@ def test_capability_bars_are_never_expressed_as_a_cost_tier():
 # ---- exclusion sets legitimately mix strings and ModelKey tuples ----
 def _load_exclusion_fns(candidates):
     """Extract the two exclusion helpers from fix_engine (not importable)."""
-    src = open("fix_engine.py").read()
+    src = Path("fix_engine.py").read_text()
     tree = ast.parse(src)
     want_fn = {"_model_allowed", "_fix_allowlist", "_fix_model_exclusions",
                "_last_turn_fix_exclusions", "_premium_allowlist"}

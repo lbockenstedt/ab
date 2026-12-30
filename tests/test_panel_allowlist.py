@@ -15,6 +15,7 @@ import os
 import re
 
 import pytest
+from pathlib import Path
 
 _PANEL_NAMES = {
     "_select_review_panel", "review_fix", "diff_details", "reviewer_prompt",
@@ -63,7 +64,7 @@ class _AiSpendOpen:
 
 
 def _load_fix_engine(extra_ns=None):
-    src = open("fix_engine.py").read()
+    src = Path("fix_engine.py").read_text()
     segs = []
     for node in ast.parse(src).body:
         if isinstance(node, ast.FunctionDef) and node.name in _PANEL_NAMES:
@@ -126,7 +127,7 @@ class _FakeLlm:
     def __getattr__(self, name):
         if name in ("openrouter_free_first_enabled", "_is_openrouter_free_model",
                     "_openrouter_free_sort_key", "_openrouter_free_max_attempts"):
-            src = open("llm_client.py", encoding="utf-8").read()
+            src = Path("llm_client.py").read_text(encoding="utf-8")
             segs = [
                 ast.get_source_segment(src, node)
                 for node in ast.parse(src).body
@@ -457,7 +458,7 @@ def test_reviewer_name_without_model_uses_provider():
 
 # ---- 6. pr_review renderer ----
 def _load_pr_review():
-    src = open("pr_review.py").read()
+    src = Path("pr_review.py").read_text()
     ns = {"re": re, "os": os, "json": json, "logger": _NoLog()}
     for node in ast.parse(src).body:
         if isinstance(node, (ast.FunctionDef, ast.Assign)):

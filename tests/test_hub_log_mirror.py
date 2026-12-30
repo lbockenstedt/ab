@@ -11,13 +11,14 @@ import re
 import time
 from datetime import datetime
 from _history import bind_history
+from pathlib import Path
 
 FUNCS = {"_tail_lines", "_count_lines", "_prune_stale_hub_logs", "_mirror_contains",
          "_module_log_path", "_persist_hub_logs", "verify_production_fixes"}
 
 
 def _ns(tmp_path, **extra):
-    tree = ast.parse(open("log_scan.py").read())
+    tree = ast.parse(Path("log_scan.py").read_text())
     keep = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in FUNCS]
     ns = {"os": os, "re": re, "time": time, "datetime": datetime,
           "logger": logging.getLogger("test"), "HUB_LOG_DIR": str(tmp_path),

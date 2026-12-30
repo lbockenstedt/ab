@@ -15,13 +15,14 @@ extracted with ast — the same harness pattern the other selftests use.
 """
 import ast
 import re
+from pathlib import Path
 
 _WANT_FUNCS = {"_prior_failure_context"}
 _WANT_ASSIGNS = {"_REPLAYABLE_FAILURE_KINDS"}
 
 
 def _load():
-    tree = ast.parse(open("fix_engine.py").read())
+    tree = ast.parse(Path("fix_engine.py").read_text())
     ns = {"re": re}
     mod = ast.Module(body=[], type_ignores=[])
     for node in tree.body:

@@ -31,10 +31,11 @@ from threading import RLock
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from branch_policy import parse_names as _parse_branch_names
+from pathlib import Path
 
 
 def _load_ns(env_path=None):
-    src = open("routes.py").read()
+    src = Path("routes.py").read_text()
     tree = ast.parse(src)
 
     seg = None

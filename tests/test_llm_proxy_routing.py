@@ -27,13 +27,14 @@ import types
 import uuid
 
 import pytest
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def _load(names, extra_ns=None):
     """Exec the named llm_proxy functions with a capturing LlmRequirements stub."""
-    src = open(os.path.join(HERE, "llm_proxy.py")).read()
+    src = Path(os.path.join(HERE, "llm_proxy.py")).read_text()
     tree = ast.parse(src)
     wanted = set(names)
     segs = [ast.get_source_segment(src, n) for n in tree.body

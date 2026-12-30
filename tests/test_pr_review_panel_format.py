@@ -16,6 +16,7 @@ import re
 import sys
 import types
 from unittest import mock
+from pathlib import Path
 
 FAILURES = []
 
@@ -29,7 +30,7 @@ def check(name, cond, detail=""):
 
 
 def _load_ns():
-    src = open("pr_review.py").read()
+    src = Path("pr_review.py").read_text()
     tree = ast.parse(src)
     want_fn = {"_norm_conf_pct", "_reviewer_blocks", "_structure_critique",
                "_render_review_body", "_render_panel", "_render_state_panel",
@@ -63,7 +64,7 @@ NS = _load_ns()
 def _real_fix_engine():
     """A fix_engine module holding only the real _norm_confidence, ast-extracted
     like the renderers (fix_engine can't be imported here either)."""
-    src = open("fix_engine.py").read()
+    src = Path("fix_engine.py").read_text()
     node = next(n for n in ast.parse(src).body
                 if isinstance(n, ast.FunctionDef) and n.name == "_norm_confidence")
     module = types.ModuleType("fix_engine")
@@ -207,7 +208,7 @@ def main():
     # Everything above tests _render in isolation, which would still pass if the
     # real caller never passed the refs — the line would just silently vanish in
     # production. Pin the wiring at the one call site.
-    src = open("pr_review.py").read()
+    src = Path("pr_review.py").read_text()
     call = [n for n in ast.walk(ast.parse(src))
             if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "_render"]
     check("exactly one _render call site", len(call) == 1, len(call))

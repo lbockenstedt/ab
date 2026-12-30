@@ -34,10 +34,11 @@ import ast
 import json
 import re
 import sys
+from pathlib import Path
 
 
 def _load():
-    src = open("log_scan.py").read()
+    src = Path("log_scan.py").read_text()
     tree = ast.parse(src)
     want_assigns = ("_SELF_SCAN_NOISE", "_LOG_LEVEL_NAMES", "_LOG_LEVEL_RE",
                     "_LOG_LEVEL_PREFIX_CHARS")

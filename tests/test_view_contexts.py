@@ -1,9 +1,10 @@
 """index.html's layout reads `state`, so every view context literal must supply it."""
 import ast
+from pathlib import Path
 
 
 def test_every_view_context_passes_state():
-    tree = ast.parse(open("routes.py").read())
+    tree = ast.parse(Path("routes.py").read_text())
     missing = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Dict):

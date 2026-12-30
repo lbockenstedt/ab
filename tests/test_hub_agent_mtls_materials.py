@@ -14,6 +14,7 @@ from cryptography.x509.oid import NameOID
 
 import hub_agent
 from hub_agent import HubAgentClient, MessageSigner, split_frame
+from pathlib import Path
 
 _SCRATCH = os.path.join(os.getcwd(), ".test-run", "hub-agent-mtls")
 
@@ -112,10 +113,10 @@ def test_set_mtls_materials_persists_ca_without_clobbering_ab_client_cert():
     }
     asyncio.run(c._handle_message(msg))
 
-    assert open(c._tls_ca_cert).read() == "hub-ca-bundle\n"
-    assert open(c._client_cert_file).read() == "dedicated-ab-client-cert\n"
-    assert open(c._client_key_file).read() == "dedicated-ab-client-key\n"
-    assert f"LM_HUB_CA_CERT={c._tls_ca_cert}\n" in open(os.path.join(etc, ".env")).read()
+    assert Path(c._tls_ca_cert).read_text() == "hub-ca-bundle\n"
+    assert Path(c._client_cert_file).read_text() == "dedicated-ab-client-cert\n"
+    assert Path(c._client_key_file).read_text() == "dedicated-ab-client-key\n"
+    assert f"LM_HUB_CA_CERT={c._tls_ca_cert}\n" in Path(os.path.join(etc, ".env")).read_text()
     reply = _decode_sent(c._ws.sent[-1])
     assert reply["correlation_id"] == "corr-1"
     assert reply["payload"]["data"]["status"] == "SUCCESS"

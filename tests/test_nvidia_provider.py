@@ -5,13 +5,14 @@ import os
 
 import llm_migrate
 import model_registry
+from pathlib import Path
 
 
 def _extract_from_file(rel_path, func_names=(), assign_names=()):
     """Extract top-level functions and assignments by AST from a repo module."""
     # Parse the target source file and extract requested AST nodes cleanly.
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    src = open(os.path.join(root, rel_path), encoding="utf-8").read()
+    src = Path(os.path.join(root, rel_path)).read_text(encoding="utf-8")
     tree = ast.parse(src)
     segs = []
     for node in tree.body:
@@ -279,7 +280,7 @@ def test_settings_template_registers_nvidia():
     """templates/index.html includes nvidia in all provider lists, dropdowns, and RPM map."""
     # Read the settings template and verify every required provider hook is present.
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    html = open(os.path.join(root, "templates", "index.html"), encoding="utf-8").read()
+    html = Path(os.path.join(root, "templates", "index.html")).read_text(encoding="utf-8")
     assert '<option value="nvidia">NVIDIA NIM</option>' in html
     assert "'nvidia'" in html
     assert "pname == 'nvidia'" in html
