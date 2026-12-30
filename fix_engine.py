@@ -4548,6 +4548,9 @@ _FOLLOWUP_MEANINGFUL_RE = re.compile(r"[A-Za-z0-9]")
 # _is_junk_review_followup (#1084) matches on it, so detection can never drift
 # from the template.
 _FOLLOWUP_BODY_MARK = "**Review follow-up** — filed automatically by the review panel."
+# Dedup window: a follow-up whose identical issue was closed within this many
+# days is NOT refiled — a person who just closed it does not want it back.
+_FOLLOWUP_CLOSED_DEDUP_DAYS = 30
 
 
 def _parse_review_followups(critique):
@@ -4682,66 +4685,204 @@ def _followup_title_exists(gh_current, repo_name, title):
         return None
 
 
+def _followup_recently_closed(gh_current, repo_name, title,
+                              days=_FOLLOWUP_CLOSED_DEDUP_DAYS):
+    """True when an issue with this exact title was closed within the last
+    ``days`` days; None when the search failed (the caller then files anyway —
+    losing a follow-up is worse than a rare duplicate)."""
+    try:
+        cutoff = (datetime.now() - timedelta(days=days)).date().isoformat()
+        found = gh_current.search_issues('repo:%s is:issue is:closed in:title "%s" closed:>=%s'
+                                         % (repo_name, title.replace('"', '\\"'), cutoff))
+        return bool(getattr(found, "total_count", 0))
+    except Exception as e:  # noqa: BLE001 -- dedup search is best effort
+        logger.warning("Follow-up closed-search failed for %s: %s", repo_name, e)
+        return None
+
+
+def _followup_concern_exists(gh_current, repo_name, item):
+    """True when an OPEN follow-up issue covering the same concern already
+    exists — on this parent or another. Every follow-up title carries the
+    parent number and the concern text, so a phrase search for the concern
+    snippet catches cross-parent duplicates the exact-title search misses.
+    None when the search failed (the caller then files anyway)."""
+    try:
+        snippet = str(item)[:100]
+        found = gh_current.search_issues('repo:%s is:issue is:open in:title "Review follow-up" "%s"'
+                                         % (repo_name, snippet.replace('"', '\\"')))
+        return bool(getattr(found, "total_count", 0))
+    except Exception as e:  # noqa: BLE001 -- dedup search is best effort
+        logger.warning("Follow-up concern search failed for %s: %s", repo_name, e)
+        return None
+
+
+def _followup_duplicate_exists(gh_current, repo_name, title, item):
+    """True when this follow-up is already tracked on GitHub: an OPEN issue
+    with the same title, one CLOSED within the dedup window (a person who
+    just closed it does not want it refiled), or an open follow-up on
+    ANOTHER parent covering the same concern. None when every search failed —
+    the caller then files anyway (losing a follow-up is worse than a rare
+    duplicate)."""
+    open_hit = _followup_title_exists(gh_current, repo_name, title)
+    if open_hit:
+        return True
+    closed_hit = _followup_recently_closed(gh_current, repo_name, title)
+    if closed_hit:
+        return True
+    concern_hit = _followup_concern_exists(gh_current, repo_name, item)
+    if concern_hit:
+        return True
+    if open_hit is None and closed_hit is None and concern_hit is None:
+        return None
+    return False
+
+
+def _file_followup_items(gh_current, repo_name, gh_repo, issue, issue_id, items):
+    """File the given follow-up items as separate GitHub issues.
+
+    Deduplicated twice: against this issue's processed record (retries never
+    refile) and against GitHub (an open issue with the same title, one closed
+    within the dedup window, or the same concern on another parent — see
+    ``_followup_duplicate_exists``). Returns the titles filed this call.
+    """
+    # Titles already filed for this issue, from its processed record.
+    rec = load_processed().get(issue_id) or {}
+    already = set(rec.get("review_followups") or [])
+    num = getattr(issue, "number", None)
+    todo = []
+    for item in items:
+        title = ("Review follow-up (#%s): %s" % (num if num is not None else "?", item))[:200]
+        if title in already:
+            continue
+        if _followup_duplicate_exists(gh_current, repo_name, title, item):
+            # Already tracked (filed by an earlier run): remember it so
+            # this issue's retries stop searching for it.
+            already.add(title)
+            continue
+        todo.append((title, item))
+    filed = []
+    if todo:
+        # Ensure both labels exist once; cheap no-ops when already present.
+        for lbl in ("automated-fix", "review-followup"):
+            github_ops._ensure_label(gh_repo, lbl)
+        for title, item in todo:
+            body = ("🤖 " + _FOLLOWUP_BODY_MARK + "\n\n"
+                    "The reviewers approved the fix but flagged this corner case as "
+                    "non-blocking. It is tracked here so it is worked separately and "
+                    "never holds up a fix again.\n\n"
+                    "> %s\n" % item)
+            if isinstance(num, int):
+                body += "\nSource: https://github.com/%s/issues/%d" % (repo_name, num)
+            gh_repo.create_issue(title=title, body=body,
+                                 labels=["automated-fix", "review-followup"])
+            filed.append(title)
+            logger.info("Filed review follow-up for %s: %s", issue_id, title)
+    # Record the filed titles on the issue's record so retries never refile.
+    if filed or (already - set(rec.get("review_followups") or [])):
+        def _record(current):
+            """Append the known titles; a removed record is simply gone."""
+            cur = current.get(issue_id)
+            if cur is None:
+                return
+            cur["review_followups"] = sorted(set(cur.get("review_followups") or []) | already)
+        update_processed(_record)
+    return filed
+
+
 def _file_review_followups(gh_current, repo_name, gh_repo, issue, issue_id, critique):
     """File a review's non-blocking 'Follow-ups' as separate GitHub issues.
 
     A reviewer that Approves may still list corner cases under 'Follow-ups'
     (see ``reviewer_prompt``); they must not block the fix and must not be
-    lost, so each becomes its own tracked issue, worked separately. NON-BLOCKING
-    by contract: every failure is logged and swallowed — a review that Approves
-    is never held up or failed by filing. Deduplicated twice: against this
-    issue's processed record (retries never refile) and against open issues
-    with the same title (a re-run in another process does not duplicate
-    either). Returns the titles filed this call.
+    lost, so each becomes its own tracked issue, worked separately. The engine
+    normally does NOT call this at review time any more: filing is deferred
+    until the parent fix lands (``_defer_review_followups`` stores the items,
+    ``_flush_pending_review_followups`` files them once the fix PR merges or
+    the fix is committed directly). NON-BLOCKING by contract: every failure is
+    logged and swallowed — a review that Approves is never held up or failed
+    by filing. Returns the titles filed this call.
     """
     try:
         items = _parse_review_followups(critique)
         if not items:
             return []
-        # Titles already filed for this issue, from its processed record.
-        rec = load_processed().get(issue_id) or {}
-        already = set(rec.get("review_followups") or [])
-        num = getattr(issue, "number", None)
-        todo = []
-        for item in items:
-            title = ("Review follow-up (#%s): %s" % (num if num is not None else "?", item))[:200]
-            if title in already:
-                continue
-            if _followup_title_exists(gh_current, repo_name, title):
-                # Already tracked (filed by an earlier run): remember it so
-                # this issue's retries stop searching for it.
-                already.add(title)
-                continue
-            todo.append((title, item))
-        filed = []
-        if todo:
-            # Ensure both labels exist once; cheap no-ops when already present.
-            for lbl in ("automated-fix", "review-followup"):
-                github_ops._ensure_label(gh_repo, lbl)
-            for title, item in todo:
-                body = ("🤖 " + _FOLLOWUP_BODY_MARK + "\n\n"
-                        "The reviewers approved the fix but flagged this corner case as "
-                        "non-blocking. It is tracked here so it is worked separately and "
-                        "never holds up a fix again.\n\n"
-                        "> %s\n" % item)
-                if isinstance(num, int):
-                    body += "\nSource: https://github.com/%s/issues/%d" % (repo_name, num)
-                gh_repo.create_issue(title=title, body=body,
-                                     labels=["automated-fix", "review-followup"])
-                filed.append(title)
-                logger.info("Filed review follow-up for %s: %s", issue_id, title)
-        # Record the filed titles on the issue's record so retries never refile.
-        if filed or (already - set(rec.get("review_followups") or [])):
-            def _record(current):
-                """Append the known titles; a removed record is simply gone."""
-                cur = current.get(issue_id)
-                if cur is None:
-                    return
-                cur["review_followups"] = sorted(set(cur.get("review_followups") or []) | already)
-            update_processed(_record)
-        return filed
+        return _file_followup_items(gh_current, repo_name, gh_repo, issue, issue_id, items)
     except Exception as e:  # noqa: BLE001 -- filing never blocks a review
         logger.warning("Could not file review follow-ups for %s: %s", issue_id, e)
+        return []
+
+
+def _defer_review_followups(issue_id, critique):
+    """Store an approved review's non-blocking follow-ups on the issue's record
+    WITHOUT filing GitHub issues yet.
+
+    Filing waits until the parent fix lands: the engine publishes the fix as a
+    direct commit (the follow-ups are filed immediately — there is no PR to
+    wait for) or as a PR (the merge sweep files them once the PR merges to
+    dev/deployed, and drops them when the PR is closed without merging).
+    Filing at review time — before the fix is pushed or merged — filed
+    follow-ups for fixes that never landed. NON-BLOCKING by contract: failures
+    are logged, never raised. Returns the deferred items.
+    """
+    try:
+        items = _parse_review_followups(critique)
+        if not items:
+            return []
+
+        def record(current):
+            """Append the items to the pending list, deduped case-insensitively
+            (a retry re-reviews and must not stack duplicates)."""
+            cur = current.get(issue_id)
+            if cur is None:
+                return
+            pending = list(cur.get("review_followups_pending") or [])
+            seen = {str(i).lower() for i in pending}
+            for item in items:
+                if item.lower() not in seen:
+                    pending.append(item)
+                    seen.add(item.lower())
+            cur["review_followups_pending"] = pending
+
+        update_processed(record)
+        return items
+    except Exception as e:  # noqa: BLE001 -- deferring never blocks a review
+        logger.warning("Could not defer review follow-ups for %s: %s", issue_id, e)
+        return []
+
+
+def _flush_pending_review_followups(gh_current, issue_id):
+    """File the review follow-ups deferred while the parent fix awaited merge.
+
+    Called once the parent PR has merged (the merge sweep) or the fix landed
+    as a direct commit. Files every pending item — deduplicated against open
+    issues, recently closed issues and the same concern on another parent —
+    then clears the pending list: each item was either filed or found already
+    tracked. NON-BLOCKING by contract: on any failure the pending list is left
+    intact for the next attempt and [] is returned.
+    """
+    try:
+        rec = load_processed().get(issue_id) or {}
+        pending = list(rec.get("review_followups_pending") or [])
+        if not pending:
+            return []
+        repo_name, _, number = issue_id.rpartition(":")
+        repo = gh_current.get_repo(repo_name)
+        issue = repo.get_issue(int(number)) if number.isdigit() else None
+        if issue is None:
+            return []
+        filed = _file_followup_items(gh_current, repo_name, repo, issue, issue_id, pending)
+
+        def clear(current):
+            """Every pending item was filed or found already tracked."""
+            cur = current.get(issue_id)
+            if cur is None:
+                return
+            cur["review_followups_pending"] = []
+
+        update_processed(clear)
+        return filed
+    except Exception as e:  # noqa: BLE001 -- filing never blocks a merge sweep
+        logger.warning("Could not file deferred review follow-ups for %s: %s", issue_id, e)
         return []
 
 
@@ -7355,9 +7496,14 @@ def _record_fix_publication(issue_id, publication, context, was_reopened, error=
 
     # Do not replace a newer operator-reopened flag with the pre-push snapshot.
     def fixed(current):
-        """Replace the outcome while retaining a fresh operator-reopened flag."""
+        """Replace the outcome while retaining a fresh operator-reopened flag
+        and any review follow-ups: filed titles (retry dedup) and items
+        deferred while this fix awaited its merge."""
         prior = current.get(issue_id) or {}
         current[issue_id] = {**record, "reopened": prior.get("reopened", was_reopened)}
+        for key in ("review_followups", "review_followups_pending"):
+            if prior.get(key):
+                current[issue_id][key] = prior[key]
 
     update_processed(fixed)
 
@@ -8106,6 +8252,8 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                                     }
                                     if prev.get("review_followups"):
                                         current[issue_id]["review_followups"] = prev["review_followups"]
+                                    if prev.get("review_followups_pending"):
+                                        current[issue_id]["review_followups_pending"] = prev["review_followups_pending"]
 
                                 update_processed(hold_spend_gate)
                                 local_requests.retire_completed(issue_id)
@@ -8136,6 +8284,8 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                                     }
                                     if prev.get("review_followups"):
                                         current[issue_id]["review_followups"] = prev["review_followups"]
+                                    if prev.get("review_followups_pending"):
+                                        current[issue_id]["review_followups_pending"] = prev["review_followups_pending"]
 
                                 update_processed(queue_review)
                                 local_requests.retire_completed(issue_id)
@@ -8148,12 +8298,15 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                             critique = review.get("critique", "")
 
                             # An approved review may still list non-blocking corner
-                            # cases under 'Follow-ups'; file each as its own issue so
-                            # it is worked separately instead of dying in the critique.
+                            # cases under 'Follow-ups'. DEFER them on the record:
+                            # filing waits until the parent fix lands — a direct
+                            # commit files immediately (no PR to wait for), a PR's
+                            # follow-ups are filed by the merge sweep once it merges
+                            # and dropped when it closes unmerged. Filing at review
+                            # time filed follow-ups for fixes that never landed.
                             # Non-blocking by contract: failures are logged, never raised.
                             if review_verdict == "Approve":
-                                _file_review_followups(gh_current, repo_name, repo_obj,
-                                                       issue, issue_id, critique)
+                                _defer_review_followups(issue_id, critique)
 
                             # Rejected: pass the critique to the next attempt.
                             if review_verdict == "Reject":
@@ -8781,6 +8934,11 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
             state["daily_fixes_count"] = state.get("daily_fixes_count", 0) + 1
             publication_counted = True
             if can_actually_direct_push:
+                # The fix landed directly on the integration branch — there is
+                # no PR to wait for — so file the deferred review follow-ups
+                # now. A PR path leaves them pending; the merge sweep files
+                # them once the PR merges (or drops them if it closes unmerged).
+                _flush_pending_review_followups(gh_current, issue_id)
                 _trigger_spoke_updates(config)
                 _wait_for_spokes_online(config, min_count=1, timeout=90)
 
