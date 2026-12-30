@@ -5,6 +5,7 @@ origin and exits the process to restart -- wiping uncommitted work and killing
 the test run."""
 import os
 import tempfile
+import pytest
 
 os.environ["AB_DISABLE_WORKERS"] = "1"
 
@@ -15,11 +16,28 @@ os.environ["AB_DISABLE_WORKERS"] = "1"
 # Some tests monkey-patch tempfile.mkdtemp (e.g. to redirect temp dirs).
 # The monkey-patching is a global side effect that persists after the test
 # session if this conftest is ever imported outside a pytest run. A
-# pytest_sessionfinish hook restores the original for hygiene.
+# session-scoped fixture captures the true original at session start and
+# restores it at session end, which is more robust than capturing at import time.
 # ---------------------------------------------------------------------------
-_orig_mkdtemp = tempfile.mkdtemp
+_orig_mkdtemp = None
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _save_restore_mkdtemp():
+    """Capture the real tempfile.mkdtemp at session start and restore at end."""
+    global _orig_mkdtemp
+    _orig_mkdtemp = tempfile.mkdtemp
+    try:
+        yield
+    finally:
+        tempfile.mkdtemp = _orig_mkdtemp
 
 
 def pytest_sessionfinish(session, exitstatus):
-    """Restore tempfile.mkdtemp after the test session for hygiene."""
-    tempfile.mkdtemp = _orig_mkdtemp
+    """Restore tempfile.mkdtemp after the test session for hygiene.
+    
+    This handles the case where conftest is imported outside a pytest run.
+    """
+    global _orig_mkdtemp
+    if _orig_mkdtemp is not None:
+        tempfile.mkdtemp = _orig_mkdtemp

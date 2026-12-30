@@ -16,16 +16,25 @@ window the file around issue identifiers, and accept targeted search/replace
 edits that scale to any file size.
 """
 import ast
+import atexit
 import base64
 import hashlib
 import json
 import logging
 import os
 import re
+import shutil
 import sys
 import tempfile
 import threading
 from pathlib import Path
+
+
+def _scratch_dir():
+    """A mkdtemp scratch dir that is removed when the process exits (ab#1285)."""
+    d = tempfile.mkdtemp()
+    atexit.register(shutil.rmtree, d, True)
+    return d
 
 
 def _load_funcs():
@@ -129,7 +138,7 @@ def main():
     lines[20306] = "async function ensureLDAPTenants(force) {"
     lines[20356] = "    await ensureLDAPTennants();"
     big = "\n".join(lines)
-    d = tempfile.mkdtemp()
+    d = _scratch_dir()
     os.makedirs(os.path.join(d, "WebUI"))
     main_js = os.path.join(d, "WebUI", "main.js")
     Path(main_js).write_text(big)
@@ -360,7 +369,7 @@ def test_an_edit_stub_for_a_file_written_by_fixes_is_not_an_error():
     not cover is logged as malformed."""
     ns = _load_funcs()
     apply, errors = ns["parse_and_apply"], ns["_captured_errors"]
-    d = tempfile.mkdtemp()
+    d = _scratch_dir()
     Path(os.path.join(d, "app.py")).write_text("x = 1\n")
     stub = {"file": "tests/test_new.py", "search": None, "replace": None}
 
@@ -484,7 +493,7 @@ def test_no_change_reply_is_reported_not_retried_as_no_edits():
     """A coder that finds no code cause answers {"no_change": why, "edits": []}; the
     retry loop stops on it instead of asking for edits again (lm#1984, ab#647)."""
     apply = _load_funcs()["parse_and_apply"]
-    d = tempfile.mkdtemp()
+    d = _scratch_dir()
     fb = {}
     ok, applied, _ = apply(json.dumps({"no_change": "only a slow device", "edits": []}), d, feedback_out=fb)
     assert not ok and not applied
