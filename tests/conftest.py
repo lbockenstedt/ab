@@ -4,10 +4,25 @@ Importing main starts the updater worker, which hard-resets this checkout to
 origin and exits the process to restart -- wiping uncommitted work and killing
 the test run."""
 import os
+import shutil
 import tempfile
 import pytest
 
 os.environ["AB_DISABLE_WORKERS"] = "1"
+
+# ---------------------------------------------------------------------------
+# Hygiene: never let a pytest run write AB's diagnostic files beside the
+# checkout. fix_engine._log_fix_failure appends fix_failures.jsonl beside the
+# log, and main.get_log_path() falls back to ./ab.log when its folder is not
+# writable -- so without a redirect every test that exercises the fix flow
+# (including the o/r placeholder-repo tests) drops records into the repo root
+# or, worse, the production log dir. Point the log -- and with it the failure
+# log -- at a session temp dir here, at conftest import time, before any test
+# module imports main. Tests that monkeypatch LOG_FILE_PATH themselves still
+# win for their own duration.
+# ---------------------------------------------------------------------------
+_PYTEST_LOG_DIR = tempfile.mkdtemp(prefix="ab_pytest_logs_")
+os.environ["LOG_FILE_PATH"] = os.path.join(_PYTEST_LOG_DIR, "ab.log")
 
 
 # ---------------------------------------------------------------------------
@@ -34,10 +49,11 @@ def _save_restore_mkdtemp():
 
 
 def pytest_sessionfinish(session, exitstatus):
-    """Restore tempfile.mkdtemp after the test session for hygiene.
-    
+    """Restore tempfile.mkdtemp and drop the session log dir after the test session.
+
     This handles the case where conftest is imported outside a pytest run.
     """
     global _orig_mkdtemp
     if _orig_mkdtemp is not None:
         tempfile.mkdtemp = _orig_mkdtemp
+    shutil.rmtree(_PYTEST_LOG_DIR, ignore_errors=True)
