@@ -88,6 +88,30 @@ def test_fix_failure_log_records_model_repeat_and_drops_secret_lines(tmp_path, m
     assert len((tmp_path / "fix_failures.jsonl").read_text().splitlines()) == 2
 
 
+def test_o_r_placeholder_runs_never_write_fix_failures_beside_the_checkout(tmp_path, monkeypatch):
+    """The conftest points LOG_FILE_PATH at a session temp dir, so a fix-failure record for the
+    o/r placeholder test repo lands there -- never in the working directory pytest runs from
+    (the repo root), which is how 883 placeholder lines once got committed here."""
+    import json
+    import os
+    repo_cwd = os.getcwd()
+    root_log = os.path.join(repo_cwd, "fix_failures.jsonl")
+    root_before = open(root_log, encoding="utf-8").read() if os.path.exists(root_log) else None
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    fix_engine._log_fix_failure({}, "o/r:1", 1, 3, "edit_anchor_miss", "m", {}, {}, "", {})
+    # Nothing beside the checkout or in the test's own working dir...
+    assert not (work / "fix_failures.jsonl").exists()
+    root_after = open(root_log, encoding="utf-8").read() if os.path.exists(root_log) else None
+    assert root_after == root_before
+    # ...the record went to the session log dir conftest chose.
+    log_dir = os.path.dirname(main.get_log_path())
+    rows = [json.loads(ln) for ln in open(os.path.join(log_dir, "fix_failures.jsonl"),
+                                          encoding="utf-8").read().splitlines() if ln.startswith("{")]
+    assert rows and rows[-1]["issue"] == "o/r:1" and rows[-1]["kind"] == "edit_anchor_miss"
+
+
 def test_json_failure_log_records_only_safe_parser_metadata(tmp_path, monkeypatch):
     """The failure record contains the parser location, never the malformed response."""
     import json
