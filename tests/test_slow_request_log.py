@@ -5,12 +5,13 @@ import asyncio
 import logging
 import time
 from types import SimpleNamespace
+from pathlib import Path
 
 SRC = "main.py"
 
 
 def _load_log_requests(logger):
-    src = open(SRC).read()
+    src = Path(SRC).read_text()
     node = next(n for n in ast.parse(src).body
                 if isinstance(n, ast.AsyncFunctionDef) and n.name == "log_requests")
     node.decorator_list = []

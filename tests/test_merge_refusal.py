@@ -29,6 +29,7 @@ anything -- it would look correct and do nothing.
 """
 import ast
 import sys
+from pathlib import Path
 
 SRC = "pr_actions.py"
 
@@ -41,7 +42,7 @@ class GithubException(Exception):
 
 
 def _load_refusal():
-    tree = ast.parse(open(SRC).read())
+    tree = ast.parse(Path(SRC).read_text())
     node = next((n for n in tree.body
                  if isinstance(n, ast.FunctionDef) and n.name == "_merge_refusal"), None)
     assert node is not None, f"_merge_refusal missing from {SRC}"
@@ -100,7 +101,7 @@ def main():
           refusal(GithubException(405, {"message": None})) is not None)
 
     # ── merge_pr returns instead of raising ────────────────────────────────
-    src = open(SRC).read()
+    src = Path(SRC).read_text()
     tree = ast.parse(src)
     mp = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_merge_pr")
     body = ast.get_source_segment(src, mp)
@@ -117,7 +118,7 @@ def main():
           "merged=True, merge_blocked_reason=None" in body)
 
     # ── the cross-poll suppression (ab#192) ────────────────────────────────
-    psrc = open("pr_review.py").read()
+    psrc = Path("pr_review.py").read_text()
     ptree = ast.parse(psrc)
     am = next(n for n in ast.walk(ptree)
               if isinstance(n, ast.FunctionDef) and n.name == "_maybe_auto_merge")

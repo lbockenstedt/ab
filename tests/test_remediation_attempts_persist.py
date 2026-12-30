@@ -22,10 +22,11 @@ from datetime import datetime
 import pytest
 
 from pr_remediate import remediation_pending
+from pathlib import Path
 
 
 def _extract(path, funcs):
-    src = open(path, encoding="utf-8").read()
+    src = Path(path).read_text(encoding="utf-8")
     segs = [ast.get_source_segment(src, n) for n in ast.parse(src).body
             if isinstance(n, ast.FunctionDef) and n.name in funcs]
     return "\n\n".join(segs)

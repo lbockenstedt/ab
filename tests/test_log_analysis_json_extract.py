@@ -19,6 +19,7 @@ because the 'body' field carries a raw log snippet.
 import ast
 import json
 import sys
+from pathlib import Path
 
 SRC = "log_scan.py"
 _WANT = ("_json_string_spans", "_first_json_array_of_objects")
@@ -27,7 +28,7 @@ _WANT = ("_json_string_spans", "_first_json_array_of_objects")
 def _load():
     """Extract the two helpers without importing log_scan (it pulls in requests,
     config_store and the whole LLM stack at import time)."""
-    tree = ast.parse(open(SRC).read())
+    tree = ast.parse(Path(SRC).read_text())
     ns = {"json": json}
     found = set()
     for node in tree.body:

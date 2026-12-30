@@ -19,10 +19,11 @@ Covers:
 """
 import ast
 import json
+from pathlib import Path
 
 
 def _load_ns(call_llm_stub):
-    src = open("log_scan.py").read()
+    src = Path("log_scan.py").read_text()
     tree = ast.parse(src)
     # analyze_logs_for_errors calls _first_json_array_of_objects (which calls
     # _json_string_spans), and an exec'd function only sees what is exec'd into

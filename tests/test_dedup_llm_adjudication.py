@@ -26,10 +26,11 @@ import ast
 import json
 import re
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 
 def _load_ns(call_llm_stub):
-    src = open("github_ops.py").read()
+    src = Path("github_ops.py").read_text()
     tree = ast.parse(src)
     want = {"_llm_confirms_same_issue", "find_global_duplicate_issue"}
     segs = []

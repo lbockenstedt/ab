@@ -14,6 +14,7 @@ exec'd into a synthetic namespace.
 import ast
 import json
 import re
+from pathlib import Path
 
 _WANT_FUNCS = {"_relax_json_fix_strings", "_parse_reviewer_json",
                "_robust_json_loads", "_sanitize_json_string_newlines"}
@@ -22,7 +23,7 @@ _WANT_ASSIGNS = {"_JSON_NEXT_MEMBER_RE", "_FIX_CODE_KEY_RE", "_REVIEW_TEXT_KEY_R
 
 
 def _load():
-    tree = ast.parse(open("fix_engine.py").read())
+    tree = ast.parse(Path("fix_engine.py").read_text())
     ns = {"re": re, "json": json}
     mod = ast.Module(body=[], type_ignores=[])
     for node in tree.body:

@@ -31,6 +31,7 @@ import os
 import re
 
 import pytest
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -39,7 +40,7 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 def _load_auth_ns(configured_key: str):
     """Exec llm_proxy's key-check helpers with a stubbed config + env."""
-    src = open(os.path.join(HERE, "llm_proxy.py")).read()
+    src = Path(os.path.join(HERE, "llm_proxy.py")).read_text()
     tree = ast.parse(src)
     wanted = {"_configured_key", "_presented_key", "_authorized"}
     segs = [ast.get_source_segment(src, n) for n in tree.body
@@ -167,7 +168,7 @@ def test_whitespace_is_stripped_not_stored():
 # ── the WebUI control must not disclose the key ─────────────────────────────
 
 def _key_block():
-    src = open(os.path.join(HERE, "templates", "index.html")).read()
+    src = Path(os.path.join(HERE, "templates", "index.html")).read_text()
     m = re.search(r'(<!-- LLM Router API key\..*?</div>\s*\n)'
                   r'(?=\s*<div class="flex items-center gap-3)', src, re.S)
     assert m, "LLM Router API key block not found in index.html"
@@ -199,7 +200,7 @@ def test_status_line_tells_the_operator_the_api_is_unprotected():
 def test_settings_page_redacts_the_key_into_a_presence_flag():
     """The whole config is merged into the template context via {**settings,
     **config}, so the key must be explicitly overridden after that merge."""
-    src = open(os.path.join(HERE, "routes.py")).read()
+    src = Path(os.path.join(HERE, "routes.py")).read_text()
     ctx = src[src.index('"llm_credentials": _safe_llm_credentials'):][:600]
     assert '"llm_proxy_api_key": ""' in ctx
     assert '"llm_proxy_api_key_configured": bool(config.get("llm_proxy_api_key"))' in ctx

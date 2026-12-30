@@ -24,6 +24,7 @@ import re
 import types
 
 import pytest
+from pathlib import Path
 
 _FIX_NAMES = {"_model_allowed", "_panel_allowlist", "_fix_allowlist",
               "_fix_model_exclusions", "_premium_allowlist"}
@@ -39,7 +40,7 @@ class _NoLog:
 def _load(enumerate_fn=None):
     """fix_engine cannot be imported directly (circular main.py chain), so the
     pieces under test are ast-extracted -- the convention in test_panel_allowlist."""
-    src = open("fix_engine.py").read()
+    src = Path("fix_engine.py").read_text()
     segs = []
     for node in ast.parse(src).body:
         if isinstance(node, ast.FunctionDef) and node.name in _FIX_NAMES:
@@ -217,7 +218,7 @@ def test_enumeration_failure_never_blocks_fixing():
 
 def test_apply_ai_fix_applies_the_floor():
     """Pin the call site: the floor is worthless if the generator never uses it."""
-    src = open("fix_engine.py", encoding="utf-8").read()
+    src = Path("fix_engine.py").read_text(encoding="utf-8")
     head = src.index("def apply_ai_fix")
     body = src[head:src.index("\ndef ", head + 1)]
     assert "_fix_model_exclusions(" in body, (

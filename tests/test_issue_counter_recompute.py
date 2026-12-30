@@ -34,11 +34,12 @@ import re
 import threading
 from datetime import datetime, timedelta
 from _history import bind_history, bind_issue_actions
+from pathlib import Path
 
 
 def _load_ns():
-    app_state_src = open("app_state.py").read()
-    routes_src = open("routes.py").read()
+    app_state_src = Path("app_state.py").read_text()
+    routes_src = Path("routes.py").read_text()
     app_tree = ast.parse(app_state_src)
     routes_tree = ast.parse(routes_src)
 
@@ -223,7 +224,7 @@ def main():
 
     # ── every All activity filter chip's count comes from feed_counts(), on the
     # chip whose click filters to that bucket.
-    html = open("templates/index.html").read()
+    html = Path("templates/index.html").read_text()
     for bucket in ns["FEED_BUCKETS"]:
         ok &= _check(f"chips: {bucket!r} count is feed_counts()-driven and on its filter chip",
                      re.search(r"filter_chip\('%s', '[^']+', _fc\['%s'\]" % (bucket, bucket), html) is not None)

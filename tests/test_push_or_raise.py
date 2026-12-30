@@ -10,10 +10,11 @@ import tempfile
 
 import git
 import pytest
+from pathlib import Path
 
 
 def _load():
-    src = open("fix_engine.py").read()
+    src = Path("fix_engine.py").read_text()
     for node in ast.parse(src).body:
         if isinstance(node, ast.FunctionDef) and node.name == "push_or_raise":
             ns = {"git": git}
@@ -43,7 +44,7 @@ def repos():
             _run("checkout", "-q", "-B", "dev", cwd=path)
             clones.append(path)
         a, b = clones
-        open(os.path.join(a, "f.txt"), "w").write("base\n")
+        Path(os.path.join(a, "f.txt")).write_text("base\n")
         _run("add", "-A", cwd=a)
         _run("commit", "-qm", "base", cwd=a)
         _run("push", "-q", "origin", "dev", cwd=a)
@@ -52,7 +53,7 @@ def repos():
 
 
 def _commit(path, name):
-    open(os.path.join(path, name), "w").write(name)
+    Path(os.path.join(path, name)).write_text(name)
     _run("add", "-A", cwd=path)
     _run("commit", "-qm", name, cwd=path)
 

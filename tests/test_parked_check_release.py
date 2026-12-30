@@ -26,10 +26,11 @@ import os
 import re
 
 import pytest
+from pathlib import Path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SRC = open(os.path.join(ROOT, "pr_actions.py")).read()
-REVIEW_SRC = open(os.path.join(ROOT, "pr_review.py")).read()
+SRC = Path(os.path.join(ROOT, "pr_actions.py")).read_text()
+REVIEW_SRC = Path(os.path.join(ROOT, "pr_review.py")).read_text()
 
 
 def _extract(name, src=SRC):

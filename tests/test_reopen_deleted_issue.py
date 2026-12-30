@@ -26,12 +26,13 @@ that is supposed to stop an error from escaping.
 import ast
 import re
 import sys
+from pathlib import Path
 
 SRC = "routes.py"
 
 
 def _load():
-    tree = ast.parse(open(SRC).read())
+    tree = ast.parse(Path(SRC).read_text())
     node = next((n for n in tree.body
                  if isinstance(n, ast.FunctionDef) and n.name == "_issue_is_deleted"), None)
     assert node is not None, f"_issue_is_deleted missing from {SRC}"
@@ -82,7 +83,7 @@ def main():
     check("a None message does not raise", deleted(_Exc(None, {"message": None})) is False)
 
     # ── the route ──────────────────────────────────────────────────────────
-    src = open(SRC).read()
+    src = Path(SRC).read_text()
     tree = ast.parse(src)
     node = next(n for n in ast.walk(tree)
                 if isinstance(n, ast.AsyncFunctionDef) and n.name == "reopen_issue")
@@ -114,7 +115,7 @@ def main():
           '"deleted": True' in body)
 
     # ── the UI ─────────────────────────────────────────────────────────────
-    html = open("templates/index.html").read()
+    html = Path("templates/index.html").read_text()
     fn = re.search(r"async function reopenIssue\(issueId\)\s*\{.*?\n        \}",
                    html, re.DOTALL)
     check("reopenIssue() was found in the template", fn is not None)

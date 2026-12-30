@@ -11,13 +11,14 @@ Each helper is extracted from install.sh and run with fake binaries on PATH.
 import os
 import re
 import subprocess
+from pathlib import Path
 
 INSTALL_SH = os.path.join(os.path.dirname(os.path.dirname(__file__)), "install.sh")
 
 
 def _helper(name):
     """The body of the heredoc that install.sh writes to /usr/local/bin/<name>."""
-    src = open(INSTALL_SH, encoding="utf-8").read()
+    src = Path(INSTALL_SH).read_text(encoding="utf-8")
     pat = rf"cat > /usr/local/bin/{re.escape(name)} <<'HELPER'\n(.*?)\nHELPER\n"
     return re.search(pat, src, re.S).group(1)
 

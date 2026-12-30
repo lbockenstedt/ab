@@ -25,6 +25,7 @@ import pytest
 import fix_failures
 import pr_remediate
 from pr_remediate import auto_remediate_pr
+from pathlib import Path
 
 
 class MockFile:
@@ -110,7 +111,7 @@ def test_producer_and_consumer_share_one_source_of_truth():
 
     The whole defect class this guards against is a contract spelled out twice.
     """
-    src = open("pr_review.py", encoding="utf-8").read()
+    src = Path("pr_review.py").read_text(encoding="utf-8")
     for const in ("BARREN_EMPTY", "BARREN_NO_JSON", "BARREN_INVALID_JSON"):
         assert "fix_failures.%s" % const in src, (
             "pr_review must reference fix_failures.%s" % const)
@@ -173,7 +174,7 @@ def test_allowance_is_configurable_and_clamped():
 # -- the rebuild hazard ----------------------------------------------------
 
 def _extract(path, funcs):
-    src = open(path, encoding="utf-8").read()
+    src = Path(path).read_text(encoding="utf-8")
     segs = [ast.get_source_segment(src, n) for n in ast.parse(src).body
             if isinstance(n, ast.FunctionDef) and n.name in funcs]
     return "\n\n".join(segs)

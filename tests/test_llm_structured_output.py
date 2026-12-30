@@ -14,6 +14,7 @@ established AST-extraction pattern.
 import ast
 
 import pytest
+from pathlib import Path
 
 
 _WANT_FUNCS = {"_response_format_from_schema", "_post_maybe_structured", "_call_provider",
@@ -22,7 +23,7 @@ _WANT_ASSIGNS = {"_UNSUPPORTED_SCHEMA_HINTS", "_OPAQUE_4XX_BODIES"}
 
 
 def _extract(path, assigns, funcs):
-    src = open(path, encoding="utf-8").read()
+    src = Path(path).read_text(encoding="utf-8")
     segs = []
     for node in ast.parse(src).body:
         if isinstance(node, ast.FunctionDef) and node.name in funcs:

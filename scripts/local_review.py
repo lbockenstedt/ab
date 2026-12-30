@@ -51,6 +51,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 from urllib.parse import quote
+from pathlib import Path
 
 # Importing AB's main starts its workers (the updater hard-resets the checkout).
 os.environ.setdefault("AB_DISABLE_WORKERS", "1")
@@ -365,7 +366,7 @@ def main():
         print("no change since %s" % args.base, file=sys.stderr)
         sys.exit(3)
     title = args.title or _git(repo, "log", "-1", "--format=%s").strip()
-    body = (open(args.body_file).read() if args.body_file
+    body = (Path(args.body_file).read_text() if args.body_file
             else _git(repo, "log", "--format=%B", "%s..HEAD" % base).strip())
     pr = SimpleNamespace(title=title, body=body, get_commits=lambda: _commits(repo, base))
 

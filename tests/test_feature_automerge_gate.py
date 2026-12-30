@@ -29,10 +29,11 @@ import sys
 
 import feature_boundary as real_feature_boundary
 import feature_allowlist as real_feature_allowlist
+from pathlib import Path
 
 
 def _load_ns():
-    src = open("pr_review.py").read()
+    src = Path("pr_review.py").read_text()
     tree = ast.parse(src)
     seg = None
     for node in tree.body:

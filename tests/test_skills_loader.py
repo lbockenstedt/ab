@@ -28,7 +28,7 @@ import pytest
 
 
 def _load_ns():
-    src = open("skills_loader.py").read()
+    src = Path("skills_loader.py").read_text()
     tree = ast.parse(src)
     segs = []
     for node in tree.body:
@@ -122,7 +122,7 @@ def _load_agent_ns():
     """The agent helpers, extracted by source like _load_ns (no app boot)."""
     import json
     import re
-    src = open("skills_loader.py").read()
+    src = Path("skills_loader.py").read_text()
     tree = ast.parse(src)
     names = ("_frontmatter_value", "matching_agents", "agents_context")
     segs = [ast.get_source_segment(src, n) for n in tree.body

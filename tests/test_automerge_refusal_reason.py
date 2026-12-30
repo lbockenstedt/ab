@@ -16,6 +16,7 @@ import ast
 import re
 import threading
 from datetime import datetime
+from pathlib import Path
 
 HEAD = "9f0d19f88196c460595c4434ec1b737a1d16b166"
 BODY = """<!-- ab-pr-review -->
@@ -41,7 +42,7 @@ _PR_WANT_FUNCS = {"_automerge_note", "_update_automerge_comment", "_find_marker_
 
 
 def _extract(path, assigns, funcs):
-    src = open(path, encoding="utf-8").read()
+    src = Path(path).read_text(encoding="utf-8")
     segs = []
     for node in ast.parse(src).body:
         if isinstance(node, ast.FunctionDef) and node.name in funcs:

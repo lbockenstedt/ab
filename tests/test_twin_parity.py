@@ -27,9 +27,10 @@ import ast
 import os
 
 import pytest
+from pathlib import Path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SRC = open(os.path.join(ROOT, "pr_review.py")).read()
+SRC = Path(os.path.join(ROOT, "pr_review.py")).read_text()
 
 
 def _extract(name, src=SRC):
@@ -221,7 +222,7 @@ def test_non_twin_findings_are_untouched():
 
 def _count_external(findings):
     """Replicate record_pr_review's counting loop from source."""
-    src = open(os.path.join(ROOT, "app_state.py")).read()
+    src = Path(os.path.join(ROOT, "app_state.py")).read_text()
     assert '"tier1_external": tier1_external,' in src, \
         "record_pr_review must persist tier1_external"
     levels = {"error": 0, "warning": 0, "advisory": 0}
@@ -253,7 +254,7 @@ def test_tier1_external_is_recomputed_not_carried_forward():
     # record_pr_review REBUILDS the record every scan. Counters that must
     # survive are read from `prev`; this one is derived from `findings`, so
     # reading it from `prev` would pin a stale count after the twin PR landed.
-    src = open(os.path.join(ROOT, "app_state.py")).read()
+    src = Path(os.path.join(ROOT, "app_state.py")).read_text()
     line = [ln for ln in src.splitlines() if '"tier1_external"' in ln][0]
     assert "prev" not in line, "tier1_external must be recomputed, never carried from prev"
 
@@ -261,7 +262,7 @@ def test_tier1_external_is_recomputed_not_carried_forward():
 # --- should_remediate skips them ------------------------------------------
 
 def _should_remediate():
-    src = open(os.path.join(ROOT, "pr_remediate.py")).read()
+    src = Path(os.path.join(ROOT, "pr_remediate.py")).read_text()
     # _clears_merge_bar is only reached once findings are clear; stub it so the
     # findings branches under test can be exercised in isolation.
     ns = {"DEFAULT_TARGET_SCORE": 0.95, "logger": _NoLog(),
