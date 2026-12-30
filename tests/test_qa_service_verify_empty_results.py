@@ -29,10 +29,7 @@ from pathlib import Path
 
 
 def _load_ns():
-    src_path = "fix_engine.py"
-    import os
-    src_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "fix_engine.py")
-    src = Path(src_path).read_text()
+    src = (Path(__file__).resolve().parents[1] / "fix_engine.py").read_text()
     tree = ast.parse(src)
 
     segs = []
