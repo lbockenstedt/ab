@@ -31,6 +31,7 @@ import ast
 import json
 import re
 import sys
+from pathlib import Path
 
 _WANTED = {
     "_close_truncated_json",
@@ -42,7 +43,8 @@ _WANTED = {
 
 
 def _load():
-    src = open("fix_engine.py").read()
+    with open(Path(__file__).parent.parent / "fix_engine.py") as f:
+        src = f.read()
     ns = {"json": json, "re": re, "_re": re, "sys": sys}
     found = set()
     for node in ast.parse(src).body:
@@ -169,7 +171,8 @@ def test_complete_response_is_left_alone():
 
 def test_call_site_passes_raw_not_content():
     """Pin the call site itself, so the bug cannot be reintroduced."""
-    src = open("fix_engine.py").read()
+    with open(Path(__file__).parent.parent / "fix_engine.py") as f:
+        src = f.read()
     calls = re.findall(r"(?<!def )_close_truncated_json\((\w+)\)", src)
     assert calls, "call site not found -- did _close_truncated_json get renamed?"
     assert set(calls) == {"raw"}, (
