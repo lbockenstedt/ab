@@ -20,6 +20,14 @@ import types
 import pytest
 
 import fix_failures
+# fix_one_pr lazily imports local_requests -> config_store -> `from main import
+# logger`, and that cycle only resolves when main is ALREADY fully imported
+# (importing the chain cold dies in llm_client with "cannot import name
+# 'load_config' from partially initialized module 'main'"). In a full-suite run
+# an earlier test file imports main first; importing it here keeps this file
+# passing in isolation too. conftest sets AB_DISABLE_WORKERS=1, so no workers
+# start.
+import main  # noqa: F401,E402
 
 
 def _extract(path, funcs):
@@ -40,6 +48,19 @@ def _extract_assigns(path, names):
         if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", None) in names:
             segs.append(ast.get_source_segment(src, node))
     return "\n\n".join(segs)
+
+
+class _GithubException(Exception):
+    """Stand-in for PyGithub's GithubException. fix_one_pr's lazy
+    ``import local_requests`` pulls in config_store -> main, which does
+    ``from github import Github, GithubException`` against whatever ``github``
+    module is in sys.modules at that moment — here the fake below, so the
+    fake must carry the name too or the import fails when this file runs in
+    isolation."""
+
+    def __init__(self, status, data=None, message=None):
+        super().__init__(status, data, message)
+        self.status = status
 
 
 class _Logger:
@@ -257,6 +278,7 @@ class Harness:
         gh_mod = types.ModuleType("github")
         gh_mod.Github = lambda tok: types.SimpleNamespace(
             get_repo=lambda name: _Repo(self.pr))
+        gh_mod.GithubException = _GithubException
 
         for name, mod in (("fix_engine", fix_engine), ("git", git_mod),
                           ("github", gh_mod), ("pr_local_hold", self.hold.module())):
