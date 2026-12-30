@@ -25,6 +25,7 @@ import ast
 import os
 
 import pytest
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -35,7 +36,7 @@ def _load(fname, func):
     Repo convention: importing fix_engine pulls in main.py, which boots workers
     and writes /etc/ab.
     """
-    src = open(os.path.join(HERE, fname)).read()
+    src = Path(os.path.join(HERE, fname)).read_text()
     tree = ast.parse(src)
     for node in tree.body:
         if isinstance(node, ast.FunctionDef) and node.name == func:
@@ -126,7 +127,7 @@ def test_size_is_irrelevant_only_parseability_matters():
 def test_guard_is_wired_into_both_write_paths():
     """A helper nothing calls fixes nothing. Both the targeted-edit write and
     the full-file rewrite must consult it before touching disk."""
-    src = open(os.path.join(HERE, "fix_engine.py")).read()
+    src = Path(os.path.join(HERE, "fix_engine.py")).read_text()
     tree = ast.parse(src)
     target = None
     for node in ast.walk(tree):

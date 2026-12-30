@@ -25,11 +25,12 @@ import re
 import sys
 import tempfile
 import threading
+from pathlib import Path
 
 
 def _load_funcs():
     path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "fix_engine.py")
-    src = open(path).read()
+    src = Path(path).read_text()
     tree = ast.parse(src)
     want = {"_safe_repo_target", "_issue_identifiers", "_targeted_file_context",
             "parse_and_apply", "_claim_issue", "_release_issue", "_issue_claim_key",
@@ -131,7 +132,7 @@ def main():
     d = tempfile.mkdtemp()
     os.makedirs(os.path.join(d, "WebUI"))
     main_js = os.path.join(d, "WebUI", "main.js")
-    open(main_js, "w").write(big)
+    Path(main_js).write_text(big)
 
     issue = "**Error:** Can't find variable: ensureLDAPTennants\nView: ldap / Users"
 
@@ -149,7 +150,7 @@ def main():
          "search": "    await ensureLDAPTennants();",
          "replace": "    await ensureLDAPTenants();"}]})
     applied_ok, applied, conf = ns["parse_and_apply"](edit_resp, d)
-    result = open(main_js).read()
+    result = Path(main_js).read_text()
     ok &= _check("targeted edit applied", applied_ok and "WebUI/main.js" in applied)
     ok &= _check("typo removed", "ensureLDAPTennants" not in result)
     ok &= _check("file size preserved (no truncation)", result.count("\n") + 1 == 22822)
@@ -233,7 +234,7 @@ def main():
     # a Python edit in the same response. A plain "not found" gives no signal
     # toward THAT diagnosis; the language-mismatch hint should.
     routes_py = os.path.join(d, "routes.py")
-    open(routes_py, "w").write("def handler(request):\n    return {}\n")
+    Path(routes_py).write_text("def handler(request):\n    return {}\n")
     js_in_py = json.dumps({"confidence": 0.9, "edits": [
         {"file": "routes.py", "search": "await r.json().catch(() => ({}))", "replace": "x"}]})
     ns["_captured_errors"].clear()
@@ -257,7 +258,7 @@ def main():
         '"replace": "    await ensureLDAPTenants();\n    logAudit();"}]}'
     )
     nl_ok, nl_applied, _ = ns["parse_and_apply"](raw_newline_resp, d)
-    nl_result = open(main_js).read()
+    nl_result = Path(main_js).read_text()
     ok &= _check("literal-newline-in-string response still parses and applies",
                  nl_ok and "WebUI/main.js" in nl_applied)
     ok &= _check("literal-newline replacement landed correctly",
@@ -280,7 +281,7 @@ def main():
     srv_src = "def start(self):\n    if self.tls_enabled:\n" + code_old + "\n"
     srv_file = os.path.join(d, "core", "srv.py")
     os.makedirs(os.path.dirname(srv_file), exist_ok=True)
-    open(srv_file, "w").write(srv_src)
+    Path(srv_file).write_text(srv_src)
     unescaped_quotes_resp = (
         '{"confidence": 0.95, "edits": [{"file": "core/srv.py", '
         '"search": "' + code_old + '", '
@@ -295,7 +296,7 @@ def main():
     ok &= _check("malformed (unescaped-quote) response is NOT valid strict JSON",
                  strict_failed)
     uq_ok, uq_applied, _ = ns["parse_and_apply"](unescaped_quotes_resp, d)
-    uq_result = open(srv_file).read()
+    uq_result = Path(srv_file).read_text()
     ok &= _check("unescaped-inner-quote+em-dash response parses and applies",
                  uq_ok and "core/srv.py" in uq_applied)
     ok &= _check("unescaped-quote replacement landed (code preserved verbatim)",
@@ -360,7 +361,7 @@ def test_an_edit_stub_for_a_file_written_by_fixes_is_not_an_error():
     ns = _load_funcs()
     apply, errors = ns["parse_and_apply"], ns["_captured_errors"]
     d = tempfile.mkdtemp()
-    open(os.path.join(d, "app.py"), "w").write("x = 1\n")
+    Path(os.path.join(d, "app.py")).write_text("x = 1\n")
     stub = {"file": "tests/test_new.py", "search": None, "replace": None}
 
     ok, applied, _ = apply(json.dumps({"confidence": 0.9, "edits": [

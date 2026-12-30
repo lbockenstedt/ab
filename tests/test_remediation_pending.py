@@ -15,6 +15,7 @@ Generated on the local Ollama GPU (qwen3-coder), reviewed and pinned by hand.
 """
 import pytest
 from pr_remediate import remediation_pending
+from pathlib import Path
 
 def _rec(**over):
     r = {"panel_verdict": "Approve", "panel2_verdict": "Approve",
@@ -141,20 +142,20 @@ def test_two_heads_without_a_gain_stop_remediation():
 
 def test_the_stall_limit_has_a_settings_control():
     """Fleet rule: UI for everything."""
-    routes = open("routes.py", encoding="utf-8").read()
+    routes = Path("routes.py").read_text(encoding="utf-8")
     assert routes.count('config.setdefault("pr_remediate_stall_limit", 2)') == 2
     assert '"pr_remediate_stall_limit": lambda v:' in routes
-    assert 'name="pr_remediate_stall_limit"' in open("templates/index.html", encoding="utf-8").read()
+    assert 'name="pr_remediate_stall_limit"' in Path("templates/index.html").read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("knob, default", [("pr_remediate_min_gain", 0.03),
                                            ("pr_remediate_rework_limit", 1)])
 def test_the_thrash_knobs_have_settings_controls(knob, default):
     """Fleet rule: UI for everything, with a tooltip, and the same default."""
-    routes = open("routes.py", encoding="utf-8").read()
+    routes = Path("routes.py").read_text(encoding="utf-8")
     assert routes.count('config.setdefault("%s", %s)' % (knob, default)) == 2
     assert '"%s": lambda v:' % knob in routes
-    html = open("templates/index.html", encoding="utf-8").read()
+    html = Path("templates/index.html").read_text(encoding="utf-8")
     tag = html[html.rindex("<input", 0, html.index('name="%s"' % knob)):]
     assert "title=" in tag[:tag.index(">")]
     assert "settings.get('%s', %s)" % (knob, default) in tag

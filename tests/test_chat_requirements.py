@@ -23,6 +23,7 @@ requirements= (not force_provider=_chat_force_provider(config)=):
 """
 import ast
 import json
+from pathlib import Path
 
 
 class _NoLog:
@@ -31,7 +32,7 @@ class _NoLog:
 
 
 def _load_ns(func_names, extra_ns):
-    src = open("chat.py").read()
+    src = Path("chat.py").read_text()
     tree = ast.parse(src)
     segs = []
     for node in tree.body:

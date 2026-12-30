@@ -23,10 +23,11 @@ keep using closed_at, unchanged.
 """
 import ast
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 
 def _load_fn():
-    src = open("github_ops.py").read()
+    src = Path("github_ops.py").read_text()
     tree = ast.parse(src)
     seg = None
     for node in tree.body:

@@ -19,10 +19,11 @@ never imports skills_loader (or main) at all.
 """
 import ast
 import sys
+from pathlib import Path
 
 
 def _load_ns():
-    src = open("skills_loader.py").read()
+    src = Path("skills_loader.py").read_text()
     tree = ast.parse(src)
     segs = []
     for node in tree.body:
@@ -116,7 +117,7 @@ def _load_agent_ns():
     """The agent helpers, extracted by source like _load_ns (no app boot)."""
     import json
     import re
-    src = open("skills_loader.py").read()
+    src = Path("skills_loader.py").read_text()
     tree = ast.parse(src)
     names = ("_frontmatter_value", "matching_agents", "agents_context")
     segs = [ast.get_source_segment(src, n) for n in tree.body
@@ -157,6 +158,6 @@ def test_fleet_agents_parse():
         pytest.skip("no ../lm checkout")
     ns = _load_agent_ns()
     for f in files:
-        body = open(f).read()
+        body = Path(f).read_text()
         assert ns["_frontmatter_value"](body, "description"), f
         re.compile(ns["_frontmatter_value"](body, "ab-match"))

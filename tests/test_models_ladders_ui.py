@@ -22,6 +22,7 @@ What these pin, in order of how badly each would bite:
 import os
 
 import main  # noqa: F401  (loads before routes/config_store: circular import order,
+from pathlib import Path
             #               same as test_stage_models.py -- main must be fully
             #               initialized before llm_client/config_store import it)
 
@@ -206,7 +207,7 @@ def test_settings_page_computes_premium_checkbox_groups():
     free-text field."""
     import ast
     import model_families
-    src = open("routes.py").read()
+    src = Path("routes.py").read_text()
     tree = ast.parse(src)
     seg = next(n for n in tree.body
                if isinstance(n, ast.AsyncFunctionDef) and n.name == "settings_page")

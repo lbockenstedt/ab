@@ -26,10 +26,11 @@ Covers:
    have used, and correctly discards a stale result (head_sha changed).
 """
 import ast
+from pathlib import Path
 
 
 def _load_llm_client_ns(enqueue_fn, batch_enabled=True):
-    src = open("llm_client.py").read()
+    src = Path("llm_client.py").read_text()
     tree = ast.parse(src)
     node = next(n for n in tree.body
                 if isinstance(n, ast.FunctionDef) and n.name == "_call_llm_with_requirements")
@@ -191,7 +192,7 @@ def main():
     del sys.modules["batch"]
 
     # ---- 4. _apply_batched_pr_summary (pr_review.py) ----
-    src2 = open("pr_review.py").read()
+    src2 = Path("pr_review.py").read_text()
     tree2 = ast.parse(src2)
     want = {"_apply_batched_pr_summary", "_find_marker_comment"}
     segs = []

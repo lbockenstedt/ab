@@ -40,13 +40,14 @@ import os
 import re
 import sys
 import tempfile
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FIX_ENGINE = os.path.join(HERE, "fix_engine.py")
 
 
 def _load():
-    src = open(FIX_ENGINE).read()
+    src = Path(FIX_ENGINE).read_text()
     tree = ast.parse(src)
     want = {"_safe_repo_target", "_repo_file_text", "_fetch_repo_file_for_review",
             "_targeted_file_context"}
@@ -238,7 +239,7 @@ def main():
     # ------------------------------------------------- 3. CALL-SITE WIRING
     # Everything above would still pass if the production caller never passed
     # the checkout or the pattern — so pin the real call site.
-    src = open(FIX_ENGINE).read()
+    src = Path(FIX_ENGINE).read_text()
     tree = ast.parse(src)
     turn = [n for n in ast.walk(tree)
             if isinstance(n, ast.FunctionDef) and n.name == "_run_reviewer_turn"][0]

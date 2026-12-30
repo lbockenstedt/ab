@@ -9,6 +9,7 @@ import pytest
 
 import os_update
 import os_updates_ab
+from pathlib import Path
 
 
 @pytest.fixture
@@ -118,7 +119,7 @@ def test_watchdog_records_a_failure(ab, monkeypatch):
 
 
 def test_hub_agent_dispatches_os_update_commands_off_the_receive_loop():
-    src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "hub_agent.py")).read()
+    src = Path(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "hub_agent.py")).read_text()
     slow = next(n for n in ast.walk(ast.parse(src))
                 if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "_SLOW_CMDS")
     names = {c.value for c in ast.walk(slow.value) if isinstance(c, ast.Constant)}
@@ -133,4 +134,4 @@ def test_vendored_copies_match_lm_when_checked_out_side_by_side(mine, lms):
     lm_copy = os.path.join(here, "..", "lm", lms)
     if not os.path.exists(lm_copy):
         return
-    assert open(os.path.join(here, mine)).read() == open(lm_copy).read()
+    assert Path(os.path.join(here, mine)).read_text() == Path(lm_copy).read_text()

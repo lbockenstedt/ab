@@ -32,12 +32,13 @@ import ast
 import asyncio
 import os
 import sys
+from pathlib import Path
 
 
 def _load():
     """_dispatch_slow only; hub_agent.py cannot be imported standalone."""
     src_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "hub_agent.py")
-    src = open(src_path).read()
+    src = Path(src_path).read_text()
     tree = ast.parse(src)
     seg = None
     cap = None

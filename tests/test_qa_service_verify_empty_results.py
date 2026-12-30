@@ -25,13 +25,14 @@ not a pass, so verify_fix's existing None-handling falls back to local
 tests instead of rubber-stamping an unverified fix.
 """
 import ast
+from pathlib import Path
 
 
 def _load_ns():
     src_path = "fix_engine.py"
     import os
     src_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "fix_engine.py")
-    src = open(src_path).read()
+    src = Path(src_path).read_text()
     tree = ast.parse(src)
 
     segs = []

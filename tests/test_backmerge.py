@@ -23,6 +23,7 @@ import pytest
 import yaml
 
 from _workflows import caller, logic, triggers
+from pathlib import Path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WF = logic("backmerge")
@@ -94,7 +95,7 @@ def test_pairs_are_filtered_by_a_step_not_a_job_level_if():
 def test_never_writes_to_main():
     """The loop guard. The only trigger is a push to main, so anything here
     that pushed to main would re-trigger this workflow forever."""
-    text = open(WF).read()
+    text = Path(WF).read_text()
     for bad in ("origin main", "push -f -q origin main", "--base main", "--base \"main\""):
         assert bad not in text, f"backmerge.yml appears to write to main ({bad!r})"
 
@@ -105,7 +106,7 @@ def test_opens_a_pr_and_merges_it_without_bypassing_anything():
     branch protection outright, and `--squash`/`--rebase` would rewrite main's
     commits onto the target and destroy the shared history that makes the next
     promotion diff readable."""
-    text = open(WF).read()
+    text = Path(WF).read_text()
     assert "gh pr create" in text
     assert "gh pr merge" in text, "the back-merge PR is never merged"
     for bad in ("--admin", "--squash", "--rebase"):
@@ -118,7 +119,7 @@ def test_merge_is_gated_on_checks_rather_than_unconditional():
     the instant it opens. Merging straight away would land it while its own
     CI was still running, so the fallback path must wait and must bail out on
     a failure."""
-    text = open(WF).read()
+    text = Path(WF).read_text()
     assert "--auto" in text, "native auto-merge is not used"
     assert "statusCheckRollup" in text, "the fallback merge does not consult the checks"
     for state in ("IN_PROGRESS", "QUEUED", "FAILURE"):
@@ -151,7 +152,7 @@ def test_one_target_failing_still_offers_the_other():
 def test_parked_ci_run_is_released():
     """qa requires check-direction; a bot-authored PR's checks are parked as
     action_required, so without this the back-merge PR is blocked forever."""
-    text = open(WF).read()
+    text = Path(WF).read_text()
     assert "action_required" in text and "/approve" in text
 
 
