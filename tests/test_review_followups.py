@@ -95,6 +95,7 @@ def _run_filer(monkeypatch, critique):
     the fake repo so the caller can inspect what (if anything) was filed."""
     monkeypatch.setattr(fix_engine, "load_processed", lambda: {})
     monkeypatch.setattr(fix_engine, "_followup_title_exists", lambda *a, **k: False)
+    monkeypatch.setattr(fix_engine, "_followup_duplicate_exists", lambda *a, **k: False)
     monkeypatch.setattr(github_ops, "_ensure_label", lambda *a, **k: None)
     monkeypatch.setattr(fix_engine, "update_processed", lambda *a, **k: None)
     repo = _FakeRepo()
