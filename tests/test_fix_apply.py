@@ -23,8 +23,17 @@ import logging
 import os
 import re
 import sys
+import atexit
+import shutil
 import tempfile
 import threading
+
+_TMPDIRS: list = []
+atexit.register(lambda: [shutil.rmtree(t, ignore_errors=True) for t in _TMPDIRS])
+def _mkdtemp():
+    d = tempfile.mkdtemp()
+    _TMPDIRS.append(d)
+    return d
 
 
 def _load_funcs():
@@ -128,7 +137,7 @@ def main():
     lines[20306] = "async function ensureLDAPTenants(force) {"
     lines[20356] = "    await ensureLDAPTennants();"
     big = "\n".join(lines)
-    d = tempfile.mkdtemp()
+    d = _mkdtemp()
     os.makedirs(os.path.join(d, "WebUI"))
     main_js = os.path.join(d, "WebUI", "main.js")
     open(main_js, "w").write(big)
@@ -359,7 +368,7 @@ def test_an_edit_stub_for_a_file_written_by_fixes_is_not_an_error():
     not cover is logged as malformed."""
     ns = _load_funcs()
     apply, errors = ns["parse_and_apply"], ns["_captured_errors"]
-    d = tempfile.mkdtemp()
+    d = _mkdtemp()
     open(os.path.join(d, "app.py"), "w").write("x = 1\n")
     stub = {"file": "tests/test_new.py", "search": None, "replace": None}
 
@@ -483,7 +492,7 @@ def test_no_change_reply_is_reported_not_retried_as_no_edits():
     """A coder that finds no code cause answers {"no_change": why, "edits": []}; the
     retry loop stops on it instead of asking for edits again (lm#1984, ab#647)."""
     apply = _load_funcs()["parse_and_apply"]
-    d = tempfile.mkdtemp()
+    d = _mkdtemp()
     fb = {}
     ok, applied, _ = apply(json.dumps({"no_change": "only a slow device", "edits": []}), d, feedback_out=fb)
     assert not ok and not applied
