@@ -10,11 +10,13 @@ _file_review_followups filed each one — producing junk issues such as
 letter/digit to be filed; a formatting artifact is not a follow-up.
 
 The artifact class grew a second shape: a 'Follow-ups' section header echoed
-as the item ("Review follow-up (#1256): **Follow-ups:**"). It carries the word
-'Follow-ups' — letters — so the marker-only filter kept it and the junk
-detector missed it too. ``_is_meaningful_followup`` now drops both shapes in
-the parser AND recognises both in the already-filed junk detector, so the
-engine closes them instead of churning.
+as the item ("Review follow-up (#1256): **Follow-ups:**"), and a third: the
+review's own category header echoed as the item ("Review follow-up (#1256):
+**Code quality issues (non-blocking):**"). Both carry letters, so the
+marker-only filter kept them and the junk detector missed them too.
+``_is_meaningful_followup`` now drops all three shapes in the parser AND
+recognises all three in the already-filed junk detector, so the engine
+closes them instead of churning.
 
 Run: pytest tests/test_review_followups.py -q
 """
@@ -104,6 +106,30 @@ def test_header_with_content_is_not_an_echo():
         "Follow-ups: serialize the ranks dict."]
 
 
+def test_category_header_echo_item_is_dropped():
+    """The #1256 regression (second shape): the review's Follow-ups list led
+    with the review's own category header echoed as an item ("1. **Code
+    quality issues (non-blocking):**"). It carries letters and is not a
+    'Follow-ups' header, so the pre-fix filter kept it and filed it as the
+    corner case. The meaningful-item filter must drop the category-header
+    echo while keeping the substantive items filed alongside it."""
+    critique = ("Follow-ups\n"
+                "1. **Code quality issues (non-blocking):**\n"
+                "- The retry path could double-fire on a transient failure.")
+    assert fix_engine._parse_review_followups(critique) == [
+        "The retry path could double-fire on a transient failure."]
+
+
+def test_category_header_with_content_is_not_an_echo():
+    """A category label WITH content behind the colon is a real item, not an
+    echo: '**Code quality**: use tmp_path' stays meaningful — the category
+    drop needs the line to END at the colon."""
+    critique = ("Follow-ups\n"
+                "- **Code quality**: use tmp_path instead of mkdtemp().\n")
+    assert fix_engine._parse_review_followups(critique) == [
+        "**Code quality**: use tmp_path instead of mkdtemp()."]
+
+
 # ---------------------------------------------------------------------------
 # _file_review_followups — the filer must not create a junk issue.
 # ---------------------------------------------------------------------------
@@ -169,6 +195,19 @@ def test_filer_does_not_create_header_echo_issue(monkeypatch):
         "Review follow-up (#1057): Use pytest's tmpdir fixture instead of mkdtemp()."]
 
 
+def test_filer_does_not_create_category_header_issue(monkeypatch):
+    """The #1256 regression (second shape) end-to-end: the review's items
+    lead with the review's own category header echoed ('**Code quality
+    issues (non-blocking):**'); the filer files the substantive follow-up
+    and NOT the echo (which would become "Review follow-up (#1256):
+    **Code quality issues (non-blocking):**")."""
+    repo = _run_filer(monkeypatch, "Follow-ups\n"
+                                   "1. **Code quality issues (non-blocking):**\n"
+                                   "- Use pytest's tmpdir fixture instead of mkdtemp().")
+    assert [c["title"] for c in repo.created] == [
+        "Review follow-up (#1057): Use pytest's tmpdir fixture instead of mkdtemp()."]
+
+
 # ---------------------------------------------------------------------------
 # _is_junk_review_followup — already-filed junk must be recognisable so the
 # engine closes it instead of churning on it forever (the #1174 lesson).
@@ -196,6 +235,17 @@ def test_filed_header_echo_followup_is_junk():
     be — a formatting artifact with nothing to fix, so the junk detector must
     recognise it and the engine can close it."""
     issue = _FiledIssue(_filed_followup_body("**Follow-ups:**"))
+    assert fix_engine._is_junk_review_followup(issue) is True
+
+
+def test_filed_category_header_followup_is_junk():
+    """The #1256 regression (second shape): the filed issue "Review follow-up
+    (#1256): **Code quality issues (non-blocking):**" carries the review's
+    category header where the corner case should be — a formatting artifact
+    with nothing to fix, so the junk detector must recognise it and the
+    engine can close it."""
+    issue = _FiledIssue(
+        _filed_followup_body("**Code quality issues (non-blocking):**"))
     assert fix_engine._is_junk_review_followup(issue) is True
 
 
