@@ -272,6 +272,44 @@ def test_long_python_function_needs_step_comments():
     assert fc.check_step_comments([_file("src/x.py", *sig, *body[:15])]) == []
 
 
+# --- bare file handles (#1281) ------------------------------------------------
+def test_bare_open_read_is_a_warning():
+    """The #1281 class, verbatim from scripts/local_review.py: open(...).read()
+    keeps the file handle open until garbage collection."""
+    out = fc.check_bare_open([_file("scripts/local_review.py",
+                                    "    body = (open(args.body_file).read() if args.body_file")])
+    assert len(out) == 1 and out[0]["level"] == "warning"
+    assert out[0]["title"] == "Bare open() in `scripts/local_review.py`"
+    assert "Path" in out[0]["detail"] and "with open" in out[0]["detail"]
+
+
+def test_bare_open_skips_tests_docs_comments_and_context_managers():
+    assert fc.check_bare_open([_file("tests/test_x.py", "x = open('a').read()")]) == []
+    assert fc.check_bare_open([_file("docs/tools.py", "x = open('a').read()")]) == []
+    assert fc.check_bare_open([_file("src/m.py", "# open('a').read() leaks the handle")]) == []
+    assert fc.check_bare_open([_file("src/m.py",
+                                     "    with open(_file(), encoding='utf-8') as fh:",
+                                     "        with _LOCK, open(_f()) as fh:")]) == []
+
+
+def test_bare_open_false_positive_guards():
+    """os.open, io.open, tarfile.open and a method .open( are other APIs;
+    pathlib and a name ending in 'open' do not trip either."""
+    ok = [_file("src/m.py",
+                "    fd = os.open(path, os.O_RDONLY)",
+                "    data = io.open(path).read()",
+                "    with tarfile.open(name) as tf:",
+                "    body = Path(path).read_text()",
+                "    proc = webopen('x')")]
+    assert fc.check_bare_open(ok) == []
+
+
+def test_bare_open_is_wired_into_check_fleet_rules():
+    files = [_file("src/m.py", "    body = open(args.body_file).read()")]
+    titles = [f["title"] for f in fc.check_fleet_rules(files, "o/ab")]
+    assert "Bare open() in `src/m.py`" in titles
+
+
 def test_new_route_or_field_needs_a_doc_update():
     code = [_file("core/src/routes/x.py", '@app.get("/api/x")'),
             _file("WebUI/js/s.js", '<input type="number" name="window_h">')]
