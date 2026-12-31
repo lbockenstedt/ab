@@ -25,9 +25,11 @@ Covers:
 import ast
 from pathlib import Path
 
+from _paths import repo_path
+
 
 def _load_analyze_logs_ns(call_llm_stub):
-    src = Path("llm_client.py").read_text()
+    src = Path(repo_path("llm_client.py")).read_text()
     tree = ast.parse(src)
     node = next(n for n in tree.body
                 if isinstance(n, ast.FunctionDef) and n.name == "analyze_logs")

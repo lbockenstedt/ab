@@ -284,6 +284,8 @@ from test_feature_settings_roundtrip import (  # noqa: E402
 )
 from pathlib import Path
 
+from _paths import FIX_ENGINE
+
 
 def _fix_engine_ns():
     """fix_engine cannot be imported here (it pulls in main.py), so lift the
@@ -293,7 +295,7 @@ def _fix_engine_ns():
     import fnmatch as _fnmatch
     import re as _re
     import model_families
-    src = Path("fix_engine.py").read_text()
+    src = Path(FIX_ENGINE).read_text()
     tree = ast.parse(src)
     want = {"_model_allowed", "_premium_allowlist", "is_premium_fix_model",
             "_fix_allowlist", "_panel_allowlist"}

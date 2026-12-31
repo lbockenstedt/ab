@@ -13,9 +13,11 @@ following the established pattern in test_llm_client_requirements_path.py.
 import ast
 from pathlib import Path
 
+from _paths import repo_path
+
 
 def _load_call_llm(delegate, load_config=lambda: {}):
-    src = Path("llm_client.py").read_text()
+    src = Path(repo_path("llm_client.py")).read_text()
     tree = ast.parse(src)
     seg = None
     for node in tree.body:

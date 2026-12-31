@@ -20,12 +20,14 @@ extracted with ast — the same harness pattern the other selftests use.
 import ast
 from pathlib import Path
 
+from _paths import FIX_ENGINE
+
 _WANT_FUNCS = {"_should_check_already_resolved", "_resolved_gate"}
 _WANT_ASSIGNS = {"_RESOLVED_CHECK_KINDS"}
 
 
 def _load():
-    tree = ast.parse(Path("fix_engine.py").read_text())
+    tree = ast.parse(Path(FIX_ENGINE).read_text())
     ns = {}
     mod = ast.Module(body=[], type_ignores=[])
     for node in tree.body:

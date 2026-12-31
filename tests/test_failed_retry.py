@@ -10,6 +10,8 @@ import workers
 from _history import patch_history
 from pathlib import Path
 
+from _paths import FIX_ENGINE
+
 CFG = {"failed_retry_hours": 24, "failed_retry_max": 2}
 NOW = datetime(2026, 5, 3, 12, 0, 0)
 
@@ -131,7 +133,7 @@ def test_every_unfinished_record_write_keeps_the_retry_budget():
     """A record rewritten without auto_retries reset the budget, so a failed
     issue (e.g. one that went through awaiting_review) was retried forever."""
     import ast
-    tree = ast.parse(Path("fix_engine.py").read_text())
+    tree = ast.parse(Path(FIX_ENGINE).read_text())
     fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "process_single_issue")
     unfinished = {"failed", "non-actionable", "awaiting_review", "awaiting_human", "triaged"}
     seen = set()

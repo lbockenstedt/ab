@@ -23,9 +23,11 @@ import model_registry
 import model_selection
 from pathlib import Path
 
+from _paths import repo_path
+
 
 def _load_ns():
-    src = Path("llm_client.py").read_text()
+    src = Path(repo_path("llm_client.py")).read_text()
     tree = ast.parse(src)
     want_funcs = {
         "_endpoint_key", "_cb_trip", "_cb_remaining", "_model_lock",

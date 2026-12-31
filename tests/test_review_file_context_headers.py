@@ -24,6 +24,8 @@ import re
 import pytest
 from pathlib import Path
 
+from _paths import FIX_ENGINE
+
 
 def _extract(path, funcs, assigns):
     src = Path(path).read_text(encoding="utf-8")
@@ -123,7 +125,7 @@ def test_pr_review_diff_text_still_emits_the_matched_style():
 def test_full_file_context_uses_the_shared_helper():
     """_full_file_context must go through _diff_context_paths, not re-implement
     path extraction with the git-only regex."""
-    src = Path("fix_engine.py").read_text(encoding="utf-8")
+    src = Path(FIX_ENGINE).read_text(encoding="utf-8")
     fn = next(n for n in ast.parse(src).body
               if isinstance(n, ast.FunctionDef) and n.name == "_full_file_context")
     body = ast.get_source_segment(src, fn)
