@@ -26,10 +26,11 @@ import time
 import types
 
 import pytest
+from pathlib import Path
 
 
 def _load_ns(names):
-    src = open("llm_proxy.py").read()
+    src = Path("llm_proxy.py").read_text()
     tree = ast.parse(src)
     segs = []
     wanted = set(names)

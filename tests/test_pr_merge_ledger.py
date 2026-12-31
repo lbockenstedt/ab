@@ -20,10 +20,11 @@ sibling harnesses.
 import ast
 
 import pytest
+from pathlib import Path
 
 
 def _load(path, *names):
-    src = open(path, encoding="utf-8").read()
+    src = Path(path).read_text(encoding="utf-8")
     tree = ast.parse(src)
     ns = {}
     wanted = set(names)

@@ -23,10 +23,11 @@ Covers:
    hub, no one blocking on the reply).
 """
 import ast
+from pathlib import Path
 
 
 def _load_analyze_logs_ns(call_llm_stub):
-    src = open("llm_client.py").read()
+    src = Path("llm_client.py").read_text()
     tree = ast.parse(src)
     node = next(n for n in tree.body
                 if isinstance(n, ast.FunctionDef) and n.name == "analyze_logs")
@@ -88,7 +89,7 @@ def main():
                  and default_reqs.latency_sensitive is False)
 
     # ---- 2. routes.py's _run_log_analysis: latency_sensitive=True ----
-    src_routes = open("routes.py").read()
+    src_routes = Path("routes.py").read_text()
     tree_routes = ast.parse(src_routes)
     node_routes = next(n for n in tree_routes.body
                        if isinstance(n, ast.FunctionDef) and n.name == "_run_log_analysis")
@@ -130,7 +131,7 @@ def main():
                  and reqs_routes.complexity == "small")
 
     # ---- 3. hub_agent.py's _handle_analyze_logs: latency_sensitive=False ----
-    src_hub = open("hub_agent.py").read()
+    src_hub = Path("hub_agent.py").read_text()
     tree_hub = ast.parse(src_hub)
     node_hub = None
     for n in ast.walk(tree_hub):

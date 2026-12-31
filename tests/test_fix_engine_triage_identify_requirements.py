@@ -23,6 +23,7 @@ import ast
 import json
 import os
 import re
+from pathlib import Path
 
 
 class _NoLog:
@@ -31,7 +32,7 @@ class _NoLog:
 
 
 def _load_fix_engine_ns(want_funcs, extra_ns=None):
-    src = open("fix_engine.py").read()
+    src = Path("fix_engine.py").read_text()
     tree = ast.parse(src)
     segs = []
     for node in tree.body:

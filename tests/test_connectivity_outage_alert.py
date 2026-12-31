@@ -12,6 +12,7 @@ import pytest
 
 import main  # noqa: F401 - loads workers in import order
 import workers
+from pathlib import Path
 
 
 class _StopLoop(BaseException):
@@ -199,7 +200,7 @@ def test_healthy_endpoints_log_no_error(monkeypatch):
 
 def _header_pill(endpoints):
     """Render the header's LLM endpoint pill (the real template fragment) for `endpoints`."""
-    src = open("templates/index.html", encoding="utf-8").read()
+    src = Path("templates/index.html").read_text(encoding="utf-8")
     start = src.index("{% set all_eps = state.llm_endpoints_online %}")
     end = src.index("{% endif %}", src.index("No LLM endpoints configured yet")) + len("{% endif %}")
     html = jinja2.Environment(autoescape=True).from_string(src[start:end]).render(

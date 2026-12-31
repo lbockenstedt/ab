@@ -13,6 +13,7 @@ app) and run against stubs.
 """
 import ast
 from types import SimpleNamespace
+from pathlib import Path
 
 
 class GithubException(Exception):
@@ -57,7 +58,7 @@ class _Logger:
 
 def _merge_pr():
     """merge_pr and its helpers, bound to stubs; returns (fn, review updates)."""
-    src = open("pr_actions.py").read()
+    src = Path("pr_actions.py").read_text()
     tree = ast.parse(src)
     names = {"merge_pr", "_merge_pr", "_merge_refusal", "_is_merge_conflict", "_expects_missing_check",
              "_github_message", "_merge_is_transient"}

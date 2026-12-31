@@ -16,10 +16,11 @@ first in the returned list so it's always selectable in the Settings model
 dropdown.
 """
 import ast
+from pathlib import Path
 
 
 def _load_fetch_models():
-    src = open("workers.py").read()
+    src = Path("workers.py").read_text()
     tree = ast.parse(src)
     want = {"_fetch_models_for_provider", "_model_fetch_reason"}
     want_assign = {"OPENROUTER_BASE_URL", "OPENAI_BASE_URL", "ANTHROPIC_BASE_URL",

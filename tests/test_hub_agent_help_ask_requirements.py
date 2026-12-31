@@ -23,6 +23,7 @@ Covers that the HELP_ASK proxy's call_llm invocation:
 """
 import ast
 import asyncio
+from pathlib import Path
 
 
 class _NoLog:
@@ -31,7 +32,7 @@ class _NoLog:
 
 
 def _load_handle_message():
-    src = open("hub_agent.py").read()
+    src = Path("hub_agent.py").read_text()
     tree = ast.parse(src)
     node = next(n for n in ast.walk(tree)
                 if isinstance(n, ast.AsyncFunctionDef) and n.name == "_handle_message")

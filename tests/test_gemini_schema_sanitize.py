@@ -12,10 +12,11 @@ sanitizer's source (and its drop-key constant) via ast and execs it with no
 dependencies, following the established pattern in the other llm_client tests.
 """
 import ast
+from pathlib import Path
 
 
 def _load():
-    src = open("llm_client.py").read()
+    src = Path("llm_client.py").read_text()
     tree = ast.parse(src)
     segs = []
     for node in tree.body:

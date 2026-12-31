@@ -220,7 +220,7 @@ def test_exhausted_gate_grants_the_premium_turn_then_stops():
 def test_record_pr_review_source_carries_the_counter():
     """Source-level guard: record_pr_review REBUILDS the record from a fixed
     literal, so a counter omitted here is silently reset on every poll."""
-    src = open("app_state.py").read()
+    src = Path("app_state.py").read_text()
     tree = ast.parse(src)
     fn = next(n for n in ast.walk(tree)
               if isinstance(n, ast.FunctionDef) and n.name == "record_pr_review")
@@ -236,7 +236,7 @@ def test_record_pr_review_source_carries_the_counter():
 def _auto_remediate_source():
     """Source of the work auto_remediate_pr runs: _remediate, which it calls
     while holding the PR's claim."""
-    src = open("pr_remediate.py").read()
+    src = Path("pr_remediate.py").read_text()
     tree = ast.parse(src)
     fn = next(n for n in ast.walk(tree)
               if isinstance(n, ast.FunctionDef) and n.name == "_remediate")
@@ -269,7 +269,7 @@ def test_premium_flag_reaches_the_requirements_builder():
 
 def test_can_remediate_gate_honours_the_premium_turn():
     # Strict 3-turn cloud cap: attempts >= max_attempts stops remediation cleanly.
-    src = open("pr_remediate.py").read()
+    src = Path("pr_remediate.py").read_text()
     assert "if attempts >= max_attempts:" in src
     assert "premium_turn_available" in src
 
@@ -282,6 +282,7 @@ def test_can_remediate_gate_honours_the_premium_turn():
 from test_feature_settings_roundtrip import (  # noqa: E402
     _load_ns, _FakeRequest, _base_pairs, _run,
 )
+from pathlib import Path
 
 
 def _fix_engine_ns():
@@ -292,7 +293,7 @@ def _fix_engine_ns():
     import fnmatch as _fnmatch
     import re as _re
     import model_families
-    src = open("fix_engine.py").read()
+    src = Path("fix_engine.py").read_text()
     tree = ast.parse(src)
     want = {"_model_allowed", "_premium_allowlist", "is_premium_fix_model",
             "_fix_allowlist", "_panel_allowlist"}
@@ -391,12 +392,12 @@ def test_settings_get_pre_ticks_the_effective_allowlist():
     and family wildcards ("Opus*") echo back through checked boxes under the
     same "premium_models" name instead of a free-text field, so a save
     round-trips every pattern the operator can see."""
-    src = open("routes.py").read()
+    src = Path("routes.py").read_text()
     assert "premium_model_options" in src and "premium_models_set" in src
     # The save path still merges premium_models_extra when an API client posts
     # it (backward compatibility), even though the template no longer renders it.
     assert "premium_models_extra" in src
-    tpl = open("templates/index.html").read()
+    tpl = Path("templates/index.html").read_text()
     assert 'name="premium_models"' in tpl and 'in premium_models_set %}checked' in tpl
     assert 'name="pr_remediate_premium_attempts"' in tpl
     assert 'name="premium_models" value="{{ f.pattern }}"' in tpl, (

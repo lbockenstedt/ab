@@ -4,10 +4,11 @@ import threading
 from datetime import datetime
 import jinja2
 import pytest
+from pathlib import Path
 
 
 def _extract(path, assigns, funcs):
-    src = open(path, encoding="utf-8").read()
+    src = Path(path).read_text(encoding="utf-8")
     segs = []
     for node in ast.parse(src).body:
         if isinstance(node, ast.FunctionDef) and node.name in funcs:
@@ -191,7 +192,7 @@ def test_a_skipped_panel_2_shows_panel_1s_verdict_not_an_outage(pr_env):
     pr = state["pr_reviews"]["o/r#5"]
     env = jinja2.Environment()
     env.globals["panel_chips"] = mission_control.panel_chips
-    src = open("templates/index.html", encoding="utf-8").read()
+    src = Path("templates/index.html").read_text(encoding="utf-8")
     start = src.index("{# panel-chips")
     chips = src[start:src.index("{# /panel-chips #}", start)]
     start = src.index("{% if pr.get('panel2_status') == 'skipped' %}")
@@ -225,7 +226,7 @@ def test_the_wait_has_a_knob_registered_on_by_default(monkeypatch):
     on = {"pr_review_llm_enabled": True, "pr_review_state_logic_enabled": True}
     reject = {"verdict": "Reject", "confidence": 0.9}
     assert pr_review._state_panel_after(reject, None, [], dict(on, pr_review_state_panel_waits=False)) == {"verdict": "Approve"}
-    routes = open("routes.py", encoding="utf-8").read()
+    routes = Path("routes.py").read_text(encoding="utf-8")
     assert routes.count('config.setdefault("pr_review_state_panel_waits", True)') == 2  # both default blocks
 
 
@@ -288,7 +289,7 @@ def test_the_retry_cap_reads_the_panel_that_is_queued_now(pr_env):
 def test_panel_1_down_and_panel_2_waiting_is_panels_na():
     """Neither panel gave a verdict: the row says both are missing."""
     import mission_control
-    src = open("templates/index.html", encoding="utf-8").read()
+    src = Path("templates/index.html").read_text(encoding="utf-8")
     start = src.index("{# panel-chips")
     env = jinja2.Environment()
     env.globals["panel_chips"] = mission_control.panel_chips
@@ -299,10 +300,10 @@ def test_panel_1_down_and_panel_2_waiting_is_panels_na():
 
 def test_the_wait_knob_has_a_settings_control():
     """Fleet rule: UI for everything, so the knob is not config-file only."""
-    src = open("templates/index.html", encoding="utf-8").read()
+    src = Path("templates/index.html").read_text(encoding="utf-8")
     assert 'name="pr_review_state_panel_waits"' in src
     assert ('config_data["pr_review_state_panel_waits"] = data.get("pr_review_state_panel_waits") == "on"'
-            in open("routes.py", encoding="utf-8").read())
+            in Path("routes.py").read_text(encoding="utf-8"))
 
 
 def test_each_head_that_does_not_beat_the_best_review_is_a_stall(pr_env):

@@ -1743,6 +1743,9 @@ def close_merged_ai_fixes(gh_current, config, limit=SHIPPED_CHECK_PER_CYCLE, sha
                 rec.update({"status": "failed", "failure_kind": "pr_closed_unmerged",
                             "error": f"fix PR {unmerged[issue_id]} was closed without merging",
                             "timestamp": now, "pr_closed_unmerged_at": now})
+                # The PR died unmerged: its deferred review follow-ups are
+                # skipped (a retry re-reviews and defers fresh ones).
+                rec["review_followups_pending"] = []
                 requeued.append(issue_id)
             applied[issue_id] = dict(rec)
         return changed, requeued, applied
@@ -1764,6 +1767,19 @@ def close_merged_ai_fixes(gh_current, config, limit=SHIPPED_CHECK_PER_CYCLE, sha
                 f"label it `ab-dismissed` or close it to stop.")
         except Exception as e:  # noqa: BLE001 - the comment is informational
             logger.debug(f"AI Fix requeue comment skipped for {issue_id}: {e}")
+    # The parent fix PR just merged: file the review follow-ups that were
+    # deferred while it awaited merge (best effort — a filing failure never
+    # undoes the close, and the next sweep would find nothing pending only if
+    # the flush cleared the list; it clears it on success).
+    landed = [i for i in closed_issues + reconciled
+              if (processed.get(i) or {}).get("review_followups_pending")]
+    if landed:
+        from fix_engine import _flush_pending_review_followups
+        for issue_id in landed:
+            try:
+                _flush_pending_review_followups(gh_current, issue_id)
+            except Exception as e:  # noqa: BLE001 - one bad record must not stop the sweep
+                logger.debug(f"Deferred follow-up filing skipped for {issue_id}: {e}")
     return sorted(closed_issues)
 
 

@@ -11,10 +11,11 @@ source of call_llm via ast and execs it with stubbed leaf dependencies,
 following the established pattern in test_llm_client_requirements_path.py.
 """
 import ast
+from pathlib import Path
 
 
 def _load_call_llm(delegate, load_config=lambda: {}):
-    src = open("llm_client.py").read()
+    src = Path("llm_client.py").read_text()
     tree = ast.parse(src)
     seg = None
     for node in tree.body:

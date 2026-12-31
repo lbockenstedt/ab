@@ -12,6 +12,7 @@ from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
+from pathlib import Path
 
 
 class GithubException(Exception):
@@ -30,7 +31,7 @@ class Logger:
 
 def extract(path, names, ns):
     """Compile selected real definitions, without importing the live app."""
-    tree = ast.parse(open(path, encoding="utf-8").read())
+    tree = ast.parse(Path(path).read_text(encoding="utf-8"))
     nodes = [node for node in tree.body
              if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name in names]
     for node in nodes:
@@ -81,7 +82,7 @@ class Env:
                                   "_merge_refusal", "_is_merge_conflict", "_expects_missing_check"},
                 self.ns)
         # _merge_is_transient needs the real constant too.
-        tree = ast.parse(open("pr_actions.py", encoding="utf-8").read())
+        tree = ast.parse(Path("pr_actions.py").read_text(encoding="utf-8"))
         assigns = [n for n in tree.body if isinstance(n, ast.Assign) and
                    any(getattr(t, "id", "") == "_TRANSIENT_MERGE_REFUSALS" for t in n.targets)]
         exec(compile(ast.Module(body=assigns, type_ignores=[]), "pr_actions.py", "exec"), self.ns)

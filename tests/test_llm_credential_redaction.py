@@ -24,6 +24,7 @@ import sys
 import uuid
 from copy import deepcopy
 from threading import RLock
+from pathlib import Path
 
 
 def _extract_redaction_source(src):
@@ -59,7 +60,7 @@ def _extract_redaction_source(src):
 
 
 def _load_ns():
-    src = open("routes.py").read()
+    src = Path("routes.py").read_text()
     tree = ast.parse(src)
 
     segs = []

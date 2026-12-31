@@ -21,10 +21,11 @@ import pytest
 
 import model_registry
 import model_selection
+from pathlib import Path
 
 
 def _load_ns():
-    src = open("llm_client.py").read()
+    src = Path("llm_client.py").read_text()
     tree = ast.parse(src)
     want_funcs = {
         "_endpoint_key", "_cb_trip", "_cb_remaining", "_model_lock",
@@ -116,7 +117,7 @@ def _load_ns():
     # The REAL provider-priority normalizer, ast-extracted from config_store.py
     # (importing config_store imports main, which this harness avoids). The
     # function only needs PROVIDER_PRIORITY_GROUPS, extracted alongside it.
-    _cs_src = open("config_store.py", encoding="utf-8").read()
+    _cs_src = Path("config_store.py").read_text(encoding="utf-8")
     _cs_ns = {}
     for _node in ast.parse(_cs_src).body:
         if (isinstance(_node, ast.FunctionDef)

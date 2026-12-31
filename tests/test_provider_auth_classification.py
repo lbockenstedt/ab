@@ -31,13 +31,14 @@ import ast
 import json
 import re
 import sys
+from pathlib import Path
 
 LLM = "llm_client.py"
 FE = "fix_engine.py"
 
 
 def _load_auth():
-    src = open(LLM).read()
+    src = Path(LLM).read_text()
     tree = ast.parse(src)
     ns = {"re": re}
     for node in tree.body:
@@ -54,7 +55,7 @@ def _load_auth():
 
 def _claude_block():
     """The live auth-detection source from _call_claude_cli-style handling."""
-    src = open(LLM).read()
+    src = Path(LLM).read_text()
     i = src.index("# Detect a CLI-level failure from the JSON envelope.")
     # Stop at the enclosing try's handler: anything past it is the
     # non-zero-exit path, which is checked separately below.
@@ -103,7 +104,7 @@ def main():
     check("an empty message does not raise", auth(Exception("")) is False)
 
     # ── the reviewer log level ─────────────────────────────────────────────
-    fsrc = open(FE).read()
+    fsrc = Path(FE).read_text()
     ftree = ast.parse(fsrc)
     node = next(n for n in ast.walk(ftree)
                 if isinstance(n, ast.FunctionDef) and n.name == "_log_hard_failure")
@@ -162,7 +163,7 @@ def main():
           raised3 is not None and "not authenticated" not in str(raised3).lower())
 
     # ── the non-zero-exit path ─────────────────────────────────────────────
-    lsrc = open(LLM).read()
+    lsrc = Path(LLM).read_text()
     check("the exit path no longer scans the JSON envelope unconditionally",
           '"Not logged in" in (output + stderr)' not in lsrc)
     check("the exit path only scans output when the envelope did NOT parse",

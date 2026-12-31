@@ -25,6 +25,7 @@ import ast
 import re
 
 import pytest
+from pathlib import Path
 
 
 @pytest.fixture(scope="module")
@@ -35,7 +36,7 @@ def prompt_text():
     concatenation means a sentence the reviewer reads as one phrase is split
     across lines in the file, so source-text matching gives false failures.
     """
-    src = open("fix_engine.py", encoding="utf-8").read()
+    src = Path("fix_engine.py").read_text(encoding="utf-8")
     fn = next(n for n in ast.parse(src).body
               if isinstance(n, ast.FunctionDef) and n.name == "reviewer_prompt")
     doc = ast.get_docstring(fn, clean=False)
@@ -84,7 +85,7 @@ def test_threshold_is_not_lowered_anywhere(prompt_text):
 
 def test_automerge_threshold_constant_is_still_090():
     """Belt-and-braces: the gate itself, not just the prompt."""
-    src = open("pr_review.py", encoding="utf-8").read()
+    src = Path("pr_review.py").read_text(encoding="utf-8")
     assert re.search(r'0\.90|0\.9\b', src), "auto-merge threshold constant missing"
 
 

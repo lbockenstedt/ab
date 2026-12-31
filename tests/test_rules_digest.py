@@ -10,6 +10,7 @@ import pytest
 import main  # noqa: F401
 import fix_engine
 import fleet_checks
+from pathlib import Path
 
 
 def test_rules_digest_non_empty_and_shorter():
@@ -171,7 +172,7 @@ def test_localization_none_falls_back_and_empty_stays_empty(monkeypatch, tmp_pat
 
 def _process_single_issue_ast():
     """Parse the real fix_engine.py and return its source and the process_single_issue node."""
-    src = open(os.path.join(os.path.dirname(fix_engine.__file__), "fix_engine.py"), encoding="utf-8").read()
+    src = Path(os.path.join(os.path.dirname(fix_engine.__file__), "fix_engine.py")).read_text(encoding="utf-8")
     fn = next(n for n in ast.parse(src).body
               if isinstance(n, ast.FunctionDef) and n.name == "process_single_issue")
     return src, fn

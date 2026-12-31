@@ -150,6 +150,12 @@ def _run_publication(kind="direct", failure=None, store_failure=False, after_sto
 
     ns = dict(vars(fix_engine), state={}, issue=issue, issue_id="o/r:1",
               repo_name="o/r", issue_num=1, repo_obj=repo, repo_git=repo_git, config={},
+              # The direct-commit tail files deferred review follow-ups through
+              # the GitHub client and the record store; both are faked here
+              # (the store carries no pending items, so the flush is a no-op).
+              gh_current=N(get_repo=lambda name: repo,
+                           search_issues=lambda *a, **k: N(total_count=0)),
+              load_processed=lambda: copy.deepcopy(store),
               path="unused-no-filesystem", can_direct_push=kind == "direct",
               final_confidence=.91 if kind == "integration" else .99,
               confidence_threshold=.95, final_verdict="Approve", boundary_forced_pr=False,

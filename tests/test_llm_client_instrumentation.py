@@ -19,13 +19,14 @@ import time
 from datetime import datetime
 
 import llm_perf
+from pathlib import Path
 
 
 def _load_dispatch_ns():
     """Extracts _call_provider, exactly like
     test_llm_client_build_profile_threading.py, but the stub _request_*
     functions record usage_out instead of profile."""
-    src = open("llm_client.py").read()
+    src = Path("llm_client.py").read_text()
     tree = ast.parse(src)
     seg = None
     for node in tree.body:
@@ -84,7 +85,7 @@ def _load_timed_ns(perf_path):
     _call_provider_timed + their module-level state) as one segment — they're
     mutually dependent (closures over the same globals), so they must be
     exec'd together, unlike the single-function extractions elsewhere."""
-    src = open("llm_client.py").read()
+    src = Path("llm_client.py").read_text()
     tree = ast.parse(src)
     names = {"_LLM_PERF_STORE", "_LLM_PERF_LOCK", "_llm_perf_last_save", "_LLM_PERF_SAVE_INTERVAL",
               # per-entry health globals (_call_provider_timed records against these

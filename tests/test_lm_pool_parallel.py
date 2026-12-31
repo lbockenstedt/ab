@@ -2,11 +2,12 @@
 import ast
 import logging
 import threading
+from pathlib import Path
 
 
 def _sem_fn(cfg):
     """Extract _get_category_semaphore with a stubbed config."""
-    tree = ast.parse(open("llm_client.py").read())
+    tree = ast.parse(Path("llm_client.py").read_text())
     node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_get_category_semaphore")
     ns = {"threading": threading, "load_config": lambda: cfg, "logger": logging.getLogger("t"),
           "_CATEGORY_SEMAPHORES": {}, "_CATEGORY_SEM_LOCK": threading.Lock()}

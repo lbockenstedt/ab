@@ -15,6 +15,7 @@ import os
 import pytest
 
 from test_review_ladder import _hold_issue, _run_issue_with_fake_pool
+from pathlib import Path
 
 
 # ---------------------------------------------------------------------------
@@ -97,7 +98,7 @@ def test_rotated_requirements_reset_exclusions_and_keep_the_rest():
 def _load_apply_ai_fix(identify_result, call_llm_stub):
     """Extract apply_ai_fix with the localization and LLM edges stubbed (the
     established extraction pattern — fix_engine's import chain is too heavy)."""
-    src = open("fix_engine.py", encoding="utf-8").read()
+    src = Path("fix_engine.py").read_text(encoding="utf-8")
     seg = next(ast.get_source_segment(src, node)
                for node in ast.parse(src).body
                if isinstance(node, ast.FunctionDef) and node.name == "apply_ai_fix")

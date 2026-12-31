@@ -71,7 +71,7 @@ def test_rollback_restores_edits_and_removes_created_files():
     assert not (root / "pkg" / "new.py").exists()
 
 
-def test_check_file_syntax_json_and_unknown(tmp_path=None):
+def test_check_file_syntax_json_and_unknown():
     root = _repo("chk")
     (root / "bad.json").write_text("{nope", encoding="utf-8")
     (root / "x.md").write_text("# hi", encoding="utf-8")

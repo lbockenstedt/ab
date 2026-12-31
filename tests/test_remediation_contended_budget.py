@@ -27,6 +27,7 @@ import pytest
 import fix_failures
 import pr_remediate
 from pr_remediate import auto_remediate_pr
+from pathlib import Path
 
 
 class MockFile:
@@ -114,7 +115,7 @@ def test_the_description_fix_lock_is_a_different_message():
 def test_producer_and_consumer_share_one_source_of_truth():
     """pr_review must build the string FROM fix_failures, not respell it --
     a contract spelled out twice is the defect class this module exists for."""
-    src = open("pr_review.py", encoding="utf-8").read()
+    src = Path("pr_review.py").read_text(encoding="utf-8")
     assert "fix_failures.CONTENDED_LOCK" in src, (
         "pr_review must reference fix_failures.CONTENDED_LOCK")
 

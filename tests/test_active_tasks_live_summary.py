@@ -19,10 +19,11 @@ full (often multi-KB) stream.
 """
 import ast
 from datetime import datetime, timedelta
+from pathlib import Path
 
 
 def _load_ns():
-    routes_src = open("routes.py").read()
+    routes_src = Path("routes.py").read_text()
     routes_tree = ast.parse(routes_src)
 
     segs = []

@@ -31,7 +31,7 @@ def auth_module(tmp_path, monkeypatch):
 
 def _read(auth):
     """Read the test store without exposing it through production APIs."""
-    return json.loads(open(auth.USERS_FILE, encoding="utf-8").read())
+    return json.loads(Path(auth.USERS_FILE).read_text(encoding="utf-8"))
 
 
 def test_local_login_and_password_reset_revoke_old_sessions(auth_module):
@@ -406,7 +406,7 @@ def test_password_mutation_write_failure_returns_no_replacement_token(
     assert auth.create_user("actor", "actor-password")[0]
     assert auth.create_user("target", "target-password")[0]
     actor_cookie = auth.issue_session("actor")
-    before = open(auth.USERS_FILE, "rb").read()
+    before = Path(auth.USERS_FILE).read_bytes()
 
     def fail_replace(*_args):
         raise OSError("synthetic failure")
@@ -415,7 +415,7 @@ def test_password_mutation_write_failure_returns_no_replacement_token(
     ok, _message, token = auth.set_password_and_issue_actor_session(
         "target", "replacement-password", actor_cookie)
     assert not ok and token is None
-    assert open(auth.USERS_FILE, "rb").read() == before
+    assert Path(auth.USERS_FILE).read_bytes() == before
     assert auth.verify_session(actor_cookie) == "actor"
     assert auth.authenticate_session("target", "target-password")
 
@@ -669,7 +669,7 @@ def test_atomic_store_uses_unique_0600_temp_and_cleans_failed_replace(
     assert not list(os.scandir(auth.CONFIG_DIR)) or all(
         not entry.name.endswith(".tmp") for entry in os.scandir(auth.CONFIG_DIR))
 
-    before = open(auth.USERS_FILE, "rb").read()
+    before = Path(auth.USERS_FILE).read_bytes()
 
     def fail_replace(_source, _destination):
         raise OSError("synthetic replace failure")
@@ -677,7 +677,7 @@ def test_atomic_store_uses_unique_0600_temp_and_cleans_failed_replace(
     monkeypatch.setattr(auth.os, "replace", fail_replace)
     ok, _ = auth.create_user("three", "password-three")
     assert not ok
-    assert open(auth.USERS_FILE, "rb").read() == before
+    assert Path(auth.USERS_FILE).read_bytes() == before
     assert all(not entry.name.endswith(".tmp") for entry in os.scandir(auth.CONFIG_DIR))
 
 
@@ -698,7 +698,7 @@ def test_unreadable_store_is_preserved_by_all_mutations(auth_module, monkeypatch
         auth.ensure_session_secret()
     with pytest.raises(RuntimeError):
         auth.rotate_session_secret()
-    assert open(auth.USERS_FILE, "rb").read() == corrupt
+    assert Path(auth.USERS_FILE).read_bytes() == corrupt
     assert not any(entry.name.endswith(".tmp") for entry in os.scandir(auth.CONFIG_DIR))
 
 

@@ -11,6 +11,7 @@ import auth
 import main
 import mission_control
 from app_state import state
+from pathlib import Path
 
 NOW = datetime(2026, 11, 12, 12, 0, 0)
 
@@ -170,7 +171,7 @@ def test_dashboard_renders_attention_with_actions_and_api(monkeypatch):
 
 
 def test_self_clearing_holds_match_the_wording_pr_review_writes():
-    src = open(os.path.join(os.path.dirname(mission_control.__file__), "pr_review.py")).read()
+    src = Path(os.path.join(os.path.dirname(mission_control.__file__), "pr_review.py")).read_text()
     for marker in mission_control._SELF_CLEARING_HOLDS:
         assert marker in src, marker
 
@@ -211,7 +212,7 @@ def test_exhausted_panel_retries_wait_on_a_person_and_requester_questions_stay_i
 
 
 def test_approving_a_pr_swaps_in_a_delegated_merge_button():
-    html = open(os.path.join(os.path.dirname(__file__), "..", "templates", "index.html")).read()
+    html = Path(os.path.join(os.path.dirname(__file__), "..", "templates", "index.html")).read_text()
     approve = html[html.index("async function approvePr"):]
     approve = approve[:approve.index("\n        }\n")]
     assert "onclick=" not in approve
@@ -247,7 +248,7 @@ def test_a_later_hold_beats_an_old_auto_merge_approval_and_off_switches_read_as_
 
 
 def test_not_applicable_holds_match_the_wording_pr_review_writes():
-    src = open(os.path.join(os.path.dirname(mission_control.__file__), "pr_review.py")).read()
+    src = Path(os.path.join(os.path.dirname(mission_control.__file__), "pr_review.py")).read_text()
     for marker in mission_control._NOT_APPLICABLE_HOLDS:
         assert marker in src, marker
 
@@ -582,7 +583,7 @@ def test_in_progress_counts_running_in_flight_and_needs_you_apart(subject, runni
 def _function(path, func):
     """(ast node, source) of function `func` in `path` (pr_review and fix_engine cannot be imported here)."""
     import ast
-    src = open(os.path.join(os.path.dirname(__file__), "..", path)).read()
+    src = Path(os.path.join(os.path.dirname(__file__), "..", path)).read_text()
     fn = next(n for n in ast.walk(ast.parse(src)) if isinstance(n, ast.FunctionDef) and n.name == func)
     return fn, src
 

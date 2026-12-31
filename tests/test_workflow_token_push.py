@@ -31,6 +31,7 @@ import yaml
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # The logic lives in lm's shared *-reusable.yml workflows (tests/_workflows.py).
 from _workflows import logic  # noqa: E402
+from pathlib import Path
 
 PROMOTE = logic("promote")
 BACKMERGE = logic("backmerge")
@@ -241,7 +242,7 @@ def test_credential_scope_and_trigger_behaviour_are_documented():
     that the file says so, next to the token.
     """
     for path, trigger in ((PROMOTE, "[qa]"), (BACKMERGE, "[main, qa]")):
-        text = open(path, encoding="utf-8").read()
+        text = Path(path).read_text(encoding="utf-8")
         head = text.split("token: ${{ secrets.WORKFLOW_TOKEN")[0]
         note = head[-1600:]
         low = note.lower()

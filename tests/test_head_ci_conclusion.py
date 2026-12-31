@@ -16,6 +16,7 @@ import sys
 import types
 
 import pytest
+from pathlib import Path
 
 
 def _load():
@@ -26,7 +27,7 @@ def _load():
     """
     import ast
     import os
-    src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "pr_actions.py")).read()
+    src = Path(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "pr_actions.py")).read_text()
     tree = ast.parse(src)
     fn = next(n for n in tree.body
               if isinstance(n, ast.FunctionDef) and n.name == "head_ci_conclusion")

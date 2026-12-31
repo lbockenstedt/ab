@@ -29,6 +29,7 @@ namespace.
 import ast
 import json
 import re
+from pathlib import Path
 
 _WANT_FUNCS = {"_json_string_spans", "_looks_truncated_json",
                "_close_truncated_json", "_robust_json_loads",
@@ -38,7 +39,7 @@ _WANT_ASSIGNS = {"_EDIT_OBJECT_KEYS", "_JSON_BAD_ESCAPE_RE"}
 
 
 def _load():
-    tree = ast.parse(open("fix_engine.py").read())
+    tree = ast.parse(Path("fix_engine.py").read_text())
     ns = {"re": re, "json": json}
     mod = ast.Module(body=[], type_ignores=[])
     for node in tree.body:

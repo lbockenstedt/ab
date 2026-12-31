@@ -17,6 +17,7 @@ import sys
 import types
 
 import pytest
+from pathlib import Path
 
 _FE_FUNCS = {
     "_relax_json_fix_strings", "_parse_reviewer_json", "_robust_json_loads",
@@ -42,7 +43,7 @@ class _RecLog:
 
 
 def _extract(path, funcs, assigns=()):
-    src = open(path).read()
+    src = Path(path).read_text()
     segs = []
     for node in ast.parse(src).body:
         if isinstance(node, ast.FunctionDef) and node.name in funcs:

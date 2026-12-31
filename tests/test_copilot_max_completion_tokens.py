@@ -24,6 +24,7 @@ pattern in the other llm_client tests.
 import ast
 import os
 import sys
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -31,7 +32,7 @@ _SRC_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file_
 
 
 def _func_source(name):
-    src = open(_SRC_PATH).read()
+    src = Path(_SRC_PATH).read_text()
     for node in ast.parse(src).body:
         if isinstance(node, ast.FunctionDef) and node.name == name:
             return ast.get_source_segment(src, node)
