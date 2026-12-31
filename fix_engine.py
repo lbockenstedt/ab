@@ -4631,6 +4631,32 @@ _FOLLOWUP_BODY_MARK = "**Review follow-up** — filed automatically by the revie
 _FOLLOWUP_CLOSED_DEDUP_DAYS = 30
 
 
+def _is_meaningful_followup(text):
+    """True when ``text`` carries real corner-case content worth filing.
+
+    Two shapes are formatting artifacts, not corner cases, and are dropped:
+
+    * a marker-only line ("**", "-", "...") with no letter/digit at all —
+      filing one created the junk issues #1084/#1097/#1130; and
+    * a 'Follow-ups' section header echoed as content ("**Follow-ups:**",
+      "Follow-ups:") — the section title leaked into the item list. It carries
+      the word 'Follow-ups' (so a letter/digit test passes) but has no corner
+      case behind it; filing one produced "Review follow-up (#1256):
+      **Follow-ups:**", which the engine then churned on because there was
+      nothing to fix and no reporter could ever supply details.
+
+    Shared by the filer's parser (``_parse_review_followups``) and the junk
+    detector (``_is_junk_review_followup``) so the two criteria can never
+    drift: an item the parser drops is junk the detector recognises.
+    """
+    if not _FOLLOWUP_MEANINGFUL_RE.search(text):
+        return False
+    header = _FOLLOWUP_HEADER_RE.match(text)
+    if header and not _FOLLOWUP_MEANINGFUL_RE.search(header.group(1) or ""):
+        return False  # A bare 'Follow-ups' header: the artifact, not a case.
+    return True
+
+
 def _parse_review_followups(critique):
     """The reviewer's non-blocking 'Follow-ups' items from a critique, one per line.
 
@@ -4642,9 +4668,10 @@ def _parse_review_followups(critique):
     with an inline item ("Follow-ups: a"); items are bullet/number lines.
     Stops at the first non-item line after the header, so unrelated prose is
     never mistaken for a follow-up. Dedupes (reviewers may list the same case
-    twice) and caps at ``_FOLLOWUP_FILE_MAX``. Items that carry no letter/digit
-    (a stray "**" or "-" the reviewer emitted) are dropped: they are formatting
-    artifacts, not corner cases, and filing one created the junk issue #1097.
+    twice) and caps at ``_FOLLOWUP_FILE_MAX``. Items that carry no corner-case
+    content are dropped: marker-only lines ("**", "-"; junk issue #1097) and
+    'Follow-ups' headers echoed as content ("**Follow-ups:**"; the #1256
+    review). Both are formatting artifacts, not corner cases.
     """
     critique = str(critique or "")
     if "follow" not in critique.lower():
@@ -4667,9 +4694,11 @@ def _parse_review_followups(critique):
             break  # The section ended; anything after it is not a follow-up.
     seen, out = set(), []
     for item in items:
-        # Drop marker-only artifacts ("**", "-", "...") before dedup so they
-        # never reach the filer and become a junk issue (GitHub #1097).
-        if not _FOLLOWUP_MEANINGFUL_RE.search(item):
+        # Drop formatting artifacts before dedup so they never reach the filer
+        # and become a junk issue: marker-only lines ("**", "-", "..."; GitHub
+        # #1097) and 'Follow-ups' headers echoed as content ("**Follow-ups:**";
+        # the #1256 review). See _is_meaningful_followup.
+        if not _is_meaningful_followup(item):
             continue
         if item.lower() not in seen:
             seen.add(item.lower())
@@ -4679,11 +4708,16 @@ def _parse_review_followups(critique):
 
 def _is_junk_review_followup(issue):
     """True when ``issue`` is a review-followup whose flagged corner case is a
-    marker-only formatting artifact (GitHub #1084, "Review follow-up (#882): **";
-    the same shape as #1074, "Review follow-up (#1003): **", #1069,
-    "Review follow-up (#1007): **", and #1056, "Review follow-up (#1050): **").
+    formatting artifact rather than a corner case:
 
-    ``_FOLLOWUP_MEANINGFUL_RE`` stops NEW junk of this shape from being filed,
+    * a marker-only line (GitHub #1084, "Review follow-up (#882): **"; the same
+      shape as #1074, "Review follow-up (#1003): **", #1069,
+      "Review follow-up (#1007): **", and #1056, "Review follow-up (#1050): **"); or
+    * a 'Follow-ups' section header echoed as the corner case ("Review follow-up
+      (#1256): **Follow-ups:**", filed from the #1256 review) — it carries the
+      word 'Follow-ups', so a letter/digit test alone mistakes it for content.
+
+    ``_is_meaningful_followup`` stops NEW junk of these shapes from being filed,
     but the issues filed before the filter landed stay open — and the engine
     then churns on them forever: there is no corner case to describe, so no
     reporter can ever supply the "missing details" the non-actionable triage
@@ -4692,7 +4726,7 @@ def _is_junk_review_followup(issue):
 
     Detection is deliberately narrow and provable: the body carries the filer's
     template AND every non-empty quoted ("> ") line of the flagged content
-    carries no letter/digit — the same criterion the filer's filter uses.
+    carries no corner-case content — the same criterion the filer's parser uses.
     Everything else is left alone: a substantive follow-up such as #882 ("the
     ranks dict should be serialized alongside the events data") is never junk.
     """
@@ -4704,7 +4738,7 @@ def _is_junk_review_followup(issue):
     quoted = [ln for ln in quoted if ln]
     if not quoted:
         return False  # No provable flagged content — leave it alone.
-    return not any(_FOLLOWUP_MEANINGFUL_RE.search(ln) for ln in quoted)
+    return not any(_is_meaningful_followup(ln) for ln in quoted)
 
 
 def _close_junk_review_followup(repo_obj, issue, issue_id):
