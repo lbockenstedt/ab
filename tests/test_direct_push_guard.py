@@ -25,14 +25,13 @@ refusing dev would break the ordinary trusted-repo flow this guard is meant to
 leave alone.
 """
 import ast
-import os
 
 import pytest
 
 from branch_policy import is_protected, may_direct_push
 from pathlib import Path
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+from _paths import FIX_ENGINE
 
 
 # --------------------------------------------------------------------------
@@ -130,7 +129,7 @@ def test_guard_is_narrower_than_is_protected():
 # fix_engine wiring — the guard must actually be applied before the push
 # --------------------------------------------------------------------------
 def _fix_engine_src():
-    return Path(os.path.join(ROOT, "fix_engine.py")).read_text()
+    return Path(FIX_ENGINE).read_text()
 
 
 def test_fix_engine_imports_and_calls_the_guard():
