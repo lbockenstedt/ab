@@ -35,6 +35,7 @@ from pathlib import Path
 
 _WANTED = {
     "_close_truncated_json",
+    "_extract_raw",
     "_json_string_spans",
     "_robust_json_loads",
     "_looks_truncated_json",
@@ -57,14 +58,10 @@ def _load():
 
 NS = _load()
 
-
-def _extract_raw(content):
-    """Reproduce parse_and_apply's `raw` binding exactly."""
-    match = re.search(r"\{.*\}", content, re.DOTALL)
-    if match:
-        return match.group()
-    brace = content.find("{")
-    return None if brace == -1 else content[brace:]
+# The raw-binding helper itself, extracted from fix_engine.py like the other
+# functions above. It used to be reproduced here verbatim; the production
+# helper now exists (#1257 follow-up), so the tests exercise the real thing.
+_extract_raw = NS["_extract_raw"]
 
 
 def _fixture(fence=True, indent=2):
@@ -177,6 +174,38 @@ def test_call_site_passes_raw_not_content():
         f"_close_truncated_json must be given the fence-stripped object; "
         f"found call(s) with {sorted(set(calls))}"
     )
+
+
+def test_extract_raw_locates_outermost_object():
+    """The helper's three branches: closed object, truncated span, no JSON."""
+    assert _extract_raw('prose {"a": 1} tail') == '{"a": 1}'
+    assert _extract_raw('prose {"a": 1') == '{"a": 1'  # stopped mid-object
+    assert _extract_raw('no json here') is None         # prose / refusal
+
+
+def test_converted_sites_reach_locator_via_extract_raw():
+    """Pin the class fix (#1257 follow-up): the sites the raw-JSON locator was
+    extracted from must reach it through _extract_raw -- re-inlining the regex
+    at either site fails this test."""
+    src = (Path(__file__).parent.parent / "fix_engine.py").read_text()
+    tree = ast.parse(src)
+    targets = {"parse_and_apply", "verify_already_resolved"}
+    wired, inlined = set(), set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name in targets:
+            for sub in ast.walk(node):
+                if not isinstance(sub, ast.Call):
+                    continue
+                func = sub.func
+                callee = func.id if isinstance(func, ast.Name) else getattr(func, "attr", "")
+                if callee == "_extract_raw":
+                    wired.add(node.name)
+                elif (callee == "search" and sub.args
+                        and isinstance(sub.args[0], ast.Constant)
+                        and r"\{.*\}" in str(sub.args[0].value)):
+                    inlined.add(node.name)
+    assert wired == targets, f"sites not wired to _extract_raw: {sorted(targets - wired)}"
+    assert not inlined, f"locator regex re-inlined at: {sorted(inlined)}"
 
 
 def test_repair_never_raises():

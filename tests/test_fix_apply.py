@@ -29,6 +29,8 @@ import tempfile
 import threading
 from pathlib import Path
 
+from _paths import FIX_ENGINE
+
 
 def _scratch_dir():
     """A mkdtemp scratch dir that is removed when the process exits (ab#1285)."""
@@ -38,13 +40,12 @@ def _scratch_dir():
 
 
 def _load_funcs():
-    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "fix_engine.py")
-    src = Path(path).read_text()
+    src = Path(FIX_ENGINE).read_text()
     tree = ast.parse(src)
     want = {"_safe_repo_target", "_issue_identifiers", "_targeted_file_context",
             "parse_and_apply", "_claim_issue", "_release_issue", "_issue_claim_key",
             "_claim_issues", "_release_issues",
-            "_robust_json_loads", "_sanitize_json_string_newlines",
+            "_robust_json_loads", "_sanitize_json_string_newlines", "_extract_raw",
             "_relax_json_fix_strings", "_repair_missing_object_keys",
             "_json_string_spans", "_looks_truncated_json", "_close_truncated_json",
             "_fetch_repo_file_for_review", "_repo_file_text",
