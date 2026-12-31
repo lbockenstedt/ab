@@ -79,6 +79,11 @@ _TENANT_GUARD = re.compile(r"(?i)tenant|authz|_guard\(|require_|is_admin|admin_o
                            r"_check_admin|Depends\(|session_user|_session\(|sess\b")
 # Routes that are public by design.
 _PUBLIC_ROUTE = re.compile(r"""\(\s*["']/(?:auth|login|logout|health|static|favicon|status)\b""")
+# Bare file handles (#1281): open() without a `with` leaks the handle until
+# garbage collection. os.open/io.open/tarfile.open and a method .open( are
+# different APIs, so the lookbehind skips them; a `with` on the line is safe.
+_BARE_OPEN = re.compile(r"(?<![\w.])open\s*\(")
+_WITH_OPEN = re.compile(r"\bwith\b[^\n]*\bopen\s*\(")
 
 
 def _added(patch):
@@ -740,6 +745,35 @@ def check_step_comments(files):
     return out[:_MAX_FINDINGS_PER_RULE]
 
 
+def check_bare_open(files):
+    """New Python opens a file without a context manager: a leaked handle.
+
+    ``open(path).read()`` keeps the file handle open until garbage collection;
+    #1281 converted 248 of these to ``Path(...).read_text()`` /
+    ``write_text()``. ``with open(...) as fh`` and the ``*.open(`` APIs (os,
+    io, tarfile, a method) are different and are not flagged."""
+    out = []
+    for f in _live(files):
+        if (not f.filename.endswith(".py") or _TEST_RE.search(f.filename)
+                or _DOC_RE.search(f.filename)):
+            continue
+        hits = []
+        for ln in _added(getattr(f, "patch", None)):
+            stripped = ln.strip()
+            if not stripped or stripped.startswith("#") or not _BARE_OPEN.search(ln):
+                continue
+            if _WITH_OPEN.search(ln):
+                continue  # context-managed: the handle closes on exit
+            hits.append(stripped)
+        if hits:
+            out.append(_f("warning", "Bare open() in `%s`" % f.filename,
+                          "Adds %s without a `with` statement: the file handle leaks "
+                          "until garbage collection. Use `Path(...).read_text()` / "
+                          "`write_text()` or `with open(...) as fh` (#1281)."
+                          % "; ".join("`%s`" % h for h in hits[:5])))
+    return out[:_MAX_FINDINGS_PER_RULE]
+
+
 _DOC_FILE = re.compile(r"\.md$")
 _FORM_FIELD = re.compile(r"""<(?:input|select|textarea)\b[^>]*\bname=["'](\w+)["']""")
 
@@ -858,6 +892,7 @@ def check_fleet_rules(files, repo_full_name="", head_ref=None, config=None):
                lambda: check_secret_logging(files),
                lambda: check_js_comments(files),
                lambda: check_step_comments(files),
+               lambda: check_bare_open(files),
                lambda: check_docs_updated(files)):
         try:
             out += fn()
