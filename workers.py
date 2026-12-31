@@ -2573,6 +2573,38 @@ def _schedule_check(config):
 
 _SCAN_CYCLE_LOCK = threading.Lock()
 
+# Held while a background PR review pass runs, so overlapping launches coalesce
+# instead of piling up. pr_review.scan_open_prs keeps its own _scan_lock against
+# the promotion fast lane; this guard only keeps the spawn single-flight.
+_PR_REVIEW_LAUNCH_LOCK = threading.Lock()
+
+
+def spawn_pr_review_scan(gh, config):
+    """Fire pr_review.scan_open_prs on a dedicated daemon thread so a slow PR
+    review (hours on a repo with many open PRs) never blocks the scan cycle —
+    and therefore never blocks scan_repo_issues / auto_fix dispatching.
+
+    Single-flight: if a pass is already in flight this skips (returns False)
+    rather than queueing a second one. The pass stays gated by pr_review_enabled
+    and by the caller's gh-backoff check; pr_review's own _scan_lock still keeps
+    it apart from the promotion fast lane. Never raises."""
+    if not _PR_REVIEW_LAUNCH_LOCK.acquire(blocking=False):
+        logger.info("PR review already in flight; skipping duplicate launch.")
+        return False
+
+    def _run():
+        try:
+            from pr_review import scan_open_prs  # gated by pr_review_enabled (default off)
+            scan_open_prs(gh, config)
+        except Exception as e:  # noqa: BLE001 — never let a pass crash the poller
+            logger.error("PR review background pass failed: %s", e)
+        finally:
+            _PR_REVIEW_LAUNCH_LOCK.release()
+
+    t = threading.Thread(target=_run, daemon=True, name="pr-review-scan")
+    t.start()
+    return True
+
 
 def run_scan_cycle():
     """Performs a single complete cycle of: Auth -> Label Discovery -> Prod Verification -> Scanning."""
@@ -2643,9 +2675,10 @@ def run_scan_cycle():
         except Exception as _se:  # noqa: BLE001
             logger.debug(f"skills load skipped: {_se}")
 
-        # Scan hub logs, repo issues, open PRs and feature requests in parallel.
+        # Scan hub logs, repo issues and feature requests in parallel. PR
+        # pre-review is spawned separately below on its own single-flight thread
+        # so a multi-hour review never blocks this cycle.
         state["status"] = "Scanning"
-        from pr_review import scan_open_prs  # PR pre-review — gated by pr_review_enabled (default off)
         from feature_drive import scan_feature_requests  # feature auto-drive — gated by feature_drive_enabled (default off)
         # During a GitHub Actions outage every push lands a PR whose checks can
         # never run, so back off the work that commits, opens PRs or merges.
@@ -2653,12 +2686,17 @@ def run_scan_cycle():
         import gh_actions_health
         gh_down, gh_why = gh_actions_health.outage(config)
         state["gh_backoff"] = gh_why if gh_down else ""
+        # PR pre-review on its own single-flight daemon thread: same gating as
+        # before (only when GitHub Actions is up), but it no longer joins the
+        # futures this cycle waits on — run_scan_cycle returns promptly even if
+        # the review runs for hours.
+        if not gh_down:
+            spawn_pr_review_scan(Github(token), config)
         with ThreadPoolExecutor(max_workers=4) as executor:
             futures = [executor.submit(main.scan_hub_logs, Github(token), config)]
             if not gh_down:
                 futures += [
                     executor.submit(scan_repo_issues, Github(token), config, processed),
-                    executor.submit(scan_open_prs, Github(token), config),
                     executor.submit(scan_feature_requests, Github(token), config),
                 ]
             for future in futures:
