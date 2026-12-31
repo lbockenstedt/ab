@@ -4621,6 +4621,18 @@ _FOLLOWUP_ITEM_RE = re.compile(r"^\s*(?:[-*•]|\d{1,2}[.)])\s+(.+?)\s*$")
 # #1130 ("Review follow-up (#1066): **", filed alongside the substantive
 # #1131/#1132/#1133 from the same review).
 _FOLLOWUP_MEANINGFUL_RE = re.compile(r"[A-Za-z0-9]")
+# A bare category header echoed as the corner case ("**Code quality issues
+# (non-blocking):**", filed as "Review follow-up (#1256): **Code quality
+# issues (non-blocking):**"): the whole line is a label — optional bullet,
+# optional bold markers, label text (a parenthetical aside included), a
+# trailing colon inside or outside the bold, and NOTHING behind it. Like the
+# 'Follow-ups' header echo it carries letters, so the letter/digit test alone
+# mistakes it for content; a header with no case behind it is the artifact,
+# not a corner case. The ``$`` anchor after the colon is what keeps the
+# filter narrow: a label WITH content ("**Low risk**: double-fire on a
+# transient failure.") never matches and stays fileable.
+_FOLLOWUP_CATEGORY_HEADER_RE = re.compile(
+    r"^\s*(?:[-*]\s+)?\*{0,2}\s*[A-Za-z][^:\n]*?\*{0,2}\s*:\s*\*{0,2}\s*$")
 # The stamp the filer (_file_review_followups) puts on the first line of every
 # review-followup issue body. The filer builds its body from this constant and
 # _is_junk_review_followup (#1084) matches on it, so detection can never drift
@@ -4634,16 +4646,21 @@ _FOLLOWUP_CLOSED_DEDUP_DAYS = 30
 def _is_meaningful_followup(text):
     """True when ``text`` carries real corner-case content worth filing.
 
-    Two shapes are formatting artifacts, not corner cases, and are dropped:
+    Three shapes are formatting artifacts, not corner cases, and are dropped:
 
     * a marker-only line ("**", "-", "...") with no letter/digit at all —
-      filing one created the junk issues #1084/#1097/#1130; and
+      filing one created the junk issues #1084/#1097/#1130;
     * a 'Follow-ups' section header echoed as content ("**Follow-ups:**",
       "Follow-ups:") — the section title leaked into the item list. It carries
       the word 'Follow-ups' (so a letter/digit test passes) but has no corner
       case behind it; filing one produced "Review follow-up (#1256):
       **Follow-ups:**", which the engine then churned on because there was
-      nothing to fix and no reporter could ever supply details.
+      nothing to fix and no reporter could ever supply details; and
+    * a bare category header echoed as content ("**Code quality issues
+      (non-blocking):**") — the review's own category label leaked into the
+      item list. It carries letters and is not a 'Follow-ups' header, so the
+      first two shapes miss it; filing one produced "Review follow-up
+      (#1256): **Code quality issues (non-blocking):**".
 
     Shared by the filer's parser (``_parse_review_followups``) and the junk
     detector (``_is_junk_review_followup``) so the two criteria can never
@@ -4654,6 +4671,8 @@ def _is_meaningful_followup(text):
     header = _FOLLOWUP_HEADER_RE.match(text)
     if header and not _FOLLOWUP_MEANINGFUL_RE.search(header.group(1) or ""):
         return False  # A bare 'Follow-ups' header: the artifact, not a case.
+    if _FOLLOWUP_CATEGORY_HEADER_RE.match(text):
+        return False  # A bare category header: the artifact, not a case.
     return True
 
 
@@ -4758,8 +4777,8 @@ def _close_junk_review_followup(repo_obj, issue, issue_id):
             "🤖 **AppBuilder Triage**\n\nThis 'Review follow-up' issue carries only a "
             "markdown formatting artifact where the flagged corner case should be — "
             "there is nothing to fix, and no details can ever be supplied. The review "
-            "panel's follow-up parser now drops marker-only items, so this class of "
-            "junk issue is no longer filed. Closing as an artifact.")
+            "panel's follow-up parser now drops formatting-artifact items, so this "
+            "class of junk issue is no longer filed. Closing as an artifact.")
     except Exception as ce:  # noqa: BLE001 - the comment is best effort
         logger.warning("Could not post junk-followup comment to %s: %s",
                        issue_id, type(ce).__name__)
