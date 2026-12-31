@@ -3,7 +3,6 @@ attestation.md when both panels Approve on a clean tree, and pr_review._local_re
 takes that attestation in place of AB's paid panels for the exact same head."""
 import importlib.util
 import json
-import os
 from types import SimpleNamespace
 
 import types
@@ -13,8 +12,9 @@ import pytest
 import main  # noqa: F401  (pr_review imports main; import it first to break the cycle)
 import pr_review
 
-_SPEC = importlib.util.spec_from_file_location(
-    "local_review", os.path.join(os.path.dirname(__file__), "..", "scripts", "local_review.py"))
+from _paths import LOCAL_REVIEW
+
+_SPEC = importlib.util.spec_from_file_location("local_review", LOCAL_REVIEW)
 local_review = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(local_review)
 
