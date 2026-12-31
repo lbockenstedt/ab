@@ -124,12 +124,15 @@ def main():
         # assignment that feeds it (`_kind = "invalid_json"`). Accept both: the
         # property under guard is "a reset happens before the retry", and pinning
         # only the literal form made a pure refactor look like a missing reset.
+        # Same reasoning for _reset_failed_checkout (#1296): it wraps the literal
+        # reset with stale-lock/index recovery, so either form is a real reset.
         anchors = [i for i in (src.find(f'"kind": "{kind}"'), src.find(f'_kind = "{kind}"')) if i != -1]
         found = False
         for idx in anchors:
             nxt = src.find("next_attempt_requirements", idx)
             window = src[idx:nxt] if nxt != -1 else src[idx:idx + 1200]
-            if 'reset("--hard", "HEAD")' in window:
+            if ('reset("--hard", "HEAD")' in window
+                    or "_reset_failed_checkout(" in window):
                 found = True
                 break
         ok &= _check(f"{kind}: working tree reset before the next attempt", found)
