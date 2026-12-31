@@ -1798,11 +1798,12 @@ def analyze_issue(issue):
                                min_context_tokens=len(prompt) // 4)
         res = call_llm(prompt, system_prompt="You are a triage bot. Only return a JSON object.",
                        requirements=reqs, lm_task="triage", defer_local=True)
-        # Pull the JSON object out of the reply and read its fields.
-        import re
-        match = re.search(r'\{.*\}', res, re.DOTALL)
-        if match:
-            data = _robust_json_loads(match.group())
+        # Pull the JSON object out of the reply and read its fields (shared
+        # locator, #1267): a truncated reply now reaches the fail-safe except
+        # below instead of the "no JSON" branch that misreported it (#1257).
+        raw = _extract_raw(res)
+        if raw is not None:
+            data = _robust_json_loads(raw)
             actionable = data.get("actionable", False)
             if sentinel and (not isinstance(actionable, bool)
                              or "actionable" not in data

@@ -184,12 +184,12 @@ def test_extract_raw_locates_outermost_object():
 
 
 def test_converted_sites_reach_locator_via_extract_raw():
-    """Pin the class fix (#1257 follow-up): the sites the raw-JSON locator was
-    extracted from must reach it through _extract_raw -- re-inlining the regex
-    at either site fails this test."""
+    """Pin the class fix (#1257 follow-up, #1267): the sites the raw-JSON
+    locator was extracted from must reach it through _extract_raw --
+    re-inlining the regex at any of them fails this test."""
     src = (Path(__file__).parent.parent / "fix_engine.py").read_text()
     tree = ast.parse(src)
-    targets = {"parse_and_apply", "verify_already_resolved"}
+    targets = {"parse_and_apply", "verify_already_resolved", "analyze_issue"}
     wired, inlined = set(), set()
     for node in ast.walk(tree):
         if isinstance(node, ast.FunctionDef) and node.name in targets:
@@ -206,6 +206,28 @@ def test_converted_sites_reach_locator_via_extract_raw():
                     inlined.add(node.name)
     assert wired == targets, f"sites not wired to _extract_raw: {sorted(targets - wired)}"
     assert not inlined, f"locator regex re-inlined at: {sorted(inlined)}"
+
+
+def test_locator_regex_lives_only_in_helper():
+    """Class-wide pin (#1267): the brace-span locator regex may exist ONLY
+    inside _extract_raw -- a fourth inlined copy anywhere else in fix_engine.py
+    re-opens the #1257 duplication class this helper was extracted to close."""
+    src = (Path(__file__).parent.parent / "fix_engine.py").read_text()
+    offenders = set()
+    for node in ast.walk(ast.parse(src)):
+        if not isinstance(node, ast.FunctionDef) or node.name == "_extract_raw":
+            continue
+        for sub in ast.walk(node):
+            if (isinstance(sub, ast.Call)
+                    and getattr(sub.func, "attr", "") == "search"
+                    and sub.args
+                    and isinstance(sub.args[0], ast.Constant)
+                    and r"\{.*\}" in str(sub.args[0].value)):
+                offenders.add(node.name)
+    assert not offenders, (
+        f"locator regex inlined outside _extract_raw at: {sorted(offenders)} -- "
+        "migrate the site to _extract_raw instead"
+    )
 
 
 def test_repair_never_raises():
