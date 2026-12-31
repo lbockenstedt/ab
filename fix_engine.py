@@ -285,6 +285,24 @@ def _loads_llm_json_object(text):
         raise first_err
 
 
+def _extract_raw(content):
+    """Locate the raw JSON object span inside an LLM reply.
+
+    Returns the outermost ``{...}`` block when the reply contains a closed
+    object. A reply that stopped mid-object still has an opening brace, and
+    the truncation repair (_close_truncated_json) exists specifically to
+    rescue that case — requiring a closing '}' up front meant a genuinely
+    truncated response never reached the repair and was misreported as "no
+    JSON at all" — so the span then runs from the first '{' to the end of
+    the reply. Returns None only when the reply holds no JSON object at all
+    (prose, "None", a refusal)."""
+    match = re.search(r'\{.*\}', content, re.DOTALL)
+    if match:
+        return match.group()
+    brace = content.find('{')
+    return None if brace == -1 else content[brace:]
+
+
 def _sanitize_json_string_newlines(raw):
     """Escape raw control characters (newline/CR/tab) found INSIDE a JSON or
     Python-dict string literal — the other recurring, confirmed way an LLM's
@@ -5786,11 +5804,10 @@ def verify_already_resolved(repo_path, issue_body, config, task_id=None,
         res = call_llm(prompt, system_prompt="You are a strict verification bot. Only return a JSON object.",
                        requirements=reqs, task_id=task_id)
         # Pull the JSON object out of the reply and parse it.
-        import re
-        match = re.search(r'\{.*\}', res or "", re.DOTALL)
-        if not match:
+        raw = _extract_raw(res or "")
+        if raw is None:
             return {}
-        data = _robust_json_loads(match.group())
+        data = _robust_json_loads(raw)
         return data if isinstance(data, dict) else {}
     # Pool capacity signals propagate: an uncertain dispatch must not fall through to fix generation.
     except (llm_client.LmPoolDeferred, llm_client.LmPoolDispatchUnknown):
@@ -6884,7 +6901,7 @@ def parse_and_apply(content, repo_path, *, feedback_out=None, repo_full_name=Non
     functions whose complete old definition was in that text, so an edit cannot delete lines
     the model never saw. None means unrestricted.
     """
-    import re as _re, ast as _ast
+    import ast as _ast
     feedback = {} if feedback_out is None else feedback_out
     feedback["last_failures"] = []   # reset per call; read by the retry loop
     feedback["fleet_owned"] = 0      # edits skipped as lm-synced files
@@ -6916,30 +6933,18 @@ def parse_and_apply(content, repo_path, *, feedback_out=None, repo_full_name=Non
         feedback["last_reason"] = "empty"
         return False, {}, 0.0
 
-    # Take the outermost {...} block from the reply.
+    # Take the outermost {...} block from the reply: everything from the first
+    # "{" when the response stopped mid-object (so fallback 4 below can still
+    # repair it), or None when the reply holds no JSON object at all.
     try:
-        match = _re.search(r'\{.*\}', content, _re.DOTALL)
-        if match:
-            raw = match.group()
-        else:
-            # No closing brace: use everything from the first "{" so truncation can be repaired.
-            # No CLOSED object — but a response that stopped mid-object still
-            # has an opening brace, and fallback 4 below (_close_truncated_json)
-            # exists specifically to rescue that case. Requiring a closing '}'
-            # up front meant a genuinely truncated response never reached that
-            # repair: it was misreported as "no_json" (a transient, no-retry-
-            # hint failure) instead of "truncated_json" (which asks for
-            # smaller edits), making a from-scratch truncation indistinguishable
-            # from the model returning no JSON at all.
-            brace = content.find('{')
-            if brace == -1:
-                # LLM returned prose / "None" / refusal — no JSON object present.
-                # This is a non-error transient failure; caller will retry.
-                logger.debug("parse_and_apply: no JSON object in response (%d chars, thread=%s)",
-                             len(content), threading.get_ident())
-                feedback["last_reason"] = "no_json"
-                return False, {}, 0.0
-            raw = content[brace:]
+        raw = _extract_raw(content)
+        if raw is None:
+            # LLM returned prose / "None" / refusal — no JSON object present.
+            # This is a non-error transient failure; caller will retry.
+            logger.debug("parse_and_apply: no JSON object in response (%d chars, thread=%s)",
+                         len(content), threading.get_ident())
+            feedback["last_reason"] = "no_json"
+            return False, {}, 0.0
 
         # Parse it, trying a series of repairs if plain JSON fails.
         try:
