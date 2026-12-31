@@ -72,6 +72,84 @@ class FixCheckoutResetError(RuntimeError):
     """A failed reset prevents another attempt in the same checkout."""
 
 
+# `.git` files whose presence makes `git reset`/`git clean` fail with "File
+# exists" or a parse error. Each is written under a lock by the git process
+# that owns it; one left behind by a killed process is stale forever.
+_GIT_STALE_LOCK_FILES = (
+    "index.lock",
+    "HEAD.lock",
+    "config.lock",
+    "shallow.lock",
+    "packed-refs.lock",
+    "gc.lock",
+)
+
+
+def _discard_stale_checkout_state(repo_git, issue_id):
+    """Remove stale `.git` locks and the index that block reset/clean (#1296).
+
+    This clone was made for ONE issue inside a temporary directory, and no
+    other git process runs against it while the fix loop resets it, so any
+    lock present here came from a git process that died mid-write. Deleting
+    the index is safe recovery, not data loss: `git reset --hard` rebuilds a
+    missing index from HEAD. Returns the names removed (for the log line).
+    """
+    removed = []
+    git_dir = getattr(repo_git, "git_dir", None)
+    if not git_dir or not os.path.isdir(git_dir):
+        return removed
+    for name in _GIT_STALE_LOCK_FILES + ("index",):
+        candidate = os.path.join(git_dir, name)
+        try:
+            if os.path.exists(candidate):
+                os.remove(candidate)
+                removed.append(name)
+        except OSError as oe:  # noqa: PERF203 - best-effort cleanup per file
+            logger.warning(f"Could not remove stale checkout state {candidate} "
+                           f"for {issue_id}: {oe}")
+    if removed:
+        logger.info(f"Discarded stale checkout state for {issue_id}: {', '.join(removed)}")
+    return removed
+
+
+def _reset_failed_checkout(repo_git, issue_id, *, attempts=3, delay=1.0, sleep=time.sleep):
+    """Reset the disposable fix checkout to HEAD, RECOVERING it if possible (#1296).
+
+    A failed reset used to end the run (or be silently swallowed on the
+    best-effort paths) with the next attempt sitting on a dirty tree and no
+    diagnosis. Stages:
+
+    1. `git reset --hard HEAD` + `git clean -fd`.
+    2. On failure, discard stale `.git` locks and the index (see
+       _discard_stale_checkout_state) and retry with bounded backoff — a
+       killed git process or a corrupt index, the two persistent-failure
+       causes seen in production, are repaired by exactly that.
+    3. Still broken after `attempts` tries: raise FixCheckoutResetError so
+       the caller stops the run instead of retrying against a corrupt
+       checkout. The concrete exception type/message is logged each try so
+       a transient lock and a permanently corrupt repo stay distinguishable.
+    """
+    last = None
+    for attempt in range(1, attempts + 1):
+        try:
+            repo_git.git.reset("--hard", "HEAD")
+            repo_git.git.clean("-fd")
+            if attempt > 1:
+                logger.info(f"Checkout for {issue_id} recovered on reset attempt {attempt}/{attempts}")
+            return
+        except Exception as e:  # noqa: BLE001 - any git failure lands here
+            last = e
+            logger.error(
+                f"Checkout reset failed for {issue_id} "
+                f"(attempt {attempt}/{attempts}) ({type(e).__name__}): {e}")
+            if attempt == attempts:
+                break
+            _discard_stale_checkout_state(repo_git, issue_id)
+            sleep(delay * (2 ** (attempt - 1)))
+    raise FixCheckoutResetError(
+        "Could not reset the failed fix checkout; no retry was run") from last
+
+
 # Hidden bug-report id in an issue body, and the commit hash in a fix comment.
 _BUG_REPORT_ID_RE = re.compile(r'<!--\s*bug-report-id:\s*([0-9a-fA-F]+)\s*-->')
 _FIX_COMMIT_RE = re.compile(r'Commit:\s*`?([0-9a-f]{7,40})`?')
@@ -8180,11 +8258,11 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                         # parse_and_apply can apply some edits before hitting the
                         # malformed tail, so reset to a pristine tree before the
                         # next attempt (same discipline as the other failure paths).
-                        try:
-                            repo_git.git.reset("--hard", "HEAD")
-                            repo_git.git.clean("-fd")
-                        except Exception as e:  # noqa: BLE001
-                            raise FixCheckoutResetError("Could not reset the failed fix checkout; no retry was run") from e
+                        # The reset is recovered (stale locks/index discarded,
+                        # bounded retries) before FixCheckoutResetError ends the
+                        # run -- #1296: a transient git lock or a corrupt index
+                        # must not cost the remaining attempts.
+                        _reset_failed_checkout(repo_git, issue_id)
                         # Next attempt: exclude this model (and escalate if needed).
                         reqs = next_attempt_requirements(reqs, last_failure["kind"], built_key, config)
                     # The fix applied: review it (unless review is turned off).
@@ -8200,10 +8278,10 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                             last_failure = {"kind": "fleet_rules", "detail": _fleet,
                                             "confidence": 0.0}
                             try:
-                                repo_git.git.reset("--hard", "HEAD")
-                                repo_git.git.clean("-fd")
-                            except Exception:  # noqa: BLE001
-                                pass
+                                _reset_failed_checkout(repo_git, issue_id)
+                            except FixCheckoutResetError:
+                                logger.error(f"Checkout for {issue_id} could not be reset; "
+                                             f"continuing with a possibly dirty tree")
                             reqs = next_attempt_requirements(reqs, "review_rejected", built_key, config)
                             continue
                         if config.get("skip_review", False):
@@ -8342,9 +8420,10 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                                     "stage": review.get("ladder_stage"),
                                 }
                                 try:
-                                    repo_git.git.reset("--hard", "HEAD")
-                                    repo_git.git.clean("-fd")
-                                except Exception: pass
+                                    _reset_failed_checkout(repo_git, issue_id)
+                                except FixCheckoutResetError:
+                                    logger.error(f"Checkout for {issue_id} could not be reset; "
+                                                 f"continuing with a possibly dirty tree")
                                 reqs = next_attempt_requirements(reqs, last_failure["kind"], built_key, config)
                                 continue
                         attempt_receipts += local_requests.evidence(issue_id)
@@ -8379,10 +8458,10 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                             last_failure = {"kind": "sandbox_unavailable",
                                             "detail": str(failure_msg or "").strip()}
                             try:
-                                repo_git.git.reset("--hard", "HEAD")
-                                repo_git.git.clean("-fd")
-                            except Exception:  # noqa: BLE001
-                                pass
+                                _reset_failed_checkout(repo_git, issue_id)
+                            except FixCheckoutResetError:
+                                logger.error(f"Checkout for {issue_id} could not be reset; "
+                                             f"stopping the attempt loop with a possibly dirty tree")
                             break
 
                         # Verified: combine builder and reviewer confidence.
@@ -8409,10 +8488,10 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                                     "threshold": min_conf,
                                 }
                                 try:
-                                    repo_git.git.reset("--hard", "HEAD")
-                                    repo_git.git.clean("-fd")
-                                except Exception:  # noqa: BLE001
-                                    pass
+                                    _reset_failed_checkout(repo_git, issue_id)
+                                except FixCheckoutResetError:
+                                    logger.error(f"Checkout for {issue_id} could not be reset; "
+                                                 f"continuing with a possibly dirty tree")
                                 reqs = next_attempt_requirements(reqs, last_failure["kind"], built_key, config)
                                 continue
                             # Accept the fix.
@@ -8434,10 +8513,10 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                             # rejected diff and "re-solve" a file that was no longer
                             # pristine.
                             try:
-                                repo_git.git.reset("--hard", "HEAD")
-                                repo_git.git.clean("-fd")
-                            except Exception:  # noqa: BLE001
-                                pass
+                                _reset_failed_checkout(repo_git, issue_id)
+                            except FixCheckoutResetError:
+                                logger.error(f"Checkout for {issue_id} could not be reset; "
+                                             f"continuing with a possibly dirty tree")
                             reqs = next_attempt_requirements(reqs, last_failure["kind"], built_key, config)
                 # The picker dead-ended on this attempt. Before holding for a
                 # human, classify the failure (classify_fix_failure): an
@@ -8449,10 +8528,10 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                     logger.warning(f"{issue_id}: no candidate meets the fix-generation requirements "
                                    f"({_human_esc}).")
                     try:
-                        repo_git.git.reset("--hard", "HEAD")
-                        repo_git.git.clean("-fd")
-                    except Exception:  # noqa: BLE001
-                        pass
+                        _reset_failed_checkout(repo_git, issue_id)
+                    except FixCheckoutResetError:
+                        logger.error(f"Checkout for {issue_id} could not be reset; "
+                                     f"continuing with a possibly dirty tree")
                     # The latest localization outcome wins; earlier attempts'
                     # signal is kept when this one never localized (a resumed
                     # run's first attempt, say).
@@ -8538,10 +8617,10 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                         _kind = "invalid_json"
                     last_failure = {"kind": _kind, "detail": str(inner_e)[:300]}
                     try:
-                        repo_git.git.reset("--hard", "HEAD")
-                        repo_git.git.clean("-fd")
-                    except Exception:  # noqa: BLE001
-                        pass
+                        _reset_failed_checkout(repo_git, issue_id)
+                    except FixCheckoutResetError:
+                        logger.error(f"Checkout for {issue_id} could not be reset; "
+                                     f"continuing with a possibly dirty tree")
                     # Exclude the endpoints that just failed (used_model_out is set only on
                     # success, so built_key may be the previous attempt's model).
                     for _fk in (locals().get("used_model_out") or {}).get("failed_keys", []):
