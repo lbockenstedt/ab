@@ -8184,6 +8184,13 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
                             repo_git.git.reset("--hard", "HEAD")
                             repo_git.git.clean("-fd")
                         except Exception as e:  # noqa: BLE001
+                            # Log the concrete failure first: a transient git
+                            # lock and a permanently corrupt repo both land
+                            # here, and the type/message is what tells them
+                            # apart once FixCheckoutResetError propagates.
+                            logger.error(
+                                f"Checkout reset failed for {issue_id} "
+                                f"({type(e).__name__}): {e}")
                             raise FixCheckoutResetError("Could not reset the failed fix checkout; no retry was run") from e
                         # Next attempt: exclude this model (and escalate if needed).
                         reqs = next_attempt_requirements(reqs, last_failure["kind"], built_key, config)
