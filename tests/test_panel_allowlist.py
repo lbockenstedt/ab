@@ -17,6 +17,8 @@ import re
 import pytest
 from pathlib import Path
 
+from _paths import FIX_ENGINE, repo_path
+
 _PANEL_NAMES = {
     "_select_review_panel", "review_fix", "diff_details", "reviewer_prompt",
     "panel_verdict", "_panel_allowlist", "_model_allowed",
@@ -64,7 +66,7 @@ class _AiSpendOpen:
 
 
 def _load_fix_engine(extra_ns=None):
-    src = Path("fix_engine.py").read_text()
+    src = Path(FIX_ENGINE).read_text()
     segs = []
     for node in ast.parse(src).body:
         if isinstance(node, ast.FunctionDef) and node.name in _PANEL_NAMES:
@@ -127,7 +129,7 @@ class _FakeLlm:
     def __getattr__(self, name):
         if name in ("openrouter_free_first_enabled", "_is_openrouter_free_model",
                     "_openrouter_free_sort_key", "_openrouter_free_max_attempts"):
-            src = Path("llm_client.py").read_text(encoding="utf-8")
+            src = Path(repo_path("llm_client.py")).read_text(encoding="utf-8")
             segs = [
                 ast.get_source_segment(src, node)
                 for node in ast.parse(src).body

@@ -28,9 +28,11 @@ Covers:
 import ast
 from pathlib import Path
 
+from _paths import repo_path
+
 
 def _load_llm_client_ns(enqueue_fn, batch_enabled=True):
-    src = Path("llm_client.py").read_text()
+    src = Path(repo_path("llm_client.py")).read_text()
     tree = ast.parse(src)
     node = next(n for n in tree.body
                 if isinstance(n, ast.FunctionDef) and n.name == "_call_llm_with_requirements")

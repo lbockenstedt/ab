@@ -19,6 +19,8 @@ import types
 import pytest
 from pathlib import Path
 
+from _paths import FIX_ENGINE, repo_path
+
 # Names of the helpers we extract from fix_engine.py.
 _FIX_NAMES = {
     "_model_allowed",
@@ -44,7 +46,7 @@ class _NoLog:
 
 def _load(enumerate_fn, policy_data):
     """Extract ladder helpers into a namespace with a fake enumerator and policy."""
-    src = Path("fix_engine.py").read_text(encoding="utf-8")
+    src = Path(FIX_ENGINE).read_text(encoding="utf-8")
     segs = []
     for node in ast.parse(src).body:
         if isinstance(node, ast.FunctionDef) and node.name in _FIX_NAMES:
@@ -52,7 +54,7 @@ def _load(enumerate_fn, policy_data):
         if isinstance(node, ast.Assign) and any(
                 getattr(t, "id", None) in _FIX_ASSIGNS for t in node.targets):
             segs.append(ast.get_source_segment(src, node))
-    llm_src = Path("llm_client.py").read_text(encoding="utf-8")
+    llm_src = Path(repo_path("llm_client.py")).read_text(encoding="utf-8")
     llm_segs = [
         ast.get_source_segment(llm_src, node)
         for node in ast.parse(llm_src).body
@@ -461,7 +463,7 @@ def test_issue_retry_remembers_frontier_builder(monkeypatch, provider, expected)
 
 def test_apply_ai_fix_tries_lm_before_the_cloud_when_local_first():
     """apply_ai_fix asks lm_complete('fix') first only when local_first is set."""
-    src = Path("fix_engine.py").read_text(encoding="utf-8")
+    src = Path(FIX_ENGINE).read_text(encoding="utf-8")
     body = src[src.index("def apply_ai_fix("):]
     body = body[:body.index("\ndef ", 10)]
     assert "local_first=False" in body

@@ -48,6 +48,8 @@ import json
 import re
 from pathlib import Path
 
+from _paths import FIX_ENGINE
+
 # Fake candidates use non-frontier model names; an empty allowlist selects the legacy picker.
 _LEGACY_CFG = {"pr_review_panel_allowlist": []}
 
@@ -58,7 +60,7 @@ class _NoLog:
 
 
 def _load_ns(want_funcs, extra_ns=None):
-    src = Path("fix_engine.py").read_text()
+    src = Path(FIX_ENGINE).read_text()
     tree = ast.parse(src)
     segs = []
     want_assigns = {

@@ -25,6 +25,8 @@ import os
 import re
 from pathlib import Path
 
+from _paths import FIX_ENGINE
+
 
 class _NoLog:
     def __getattr__(self, _):
@@ -32,7 +34,7 @@ class _NoLog:
 
 
 def _load_fix_engine_ns(want_funcs, extra_ns=None):
-    src = Path("fix_engine.py").read_text()
+    src = Path(FIX_ENGINE).read_text()
     tree = ast.parse(src)
     segs = []
     for node in tree.body:

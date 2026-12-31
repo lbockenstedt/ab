@@ -18,6 +18,8 @@ import types
 from unittest import mock
 from pathlib import Path
 
+from _paths import FIX_ENGINE
+
 FAILURES = []
 
 
@@ -64,7 +66,7 @@ NS = _load_ns()
 def _real_fix_engine():
     """A fix_engine module holding only the real _norm_confidence, ast-extracted
     like the renderers (fix_engine can't be imported here either)."""
-    src = Path("fix_engine.py").read_text()
+    src = Path(FIX_ENGINE).read_text()
     node = next(n for n in ast.parse(src).body
                 if isinstance(n, ast.FunctionDef) and n.name == "_norm_confidence")
     module = types.ModuleType("fix_engine")
