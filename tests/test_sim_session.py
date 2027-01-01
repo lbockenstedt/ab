@@ -388,7 +388,7 @@ def test_cli_failure_surfaces_error(mgr):
     assert err and "auth failed" in err[-1]["text"]
 
 
-def test_sessions_persist_and_interrupted_turns_recover(mgr, tmp_path):
+def test_sessions_persist_and_interrupted_turns_recover(mgr):
     sid = mgr.start(OWNER, "hi")["session_id"]
     _wait_idle(mgr, sid, OWNER)
     rec = json.load(open(mgr._path(sid)))
