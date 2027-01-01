@@ -121,6 +121,95 @@ def test_invalid_json_diagnostics_are_safe_and_reset(tmp_path):
     assert feedback["last_json_error"] is None
 
 
+def test_pure_truncation_only_unclosed_containers_reports_truncated_json(tmp_path):
+    """The pure-truncation path: a response cut off with containers still open
+    but no unterminated string -- "only unclosed containers", so the JSON was
+    well-formed as far as it got.
+
+    It must be classified ``truncated_json`` (the retry feedback "cut off,
+    return FEWER and SMALLER edits"), NOT ``invalid_json`` (which would tell the
+    model to re-check syntax that was never wrong) and NOT ``no_json`` (which
+    would claim it said nothing at all).
+
+    The gap flagged in issue #820: the heuristic ``_looks_truncated_json`` and
+    the salvage helper ``_close_truncated_json`` are covered in isolation in
+    test_builder_json_repair, and the salvages-into-shape case is covered in
+    main(), but nothing pinned the mapping to ``last_reason`` at the
+    parse_and_apply level for the case the repair CANNOT salvage -- the only edit
+    is half-written, so ``_close_truncated_json`` has no complete element to
+    close and returns None, and classification then falls back to the
+    container-depth signal. (The existing test_unclosed_json... test exercises
+    the complementary unterminated-STRING signal with the repair monkeypatched to
+    None; this one exercises the container-only signal through the REAL repair.)
+    """
+    ns = _load_funcs()
+    # Cut after a COMPLETE value: the last string ("s1") is closed, so the ONLY
+    # signal _looks_truncated_json can see is the still-open { and [ containers.
+    trunc = '{"confidence": 0.5, "edits": [{"file": "WebUI/main.js", "search": "s1"'
+    feedback = {}
+    ok, applied, _ = ns["parse_and_apply"](trunc, str(tmp_path), feedback_out=feedback)
+    assert not ok and not applied
+    assert feedback["last_reason"] == "truncated_json"
+    # And -- the whole point of the reason split -- it is not mislabeled either
+    # of the two adjacent failure kinds that need different retry advice.
+    assert feedback["last_reason"] not in ("invalid_json", "no_json")
+
+
+def test_pure_truncation_salvages_complete_edit_and_drops_half_written(tmp_path):
+    """The salvage half of the pure-truncation path: a complete edit that landed
+    before the cut is kept, while the half-written edit after it is dropped
+    rather than closed into an accidental deletion. The "mixed" case -- but
+    pinned at the parse_and_apply level through the REAL repair, not just the
+    isolated helper."""
+    ns = _load_funcs()
+    (tmp_path / "a.js").write_text("x\n")
+    # The second edit is cut off after "search": "z2" with no "replace".
+    trunc = ('{"confidence": 0.4, "edits": '
+             '[{"file": "a.js", "search": "x", "replace": "y"}, '
+             '{"file": "b.js", "search": "z2"')
+    feedback = {}
+    ok, applied, _ = ns["parse_and_apply"](trunc, str(tmp_path), feedback_out=feedback)
+    assert ok                              # the complete edit still applied
+    assert "a.js" in applied               # ... the one that was whole
+    assert "b.js" not in applied           # ... the half-written one was dropped
+    assert feedback["last_reason"] is None  # success: no failure reason recorded
+
+
+def test_mixed_case_top_level_keys_are_not_tolerated(tmp_path):
+    """Case-sensitivity contract for the top-level fix object (#1241 follow-up of
+    #1233), pinned as a deterministic assertion rather than a conditional one.
+
+    ``parse_and_apply`` reads its top-level keys with case-SENSITIVE ``.get()`` --
+    ``data.get("fixes")``, ``data.get("edits")``, ``data.get("confidence")``
+    (fix_engine.py, the "Read the fixes, edits and confidence" block). A reply that
+    names them mixed-case -- ``{"Confidence": ..., "Edits": ...}`` -- is therefore
+    indistinguishable from an empty reply: the parsed object holds none of the
+    lowercase keys, so nothing is applied, nothing is recorded as a shape, and the
+    failure is classified ``no_edits``. It is NOT ``no_json`` (the object parsed
+    cleanly) and NOT a crash, and -- by design -- it is not silently tolerated as a
+    valid fix.
+
+    This was the review follow-up that asked for the mixed-case check to stop
+    gating its verdict on ``if not ok`` and instead assert the contract outright, so
+    it fails deterministically if a later change makes the top-level keys
+    case-insensitive or reclassifies the empty-object result. The assertion is pure
+    (no filesystem-dependent branch), so its signal is identical on every FS.
+    """
+    ns = _load_funcs()
+    for content in (
+        '{"Confidence": 0.5, "Edits": []}',
+        '{"Confidence": 0.9, "Fixes": {"a.js": "x\\n"}}',
+        '{"Confidence": 0.9, "No_change": "nothing to do"}',
+    ):
+        feedback = {}
+        ok, applied, conf = ns["parse_and_apply"](content, str(tmp_path), feedback_out=feedback)
+        assert not ok
+        assert applied == {}
+        assert conf == 0.0
+        assert feedback["last_reason"] == "no_edits"
+        assert feedback["last_edits_shape"] == []
+
+
 def main():
     ns = _load_funcs()
     feedback = {}
