@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 
 import submission_routes
 from submission_store import SubmissionStore
+from _template_js import script_region
 
 BASE = "a" * 40
 
@@ -186,8 +187,10 @@ def test_submission_reports_own_last_observed_merge_state(client, monkeypatch):
 def test_submission_ui_javascript_parses():
     """Keep the inline settings handler syntactically valid."""
     html = (Path(__file__).resolve().parents[1] / "templates" / "index.html").read_text()
-    script = html.split("// Manage restricted submission keys and display quarantined patches as text.\n", 1)[1].split(
-        "async function runLlmDiag()", 1)[0]
+    script = script_region(
+        html,
+        "// Manage restricted submission keys and display quarantined patches as text.\n",
+        "async function runLlmDiag()")
     result = subprocess.run(["node", "--check"], input=script, text=True, capture_output=True, check=False)
     assert result.returncode == 0, result.stderr
 
@@ -196,8 +199,10 @@ def test_submission_ui_javascript_parses():
 def test_submission_ui_generates_key_without_sending_plaintext():
     """The browser registers only a verifier and retains the locally generated key."""
     html = (Path(__file__).resolve().parents[1] / "templates" / "index.html").read_text()
-    script = html.split("// Manage restricted submission keys and display quarantined patches as text.\n", 1)[1].split(
-        "async function runLlmDiag()", 1)[0]
+    script = script_region(
+        html,
+        "// Manage restricted submission keys and display quarantined patches as text.\n",
+        "async function runLlmDiag()")
     runner = r"""
 const vm = require('node:vm');
 const crypto = require('node:crypto');
@@ -244,8 +249,10 @@ setImmediate(async () => {
 def test_submission_ui_rejects_with_inline_confirmation_and_feedback():
     """Rejection requires a second click, handles errors, and does not double-submit."""
     html = (Path(__file__).resolve().parents[1] / "templates" / "index.html").read_text()
-    script = html.split("// Manage restricted submission keys and display quarantined patches as text.\n", 1)[1].split(
-        "async function runLlmDiag()", 1)[0]
+    script = script_region(
+        html,
+        "// Manage restricted submission keys and display quarantined patches as text.\n",
+        "async function runLlmDiag()")
     runner = r"""
 const vm = require('node:vm');
 const elements = {};
