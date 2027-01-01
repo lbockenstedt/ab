@@ -11,7 +11,7 @@ from _paths import FIX_ENGINE
 def _analyze_issue(call_llm):
     src = Path(FIX_ENGINE).read_text()
     segs = [ast.get_source_segment(src, n) for n in ast.parse(src).body
-            if (isinstance(n, ast.FunctionDef) and n.name == "analyze_issue")
+            if (isinstance(n, ast.FunctionDef) and n.name in ("analyze_issue", "_extract_raw"))
             or (isinstance(n, ast.Assign) and any(
                 getattr(t, "id", None) in ("_BUG_REPORT_ID_RE", "_SENTINEL_ESCALATION")
                 for t in n.targets))]
