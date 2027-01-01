@@ -113,6 +113,24 @@ def test_issues_route_by_status_and_only_recent_finishes_count():
     assert mc["groups"] == {"pr": 1, "failed": 1, "verify": 0, "feature": 2, "other": 3}
 
 
+def test_awaiting_local_issues_show_as_in_flight_not_fixed():
+    """#1012: issues queued for local inference are in-flight work, not landed fixes."""
+    processed = {"o/lm:1": {"status": "awaiting_local", "timestamp": _ago(2),
+                            "reason": "lm pool busy"}}
+    mc = mission_control.build(processed, {}, now=NOW)
+    # The in-flight list carries the issue with its label.
+    assert [i["id"] for i in mc["in_flight"]] == ["o/lm:1"]
+    assert mc["in_flight"][0]["label"] == "Queued for local inference"
+    # The in-progress KPI counts it.
+    k = mc["kpis"]
+    assert (k["in_flight"], k["in_progress"]) == (1, 1)
+    # The Fixed counter and outcomes do not.
+    assert k["fixed_7d"] == 0 and k["success_pct"] is None and mc["outcomes"] == []
+    # The flight card says what it is waiting on.
+    card = mission_control.flight_cards(processed, {}, now=NOW)[0]
+    assert card["now"] == "queued: waiting for local inference"
+
+
 def test_failed_qa_shows_the_headline_not_the_test_log():
     processed = {"o/lm:1": {"status": "failed", "timestamp": _ago(1), "failure_kind": "qa_failed",
                             "error": "Fix failed QA tests after 3 attempt(s) — == ruff (new errors only)\nruff: 0"}}
