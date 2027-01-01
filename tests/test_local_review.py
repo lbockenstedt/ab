@@ -13,8 +13,9 @@ import types
 
 import pytest
 
-_SPEC = importlib.util.spec_from_file_location(
-    "local_review", os.path.join(os.path.dirname(__file__), "..", "scripts", "local_review.py"))
+from _paths import LOCAL_REVIEW
+
+_SPEC = importlib.util.spec_from_file_location("local_review", LOCAL_REVIEW)
 local_review = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(local_review)
 
@@ -71,7 +72,7 @@ def test_importing_ab_leaves_no_files_in_the_repo_under_review(tmp_path):
 
 def _script(args, cwd):
     """Run local_review.py as the skill does, from ``cwd``."""
-    script = os.path.join(os.path.dirname(__file__), "..", "scripts", "local_review.py")
+    script = LOCAL_REVIEW
     return subprocess.run([sys.executable, script, *args], cwd=cwd, capture_output=True,
                           text=True, timeout=120, env=dict(os.environ, AB_DISABLE_WORKERS="1"))
 

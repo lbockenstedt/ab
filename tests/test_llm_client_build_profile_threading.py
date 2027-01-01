@@ -21,9 +21,11 @@ import ast
 import sys
 from pathlib import Path
 
+from _paths import repo_path
+
 
 def _load_ns():
-    src = Path("llm_client.py").read_text()
+    src = Path(repo_path("llm_client.py")).read_text()
     tree = ast.parse(src)
     seg = None
     for node in tree.body:

@@ -6,6 +6,7 @@ the test run."""
 import os
 import shutil
 import tempfile
+import threading
 import pytest
 
 os.environ["AB_DISABLE_WORKERS"] = "1"
@@ -33,19 +34,40 @@ os.environ["LOG_FILE_PATH"] = os.path.join(_PYTEST_LOG_DIR, "ab.log")
 # session if this conftest is ever imported outside a pytest run. A
 # session-scoped fixture captures the true original at session start and
 # restores it at session end, which is more robust than capturing at import time.
+#
+# The capture/restore runs under a module lock: a pytest session is
+# single-threaded, but the same global is also reachable from
+# pytest_sessionfinish and from any threaded harness importing this module,
+# where an unguarded `global` mutation would race (#1284 review follow-up).
 # ---------------------------------------------------------------------------
 _orig_mkdtemp = None
+_mkdtemp_lock = threading.Lock()
+
+
+def _capture_mkdtemp():
+    """Record the true tempfile.mkdtemp once; later captures are no-ops."""
+    global _orig_mkdtemp
+    with _mkdtemp_lock:
+        if _orig_mkdtemp is None:
+            _orig_mkdtemp = tempfile.mkdtemp
+
+
+def _restore_mkdtemp():
+    """Put tempfile.mkdtemp back to the captured original (idempotent)."""
+    global _orig_mkdtemp
+    with _mkdtemp_lock:
+        if _orig_mkdtemp is not None:
+            tempfile.mkdtemp = _orig_mkdtemp
 
 
 @pytest.fixture(scope="session", autouse=True)
 def _save_restore_mkdtemp():
     """Capture the real tempfile.mkdtemp at session start and restore at end."""
-    global _orig_mkdtemp
-    _orig_mkdtemp = tempfile.mkdtemp
+    _capture_mkdtemp()
     try:
         yield
     finally:
-        tempfile.mkdtemp = _orig_mkdtemp
+        _restore_mkdtemp()
 
 
 def pytest_sessionfinish(session, exitstatus):
@@ -53,7 +75,5 @@ def pytest_sessionfinish(session, exitstatus):
 
     This handles the case where conftest is imported outside a pytest run.
     """
-    global _orig_mkdtemp
-    if _orig_mkdtemp is not None:
-        tempfile.mkdtemp = _orig_mkdtemp
+    _restore_mkdtemp()
     shutil.rmtree(_PYTEST_LOG_DIR, ignore_errors=True)

@@ -285,6 +285,24 @@ def _loads_llm_json_object(text):
         raise first_err
 
 
+def _extract_raw(content):
+    """Locate the raw JSON object span inside an LLM reply.
+
+    Returns the outermost ``{...}`` block when the reply contains a closed
+    object. A reply that stopped mid-object still has an opening brace, and
+    the truncation repair (_close_truncated_json) exists specifically to
+    rescue that case — requiring a closing '}' up front meant a genuinely
+    truncated response never reached the repair and was misreported as "no
+    JSON at all" — so the span then runs from the first '{' to the end of
+    the reply. Returns None only when the reply holds no JSON object at all
+    (prose, "None", a refusal)."""
+    match = re.search(r'\{.*\}', content, re.DOTALL)
+    if match:
+        return match.group()
+    brace = content.find('{')
+    return None if brace == -1 else content[brace:]
+
+
 def _sanitize_json_string_newlines(raw):
     """Escape raw control characters (newline/CR/tab) found INSIDE a JSON or
     Python-dict string literal — the other recurring, confirmed way an LLM's
@@ -1780,11 +1798,12 @@ def analyze_issue(issue):
                                min_context_tokens=len(prompt) // 4)
         res = call_llm(prompt, system_prompt="You are a triage bot. Only return a JSON object.",
                        requirements=reqs, lm_task="triage", defer_local=True)
-        # Pull the JSON object out of the reply and read its fields.
-        import re
-        match = re.search(r'\{.*\}', res, re.DOTALL)
-        if match:
-            data = _robust_json_loads(match.group())
+        # Pull the JSON object out of the reply and read its fields (shared
+        # locator, #1267): a truncated reply now reaches the fail-safe except
+        # below instead of the "no JSON" branch that misreported it (#1257).
+        raw = _extract_raw(res)
+        if raw is not None:
+            data = _robust_json_loads(raw)
             actionable = data.get("actionable", False)
             if sentinel and (not isinstance(actionable, bool)
                              or "actionable" not in data
@@ -4621,6 +4640,18 @@ _FOLLOWUP_ITEM_RE = re.compile(r"^\s*(?:[-*•]|\d{1,2}[.)])\s+(.+?)\s*$")
 # #1130 ("Review follow-up (#1066): **", filed alongside the substantive
 # #1131/#1132/#1133 from the same review).
 _FOLLOWUP_MEANINGFUL_RE = re.compile(r"[A-Za-z0-9]")
+# A bare category header echoed as the corner case ("**Code quality issues
+# (non-blocking):**", filed as "Review follow-up (#1256): **Code quality
+# issues (non-blocking):**"): the whole line is a label — optional bullet,
+# optional bold markers, label text (a parenthetical aside included), a
+# trailing colon inside or outside the bold, and NOTHING behind it. Like the
+# 'Follow-ups' header echo it carries letters, so the letter/digit test alone
+# mistakes it for content; a header with no case behind it is the artifact,
+# not a corner case. The ``$`` anchor after the colon is what keeps the
+# filter narrow: a label WITH content ("**Low risk**: double-fire on a
+# transient failure.") never matches and stays fileable.
+_FOLLOWUP_CATEGORY_HEADER_RE = re.compile(
+    r"^\s*(?:[-*]\s+)?\*{0,2}\s*[A-Za-z][^:\n]*?\*{0,2}\s*:\s*\*{0,2}\s*$")
 # The stamp the filer (_file_review_followups) puts on the first line of every
 # review-followup issue body. The filer builds its body from this constant and
 # _is_junk_review_followup (#1084) matches on it, so detection can never drift
@@ -4629,6 +4660,39 @@ _FOLLOWUP_BODY_MARK = "**Review follow-up** — filed automatically by the revie
 # Dedup window: a follow-up whose identical issue was closed within this many
 # days is NOT refiled — a person who just closed it does not want it back.
 _FOLLOWUP_CLOSED_DEDUP_DAYS = 30
+
+
+def _is_meaningful_followup(text):
+    """True when ``text`` carries real corner-case content worth filing.
+
+    Three shapes are formatting artifacts, not corner cases, and are dropped:
+
+    * a marker-only line ("**", "-", "...") with no letter/digit at all —
+      filing one created the junk issues #1084/#1097/#1130;
+    * a 'Follow-ups' section header echoed as content ("**Follow-ups:**",
+      "Follow-ups:") — the section title leaked into the item list. It carries
+      the word 'Follow-ups' (so a letter/digit test passes) but has no corner
+      case behind it; filing one produced "Review follow-up (#1256):
+      **Follow-ups:**", which the engine then churned on because there was
+      nothing to fix and no reporter could ever supply details; and
+    * a bare category header echoed as content ("**Code quality issues
+      (non-blocking):**") — the review's own category label leaked into the
+      item list. It carries letters and is not a 'Follow-ups' header, so the
+      first two shapes miss it; filing one produced "Review follow-up
+      (#1256): **Code quality issues (non-blocking):**".
+
+    Shared by the filer's parser (``_parse_review_followups``) and the junk
+    detector (``_is_junk_review_followup``) so the two criteria can never
+    drift: an item the parser drops is junk the detector recognises.
+    """
+    if not _FOLLOWUP_MEANINGFUL_RE.search(text):
+        return False
+    header = _FOLLOWUP_HEADER_RE.match(text)
+    if header and not _FOLLOWUP_MEANINGFUL_RE.search(header.group(1) or ""):
+        return False  # A bare 'Follow-ups' header: the artifact, not a case.
+    if _FOLLOWUP_CATEGORY_HEADER_RE.match(text):
+        return False  # A bare category header: the artifact, not a case.
+    return True
 
 
 def _parse_review_followups(critique):
@@ -4642,9 +4706,10 @@ def _parse_review_followups(critique):
     with an inline item ("Follow-ups: a"); items are bullet/number lines.
     Stops at the first non-item line after the header, so unrelated prose is
     never mistaken for a follow-up. Dedupes (reviewers may list the same case
-    twice) and caps at ``_FOLLOWUP_FILE_MAX``. Items that carry no letter/digit
-    (a stray "**" or "-" the reviewer emitted) are dropped: they are formatting
-    artifacts, not corner cases, and filing one created the junk issue #1097.
+    twice) and caps at ``_FOLLOWUP_FILE_MAX``. Items that carry no corner-case
+    content are dropped: marker-only lines ("**", "-"; junk issue #1097) and
+    'Follow-ups' headers echoed as content ("**Follow-ups:**"; the #1256
+    review). Both are formatting artifacts, not corner cases.
     """
     critique = str(critique or "")
     if "follow" not in critique.lower():
@@ -4667,9 +4732,11 @@ def _parse_review_followups(critique):
             break  # The section ended; anything after it is not a follow-up.
     seen, out = set(), []
     for item in items:
-        # Drop marker-only artifacts ("**", "-", "...") before dedup so they
-        # never reach the filer and become a junk issue (GitHub #1097).
-        if not _FOLLOWUP_MEANINGFUL_RE.search(item):
+        # Drop formatting artifacts before dedup so they never reach the filer
+        # and become a junk issue: marker-only lines ("**", "-", "..."; GitHub
+        # #1097) and 'Follow-ups' headers echoed as content ("**Follow-ups:**";
+        # the #1256 review). See _is_meaningful_followup.
+        if not _is_meaningful_followup(item):
             continue
         if item.lower() not in seen:
             seen.add(item.lower())
@@ -4679,11 +4746,16 @@ def _parse_review_followups(critique):
 
 def _is_junk_review_followup(issue):
     """True when ``issue`` is a review-followup whose flagged corner case is a
-    marker-only formatting artifact (GitHub #1084, "Review follow-up (#882): **";
-    the same shape as #1074, "Review follow-up (#1003): **", #1069,
-    "Review follow-up (#1007): **", and #1056, "Review follow-up (#1050): **").
+    formatting artifact rather than a corner case:
 
-    ``_FOLLOWUP_MEANINGFUL_RE`` stops NEW junk of this shape from being filed,
+    * a marker-only line (GitHub #1084, "Review follow-up (#882): **"; the same
+      shape as #1074, "Review follow-up (#1003): **", #1069,
+      "Review follow-up (#1007): **", and #1056, "Review follow-up (#1050): **"); or
+    * a 'Follow-ups' section header echoed as the corner case ("Review follow-up
+      (#1256): **Follow-ups:**", filed from the #1256 review) — it carries the
+      word 'Follow-ups', so a letter/digit test alone mistakes it for content.
+
+    ``_is_meaningful_followup`` stops NEW junk of these shapes from being filed,
     but the issues filed before the filter landed stay open — and the engine
     then churns on them forever: there is no corner case to describe, so no
     reporter can ever supply the "missing details" the non-actionable triage
@@ -4692,7 +4764,7 @@ def _is_junk_review_followup(issue):
 
     Detection is deliberately narrow and provable: the body carries the filer's
     template AND every non-empty quoted ("> ") line of the flagged content
-    carries no letter/digit — the same criterion the filer's filter uses.
+    carries no corner-case content — the same criterion the filer's parser uses.
     Everything else is left alone: a substantive follow-up such as #882 ("the
     ranks dict should be serialized alongside the events data") is never junk.
     """
@@ -4704,7 +4776,7 @@ def _is_junk_review_followup(issue):
     quoted = [ln for ln in quoted if ln]
     if not quoted:
         return False  # No provable flagged content — leave it alone.
-    return not any(_FOLLOWUP_MEANINGFUL_RE.search(ln) for ln in quoted)
+    return not any(_is_meaningful_followup(ln) for ln in quoted)
 
 
 def _close_junk_review_followup(repo_obj, issue, issue_id):
@@ -4724,8 +4796,8 @@ def _close_junk_review_followup(repo_obj, issue, issue_id):
             "🤖 **AppBuilder Triage**\n\nThis 'Review follow-up' issue carries only a "
             "markdown formatting artifact where the flagged corner case should be — "
             "there is nothing to fix, and no details can ever be supplied. The review "
-            "panel's follow-up parser now drops marker-only items, so this class of "
-            "junk issue is no longer filed. Closing as an artifact.")
+            "panel's follow-up parser now drops formatting-artifact items, so this "
+            "class of junk issue is no longer filed. Closing as an artifact.")
     except Exception as ce:  # noqa: BLE001 - the comment is best effort
         logger.warning("Could not post junk-followup comment to %s: %s",
                        issue_id, type(ce).__name__)
@@ -5733,11 +5805,10 @@ def verify_already_resolved(repo_path, issue_body, config, task_id=None,
         res = call_llm(prompt, system_prompt="You are a strict verification bot. Only return a JSON object.",
                        requirements=reqs, task_id=task_id)
         # Pull the JSON object out of the reply and parse it.
-        import re
-        match = re.search(r'\{.*\}', res or "", re.DOTALL)
-        if not match:
+        raw = _extract_raw(res or "")
+        if raw is None:
             return {}
-        data = _robust_json_loads(match.group())
+        data = _robust_json_loads(raw)
         return data if isinstance(data, dict) else {}
     # Pool capacity signals propagate: an uncertain dispatch must not fall through to fix generation.
     except (llm_client.LmPoolDeferred, llm_client.LmPoolDispatchUnknown):
@@ -6831,7 +6902,7 @@ def parse_and_apply(content, repo_path, *, feedback_out=None, repo_full_name=Non
     functions whose complete old definition was in that text, so an edit cannot delete lines
     the model never saw. None means unrestricted.
     """
-    import re as _re, ast as _ast
+    import ast as _ast
     feedback = {} if feedback_out is None else feedback_out
     feedback["last_failures"] = []   # reset per call; read by the retry loop
     feedback["fleet_owned"] = 0      # edits skipped as lm-synced files
@@ -6863,30 +6934,18 @@ def parse_and_apply(content, repo_path, *, feedback_out=None, repo_full_name=Non
         feedback["last_reason"] = "empty"
         return False, {}, 0.0
 
-    # Take the outermost {...} block from the reply.
+    # Take the outermost {...} block from the reply: everything from the first
+    # "{" when the response stopped mid-object (so fallback 4 below can still
+    # repair it), or None when the reply holds no JSON object at all.
     try:
-        match = _re.search(r'\{.*\}', content, _re.DOTALL)
-        if match:
-            raw = match.group()
-        else:
-            # No closing brace: use everything from the first "{" so truncation can be repaired.
-            # No CLOSED object — but a response that stopped mid-object still
-            # has an opening brace, and fallback 4 below (_close_truncated_json)
-            # exists specifically to rescue that case. Requiring a closing '}'
-            # up front meant a genuinely truncated response never reached that
-            # repair: it was misreported as "no_json" (a transient, no-retry-
-            # hint failure) instead of "truncated_json" (which asks for
-            # smaller edits), making a from-scratch truncation indistinguishable
-            # from the model returning no JSON at all.
-            brace = content.find('{')
-            if brace == -1:
-                # LLM returned prose / "None" / refusal — no JSON object present.
-                # This is a non-error transient failure; caller will retry.
-                logger.debug("parse_and_apply: no JSON object in response (%d chars, thread=%s)",
-                             len(content), threading.get_ident())
-                feedback["last_reason"] = "no_json"
-                return False, {}, 0.0
-            raw = content[brace:]
+        raw = _extract_raw(content)
+        if raw is None:
+            # LLM returned prose / "None" / refusal — no JSON object present.
+            # This is a non-error transient failure; caller will retry.
+            logger.debug("parse_and_apply: no JSON object in response (%d chars, thread=%s)",
+                         len(content), threading.get_ident())
+            feedback["last_reason"] = "no_json"
+            return False, {}, 0.0
 
         # Parse it, trying a series of repairs if plain JSON fails.
         try:

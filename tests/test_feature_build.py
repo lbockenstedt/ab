@@ -35,6 +35,8 @@ import feature_boundary as real_feature_boundary
 from _history import bind_history
 from pathlib import Path
 
+from _paths import FIX_ENGINE
+
 
 def _load_ns():
     src = Path("feature_build.py").read_text()
@@ -194,7 +196,7 @@ def _load_ns():
     # _robust_json_loads: the real one (fix_engine.py) needs `json` + a regex
     # constant in scope — reuse the exact extraction test_feature_drive_
     # classify.py already does, rather than reimplementing it a third time.
-    fe_src = Path("fix_engine.py").read_text()
+    fe_src = Path(FIX_ENGINE).read_text()
     fe_tree = ast.parse(fe_src)
     for node in fe_tree.body:
         if isinstance(node, ast.FunctionDef) and node.name in ("_robust_json_loads", "_loads_llm_json_object"):

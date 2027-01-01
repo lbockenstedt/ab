@@ -42,8 +42,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-FIX_ENGINE = os.path.join(HERE, "fix_engine.py")
+from _paths import FIX_ENGINE
 
 
 def _load():

@@ -48,11 +48,12 @@ def scans(monkeypatch):
         "LABEL_DISCOVERY_TTL_S": 1_000_000, "update_task_state": Mock(),
         "scan_self_logs": Mock(), "scan_repo_issues": Mock(),
         "ThreadPoolExecutor": ThreadPoolExecutor, "_SCAN_CYCLE_LOCK": threading.Lock(),
+        # PR pre-review is spawned on its own thread; the cycle only fires it.
+        "spawn_pr_review_scan": Mock(),
     }
     # Imports inside the cycle must not start actual provider or GitHub work.
     for name, members in {
         "skills_loader": {"load_skills": Mock(return_value={})},
-        "pr_review": {"scan_open_prs": Mock()},
         "feature_drive": {"scan_feature_requests": Mock()},
         "gh_actions_health": {"outage": Mock(return_value=(False, ""))},
         "health_check": {"scan_health": Mock()},
@@ -102,6 +103,9 @@ def test_second_cycle_does_not_duplicate_active_scan_or_publish_idle(scans, manu
         worker.join(10)
     assert not worker.is_alive()
     assert scans.state["status"] == "Idle"
+    # The cycle fires PR review on its own single-flight thread instead of
+    # waiting on it inside the cycle.
+    assert scans.ns["spawn_pr_review_scan"].call_count == 1
 
     scans.run()
     assert verify.call_count == 2

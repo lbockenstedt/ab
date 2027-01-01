@@ -4,7 +4,6 @@ copies a marker: it must not become AB's review (whose critique feeds the fix pr
 skip a review as already current, steer recurrence counts, pick the local
 review's seats, suppress AB's own comment or name the prior fix commit."""
 import importlib.util
-import os
 from types import SimpleNamespace as N
 
 import feature_drive
@@ -14,8 +13,9 @@ import main  # noqa: F401 - pr_review expects main loaded, as the other AB tests
 import pr_review
 import pr_review_score as prs
 
-_SPEC = importlib.util.spec_from_file_location(
-    "local_review", os.path.join(os.path.dirname(__file__), "..", "scripts", "local_review.py"))
+from _paths import LOCAL_REVIEW
+
+_SPEC = importlib.util.spec_from_file_location("local_review", LOCAL_REVIEW)
 local_review = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(local_review)
 

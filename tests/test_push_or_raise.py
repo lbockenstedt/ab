@@ -12,9 +12,11 @@ import git
 import pytest
 from pathlib import Path
 
+from _paths import FIX_ENGINE
+
 
 def _load():
-    src = Path("fix_engine.py").read_text()
+    src = Path(FIX_ENGINE).read_text()
     for node in ast.parse(src).body:
         if isinstance(node, ast.FunctionDef) and node.name == "push_or_raise":
             ns = {"git": git}

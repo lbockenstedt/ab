@@ -33,6 +33,8 @@ import model_registry as reg
 from model_selection import LlmRequirements, select_model
 from pathlib import Path
 
+from _paths import FIX_ENGINE
+
 
 # --------------------------------------------------------------------------
 # Load the real allowlist policy out of fix_engine (which cannot be imported
@@ -50,7 +52,7 @@ class _NoLog:
 
 
 def _load():
-    src = Path("fix_engine.py").read_text()
+    src = Path(FIX_ENGINE).read_text()
     segs = []
     for node in ast.parse(src).body:
         if isinstance(node, ast.FunctionDef) and node.name in _FNS:

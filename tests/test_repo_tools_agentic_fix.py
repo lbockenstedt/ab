@@ -12,6 +12,8 @@ import model_registry
 import model_selection
 import repo_tools
 
+from _paths import repo_path
+
 
 #: Scratch roots are created under a per-run temp dir and removed at exit.
 #: These used to be written to ``.test_agentic_repo_tools/`` in the repo root,
@@ -155,7 +157,7 @@ def test_fix_loop_instructions_and_nudge_offer_fixes():
 
 
 def _load_llm_ns():
-    src = Path("llm_client.py").read_text(encoding="utf-8")
+    src = Path(repo_path("llm_client.py")).read_text(encoding="utf-8")
     tree = ast.parse(src)
     want_funcs = {
         "_endpoint_key", "_cb_trip", "_cb_remaining", "_model_lock",

@@ -59,6 +59,16 @@ REPO_TOOLS = [
 ]
 
 
+#: Directories that are never part of the source tree even when the checkout is
+#: not a git repository: VCS metadata, caches, dependencies and build output.
+#: Hidden directories (``.tox``, ``.eggs``, ``.mypy_cache``, custom venv names,
+#: ...) are pruned separately by their leading dot, and a git checkout defers to
+#: ``git ls-files`` (which honors .gitignore) instead of this list entirely.
+_NON_SOURCE_DIRS = {".git", "__pycache__", ".venv", "venv", "node_modules",
+                    ".tox", ".eggs", ".mypy_cache", ".pytest_cache", ".ruff_cache",
+                    "build", "dist", "site-packages"}
+
+
 # Extra system-prompt text explaining the tools and the required final JSON answer.
 _AGENTIC_FIX_INSTRUCTIONS = (
     "You have read-only repository tools (grep, read_file, list_dir) scoped to the "
@@ -166,15 +176,60 @@ class RepoToolExecutor:
             "truncated": truncated,
         })
 
+    def _git_candidate_relpaths(self) -> Optional[List[str]]:
+        """Repo-relative paths worth searching, or None when git cannot answer.
+
+        ``git ls-files`` makes the repository's own ignore rules (.gitignore,
+        .git/info/exclude, the global ignore file) decide what is scanned, so
+        custom venv names, build output and other ignored trees never reach the
+        search. Untracked files inside hidden directories are dropped too;
+        git-tracked files under hidden dirs (``.github/``) are kept. Returns
+        None when the checkout is not a usable git repository or git fails, so
+        the caller can fall back to a pruned os.walk.
+        """
+        import subprocess
+
+        def _ls_files(flags):
+            out = subprocess.run(
+                ["git", "-C", self.root, "ls-files", "-z"] + flags,
+                capture_output=True, timeout=30, check=True,
+            ).stdout
+            return [p for p in out.decode("utf-8", "replace").split("\0") if p]
+
+        try:
+            tracked = _ls_files(["--cached"])
+            others = _ls_files(["--others", "--exclude-standard"])
+        except Exception:  # noqa: BLE001 - no git binary, timeout, or not a repo
+            return None
+        # Drop untracked files under hidden directories (.tox, .eggs,
+        # .mypy_cache, scratch venvs); tracked files there are real source.
+        visible = [f for f in others
+                   if not any(part.startswith(".") for part in f.split("/")[:-1])]
+        return sorted(set(tracked) | set(visible))
+
     def _iter_candidate_files(self, path_glob: Optional[str]) -> Iterable[str]:
-        """Yield checkout files whose relative path matches the glob (all by default)."""
+        """Yield checkout files whose relative path matches the glob (all by default).
+
+        Git checkouts are enumerated through ``git ls-files`` so .gitignore
+        decides what is searched; anything else falls back to a pruned os.walk.
+        """
         # The glob must not be absolute or climb out with "..".
         glob_pat = (path_glob or "**/*").replace(os.sep, "/")
         if os.path.isabs(glob_pat) or ".." in glob_pat.split("/"):
             raise ValueError("path_glob must stay inside the repository")
-        # Walk the tree, skipping VCS, cache and dependency folders.
+        # Git checkout: ignore rules come from git itself, not a hardcoded list.
+        candidates = self._git_candidate_relpaths()
+        if candidates is not None:
+            for rel in candidates:
+                # Match the relative path, with or without a leading slash.
+                if fnmatch.fnmatch(rel, glob_pat) or fnmatch.fnmatch("/" + rel, glob_pat):
+                    yield os.path.join(self.root, rel)
+            return
+        # Non-git fallback: walk the tree, pruning VCS, cache, dependency, build
+        # and hidden folders in place so os.walk never descends into them.
         for base, dirs, files in os.walk(self.root):
-            dirs[:] = [d for d in dirs if d not in {".git", "__pycache__", ".venv", "venv", "node_modules"}]
+            dirs[:] = [d for d in dirs
+                       if d not in _NON_SOURCE_DIRS and not d.startswith(".")]
             # Match the relative path, with or without a leading slash.
             for name in files:
                 full = os.path.join(base, name)

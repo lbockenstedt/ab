@@ -14,9 +14,11 @@ dependencies, following the established pattern in the other llm_client tests.
 import ast
 from pathlib import Path
 
+from _paths import repo_path
+
 
 def _load():
-    src = Path("llm_client.py").read_text()
+    src = Path(repo_path("llm_client.py")).read_text()
     tree = ast.parse(src)
     segs = []
     for node in tree.body:

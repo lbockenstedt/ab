@@ -18,6 +18,8 @@ import types
 import pytest
 from pathlib import Path
 
+from _paths import FIX_ENGINE, repo_path
+
 _FIX_NAMES = {"_model_allowed", "_csv_models", "_ladder_models", "_ladder_exclusions"}
 _FIX_ASSIGNS = {"MODEL_POLICY_FILE"}
 
@@ -29,7 +31,7 @@ class _NoLog:
 
 def _load(enumerate_fn):
     """Exec the ladder helpers in a stand-in namespace with a fake enumerator."""
-    src = Path("fix_engine.py").read_text(encoding="utf-8")
+    src = Path(FIX_ENGINE).read_text(encoding="utf-8")
     segs = []
     for node in ast.parse(src).body:
         if isinstance(node, ast.FunctionDef) and node.name in _FIX_NAMES:
@@ -39,7 +41,7 @@ def _load(enumerate_fn):
             segs.append(ast.get_source_segment(src, node))
     llm = types.SimpleNamespace(_enumerate_candidates=enumerate_fn)
     ns = {"json": json, "os": os, "re": re, "fnmatch": fnmatch, "logger": _NoLog(),
-          "llm_client": llm, "__file__": os.path.abspath("fix_engine.py")}
+          "llm_client": llm, "__file__": FIX_ENGINE}
     exec("\n\n".join(segs), ns)
     return ns
 
@@ -181,8 +183,8 @@ def test_ladder_climbs_monotonically_past_a_recovered_lower_rung(tmp_path, monke
 
 def test_failed_endpoints_are_reported_by_llm_client_and_replayed_by_fix_engine():
     """A failed endpoint is recorded in llm_client and replayed into fix_engine's retry."""
-    llm_src = Path("llm_client.py").read_text(encoding="utf-8")
-    fix_src = Path("fix_engine.py").read_text(encoding="utf-8")
+    llm_src = Path(repo_path("llm_client.py")).read_text(encoding="utf-8")
+    fix_src = Path(FIX_ENGINE).read_text(encoding="utf-8")
     assert llm_src.count('"failed_keys"') >= 2
     assert fix_src.count('"failed_keys"') >= 1
 
@@ -309,14 +311,14 @@ def test_tried_dated_endpoint_uses_the_whole_rung(tmp_path, monkeypatch):
 
 def test_queued_review_keeps_its_builder_model():
     """A fix queued for review saves its builder's key and a resume restores it, so a rejection still climbs."""
-    src = Path("fix_engine.py").read_text(encoding="utf-8")
+    src = Path(FIX_ENGINE).read_text(encoding="utf-8")
     assert '"builder_key": list(builder_key) if builder_key else None' in src
     assert 'used_model_out["key"] = tuple(pending_fix["builder_key"])' in src
 
 
 def test_explicit_provider_restriction_skips_the_ladder():
     """'Retry with Claude' or local keeps its provider: a rung outside the restriction would leave no model."""
-    src = Path("fix_engine.py").read_text(encoding="utf-8")
+    src = Path(FIX_ENGINE).read_text(encoding="utf-8")
     head = src.index("def apply_ai_fix")
     body = src[head:src.index("\ndef ", head + 1)]
     gate = body[body.index("_ladder = None"):body.index("_ladder_exclusions(config")]
