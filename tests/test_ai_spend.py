@@ -16,6 +16,7 @@ import auth
 import config_store
 import llm_client
 import routes
+from _template_js import function_body
 
 PRICES = {"claude-sonnet-5": {"input": 3.0, "cache_read": 0.3, "output": 15.0},
           "claude-opus-5.5": {"input": 5.0, "cache_read": 0.5, "output": 25.0}}
@@ -201,7 +202,7 @@ def test_footer_shows_spend_and_offers_continue_only_once_the_gate_closes(footer
 def test_footer_spend_refresh_tracks_open_closed_and_disabled_states():
     """A live gate change updates the pill and Continue without a reload."""
     html = (Path(__file__).resolve().parents[1] / "templates" / "index.html").read_text()
-    script = html.split("        function renderAiSpend(d) {", 1)[1].split("\n        }", 1)[0]
+    script = function_body(html, "        function renderAiSpend(d) {")
     runner = """
 const vm = require('node:vm');
 const nodes = Object.fromEntries(['hdr-ai-spend', 'hdr-ai-continue'].map(id => {

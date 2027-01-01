@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 import auth
 import main
 import routes
+from _template_js import function_body, script_region
 
 BANNER = [
     "2026-11-13 08:53:42 - AppBuilder - WARNING - ",
@@ -133,8 +134,8 @@ def test_diagnostics_omits_code_version_card_and_keeps_other_cards(client):
 
 def _refresh_diagnostics_script(html):
     """The real refreshDiagnostics function source, cut from the served page."""
-    script = html.split("        async function refreshDiagnostics() {", 1)[1]
-    return "async function refreshDiagnostics() {" + script.split("\n        }\n", 1)[0] + "\n}"
+    body = function_body(html, "        async function refreshDiagnostics() {")
+    return "async function refreshDiagnostics() {" + body + "\n}"
 
 
 def _run_refresh_scenarios(html, scenarios):
@@ -222,8 +223,7 @@ def test_update_pending_row_follows_watchdog_or_update_pending_independently_of_
 def test_diagnostics_refresh_after_code_version_card_removal(client):
     """The remaining cards still refresh when the removed elements are absent."""
     html = client.get("/diagnostics").text
-    script = html.split("        async function refreshDiagnostics() {", 1)[1]
-    script = "async function refreshDiagnostics() {" + script.split("\n        }\n", 1)[0] + "\n}"
+    script = _refresh_diagnostics_script(html)
     ids = re.findall(r'id="([^"]+)"', html)
     runner = """
 const vm = require('node:vm');
@@ -261,7 +261,7 @@ context.refreshDiagnostics().then(() => console.log(JSON.stringify({
 def test_pause_toggle_leaves_the_chip_alone_when_the_save_fails():
     """A failed pause save (HTTP 500) must show the error toast, not flip the Stop/Resume chip."""
     html = (Path(__file__).resolve().parents[1] / "templates" / "index.html").read_text()
-    body = html.split("async function togglePause()")[1].split("async function toggleBlackout")[0]
+    body = script_region(html, "async function togglePause()", "async function toggleBlackout")
     guard = body.index("if (!resp.ok) throw")
     assert guard < body.index("resp.json()") < body.index("pause-btn")
     assert "showToast('Failed to toggle pause state', 'error')" in body

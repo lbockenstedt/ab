@@ -31,6 +31,8 @@ import json
 import re
 from pathlib import Path
 
+from _paths import FIX_ENGINE
+
 _WANT_FUNCS = {"_json_string_spans", "_looks_truncated_json",
                "_close_truncated_json", "_robust_json_loads",
                "_enclosing_flat_object", "_flat_object_keys",
@@ -39,7 +41,7 @@ _WANT_ASSIGNS = {"_EDIT_OBJECT_KEYS", "_JSON_BAD_ESCAPE_RE"}
 
 
 def _load():
-    tree = ast.parse(Path("fix_engine.py").read_text())
+    tree = ast.parse(Path(FIX_ENGINE).read_text())
     ns = {"re": re, "json": json}
     mod = ast.Module(body=[], type_ignores=[])
     for node in tree.body:

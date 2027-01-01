@@ -25,14 +25,23 @@ import os
 import re
 from pathlib import Path
 
+from _paths import FIX_ENGINE
+
 
 class _NoLog:
     def __getattr__(self, _):
         return lambda *a, **k: None
 
 
+# analyze_issue's except clause references these exception classes; the stub keeps
+# the fail-safe path evaluable inside the restricted exec namespace.
+_LLM_CLIENT_STUB = type("Client", (), {
+    "LmPoolDeferred": type("LmPoolDeferred", (Exception,), {}),
+    "LmPoolDispatchUnknown": type("LmPoolDispatchUnknown", (Exception,), {})})
+
+
 def _load_fix_engine_ns(want_funcs, extra_ns=None):
-    src = Path("fix_engine.py").read_text()
+    src = Path(FIX_ENGINE).read_text()
     tree = ast.parse(src)
     segs = []
     for node in tree.body:
@@ -75,12 +84,16 @@ def main():
         return '{"actionable": true, "request": ""}'
 
     ns1 = _load_fix_engine_ns(
-        {"analyze_issue"},
+        # analyze_issue reaches its JSON locator through the shared _extract_raw
+        # helper (#1267), so the helper must be extracted alongside it; the
+        # llm_client stub keeps the fail-safe except path from NameError-ing.
+        {"analyze_issue", "_extract_raw"},
         {
             "call_llm": _capturing_call_llm,
             "load_config": lambda: {"TRIAGE_STRICTNESS": "Moderate"},
             "_robust_json_loads": json.loads,
             "is_llm_cooldown_error": lambda e: False,
+            "llm_client": _LLM_CLIENT_STUB,
         },
     )
     actionable, request = ns1["analyze_issue"](_FakeIssue("A crash", "Stack trace: NPE at line 5"))
@@ -101,12 +114,13 @@ def main():
     # confirm that path still short-circuits and never touches call_llm.
     captured2 = {}
     ns1b = _load_fix_engine_ns(
-        {"analyze_issue"},
+        {"analyze_issue", "_extract_raw"},
         {
             "call_llm": lambda *a, **k: captured2.setdefault("called", True) and "{}",
             "load_config": lambda: {"TRIAGE_STRICTNESS": "Moderate"},
             "_robust_json_loads": json.loads,
             "is_llm_cooldown_error": lambda e: False,
+            "llm_client": _LLM_CLIENT_STUB,
         },
     )
     actionable2, _ = ns1b["analyze_issue"](

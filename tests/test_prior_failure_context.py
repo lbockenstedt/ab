@@ -17,12 +17,14 @@ import ast
 import re
 from pathlib import Path
 
+from _paths import FIX_ENGINE
+
 _WANT_FUNCS = {"_prior_failure_context"}
 _WANT_ASSIGNS = {"_REPLAYABLE_FAILURE_KINDS"}
 
 
 def _load():
-    tree = ast.parse(Path("fix_engine.py").read_text())
+    tree = ast.parse(Path(FIX_ENGINE).read_text())
     ns = {"re": re}
     mod = ast.Module(body=[], type_ignores=[])
     for node in tree.body:

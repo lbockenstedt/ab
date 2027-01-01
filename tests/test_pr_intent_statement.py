@@ -30,6 +30,8 @@ import pytest
 import pr_template
 from pathlib import Path
 
+from _paths import FIX_ENGINE
+
 
 # -- rendering ---------------------------------------------------------------
 
@@ -215,13 +217,13 @@ def test_pr_paths_reference_the_template(path, needle):
 
 
 def test_fix_pr_body_is_no_longer_a_bare_one_liner():
-    src = Path("fix_engine.py").read_text(encoding="utf-8")
+    src = Path(FIX_ENGINE).read_text(encoding="utf-8")
     assert 'body=f"Automated fix for issue #{issue.number}. Avg Confidence' not in src
 
 
 def test_fix_pr_body_is_defined_and_guarded():
     """PR creation must never fail because a body could not be rendered."""
-    src = Path("fix_engine.py").read_text(encoding="utf-8")
+    src = Path(FIX_ENGINE).read_text(encoding="utf-8")
     fn = next(n for n in ast.parse(src).body
               if isinstance(n, ast.FunctionDef) and n.name == "_fix_pr_body")
     assert any(isinstance(n, ast.Try) for n in ast.walk(fn))

@@ -30,6 +30,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from _paths import FIX_ENGINE
+
 _WANT_FUNCS = {"_landed_fix_commits", "_added_lines", "_diff_files",
                "_landed_fix_still_applied", "_should_precheck_landed_fix",
                "_landed_fix_context", "_safe_repo_target"}
@@ -48,7 +50,7 @@ class _Logger:
 
 
 def _load():
-    tree = ast.parse(Path("fix_engine.py").read_text())
+    tree = ast.parse(Path(FIX_ENGINE).read_text())
     ns = {"re": re, "os": os, "logger": _Logger()}
     mod = ast.Module(body=[], type_ignores=[])
     for node in tree.body:

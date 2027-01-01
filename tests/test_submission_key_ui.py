@@ -7,14 +7,18 @@ from pathlib import Path
 
 import pytest
 
+from _template_js import script_region
+
 pytestmark = pytest.mark.skipif(not shutil.which("node"), reason="Node.js is unavailable")
 
 
 def _run_ui(scenario):
     """Run the actual settings handler against a small deterministic DOM."""
     html = (Path(__file__).resolve().parents[1] / "templates" / "index.html").read_text()
-    script = html.split("// Manage restricted submission keys and display quarantined patches as text.\n", 1)[1].split(
-        "async function runLlmDiag()", 1)[0]
+    script = script_region(
+        html,
+        "// Manage restricted submission keys and display quarantined patches as text.\n",
+        "async function runLlmDiag()")
     harness = r"""
 const assert = require('node:assert/strict');
 const vm = require('node:vm');

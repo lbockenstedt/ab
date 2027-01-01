@@ -27,6 +27,8 @@ import re
 import pytest
 from pathlib import Path
 
+from _paths import FIX_ENGINE
+
 
 @pytest.fixture(scope="module")
 def prompt_text():
@@ -36,7 +38,7 @@ def prompt_text():
     concatenation means a sentence the reviewer reads as one phrase is split
     across lines in the file, so source-text matching gives false failures.
     """
-    src = Path("fix_engine.py").read_text(encoding="utf-8")
+    src = Path(FIX_ENGINE).read_text(encoding="utf-8")
     fn = next(n for n in ast.parse(src).body
               if isinstance(n, ast.FunctionDef) and n.name == "reviewer_prompt")
     doc = ast.get_docstring(fn, clean=False)

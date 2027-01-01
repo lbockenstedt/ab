@@ -23,10 +23,12 @@ import sys
 import feature_boundary
 from pathlib import Path
 
+from _paths import FIX_ENGINE
+
 
 def _load_ns():
     fd_src = Path("feature_drive.py").read_text()
-    fe_src = Path("fix_engine.py").read_text()
+    fe_src = Path(FIX_ENGINE).read_text()
     fd_tree = ast.parse(fd_src)
     fe_tree = ast.parse(fe_src)
 
