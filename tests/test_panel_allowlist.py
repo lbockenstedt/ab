@@ -78,6 +78,9 @@ def _load_fix_engine(extra_ns=None):
           "ai_spend": _AiSpendOpen, "__file__": "fix_engine.py"}
     ns.update(extra_ns or {})
     exec("\n\n".join(segs), ns)
+    # Guard: if a panel function is renamed/moved in fix_engine.py, the AST
+    # extraction above silently drops it and every test would pass on a partial
+    # namespace. Fail loudly instead of degrading silently.
     missing = _PANEL_NAMES - set(ns)
     assert not missing, f"fix_engine.py is missing expected functions: {missing}"
     return ns
@@ -460,7 +463,7 @@ def test_reviewer_name_without_model_uses_provider():
 
 # ---- 6. pr_review renderer ----
 def _load_pr_review():
-    src = Path("pr_review.py").read_text()
+    src = Path(repo_path("pr_review.py")).read_text()
     ns = {"re": re, "os": os, "json": json, "logger": _NoLog()}
     for node in ast.parse(src).body:
         if isinstance(node, (ast.FunctionDef, ast.Assign)):

@@ -105,6 +105,18 @@ STATUS_CONTEXT = "ab/review"
 # Finding levels in sort order, and the icon for each.
 _LEVEL_ORDER = {"error": 0, "warning": 1, "advisory": 2}
 _LEVEL_ICON = {"error": "\U0001F534", "warning": "\U0001F7E0", "advisory": "\U0001F535"}
+# fix_one_pr regenerates a rejected or unparseable fix a bounded number of
+# times, each retry told exactly why the previous one failed (parse reason,
+# panel critique, verification error). The attempt count is clamped to
+# [MIN_FIX_ATTEMPTS, MAX_FIX_ATTEMPTS_CAP] so a misconfigured or hostile
+# pr_fix_max_attempts value can neither run a zero-attempt loop nor an unbounded
+# one. These bounds -- and DEFAULT_PR_FIX_MAX_ATTEMPTS, the value an operator
+# who never set the knob gets -- are the single source of truth for the attempt
+# budget; do not re-inline the literals anywhere else (routes.py registers and
+# documents them by name, #1110).
+MIN_FIX_ATTEMPTS = 1
+MAX_FIX_ATTEMPTS_CAP = 5
+DEFAULT_PR_FIX_MAX_ATTEMPTS = 3
 
 
 def _basename(path):
@@ -3160,11 +3172,12 @@ def fix_one_pr(repo_full_name, number, config=None, requirements=None, used_mode
             # rejected it again for the same reason. Mirror the issue loop:
             # bounded attempts, each told exactly what went wrong last time.
             try:
-                max_attempts = int(config.get("pr_fix_max_attempts", 3) or 1)
+                max_attempts = int(config.get(
+                    "pr_fix_max_attempts", DEFAULT_PR_FIX_MAX_ATTEMPTS) or 1)
             except (TypeError, ValueError):
-                max_attempts = 3
-            # Allow 1 to 5 attempts.
-            max_attempts = max(1, min(max_attempts, 5))
+                max_attempts = DEFAULT_PR_FIX_MAX_ATTEMPTS
+            # Allow MIN_FIX_ATTEMPTS to MAX_FIX_ATTEMPTS_CAP attempts.
+            max_attempts = max(MIN_FIX_ATTEMPTS, min(max_attempts, MAX_FIX_ATTEMPTS_CAP))
 
             # A retry that produced NO PARSEABLE OUTPUT tested no hypothesis. An
             # empty completion or a reply with no JSON object in it tells us
