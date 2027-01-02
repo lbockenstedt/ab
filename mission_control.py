@@ -46,6 +46,7 @@ _ISSUE_WORKING = {
     "feature_needs_info": "Waiting on requester",
     "reopened": "Reopened, fixing again",
     "feature_built": "Feature built, PR open",
+    "awaiting_local": "Queued for local inference",
 }
 # A fix that is done: verified or resolved, the set the Resolved filter shows
 # (pr_opened is NOT in it: a PR nobody has merged yet). Fixed · 7d,
@@ -550,6 +551,8 @@ def flight_cards(processed, pr_reviews, active_tasks=None, ci_seen=None, next_po
             "feature_classify_retry": ("triage", set(), "re-classifying" + (": " + attempts if attempts else "")),
             "feature_needs_info": ("triage", set(), "waiting on requester: %d question(s) posted" % len(info.get("questions") or [])),
             "feature_built": ("review", {"triage", "fix", "tests", "pr"}, "feature built — PR open, awaiting review"),
+            # In-flight like the others: a capacity wait, not a fix that landed.
+            "awaiting_local": ("fix", {"triage"}, "queued: waiting for local inference"),
         }.get(status)
         if not flight:
             continue
