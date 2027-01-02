@@ -1983,6 +1983,10 @@ def _can_attempt_local_issue(config):
 def scan_repo_issues(gh_current, config, processed):
     """Phase: Scan monitored repos for issues and attempt fixes concurrently."""
     global state
+    # Junk-artifact close for the on-sight sweep below. Lazy: fix_engine is
+    # loaded through main, so a module-level import here would be circular
+    # (same pattern as _notify_bug_fixed / _flush_pending_review_followups).
+    from fix_engine import _is_junk_review_followup, _close_junk_review_followup
     # Our bot account, the repos to scan and the fix concurrency limit.
     bot_user = gh_current.get_user().login
 
@@ -2064,6 +2068,18 @@ def scan_repo_issues(gh_current, config, processed):
 
                         # Skip finished or human-held work (awaiting_review may resume).
                         issue_id = f"{repo_name}:{issue.number}"
+                        # A junk review-followup artifact (GitHub #1084 family, #1113)
+                        # can never be fixed, and the bounded retry lane below waits on
+                        # it forever: an artifact the filer no longer files never
+                        # restamps a recurrence, so the junk check inside
+                        # process_single_issue never runs for it again. Close it on
+                        # sight — whatever its record says — with the same canonical
+                        # close the dispatch path uses; a refused close retries next
+                        # cycle. The check precedes the record gate on purpose.
+                        if _is_junk_review_followup(issue):
+                            junk_why = _close_junk_review_followup(repo_obj, issue, issue_id)[1]
+                            logger.info(f"{issue_id}: junk review-followup sweep — {junk_why}")
+                            continue
                         if issue_id in processed:
                             status = processed[issue_id].get("status")
                             if status in FAILED_RETRY_STATUSES:

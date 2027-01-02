@@ -121,3 +121,25 @@ def test_success_resets_failures_and_clears_the_retry_gate(submission):
     assert record["status"] == "published"
     assert "publication_failures" not in record
     assert "publication_retry_at" not in record
+
+
+def test_reject_clears_the_failure_counter(submission):
+    """Follow-up #1075 (source #1003): rejecting a quarantined patch must drop the
+    accumulated ``publication_failures`` counter, so a rejected record never carries
+    stale failure state into a later audit or retry."""
+    store, submission_id = submission
+    now = 1_000_000
+    for delay in (120, 240):
+        claim = store.claim_publication(now=now)
+        assert claim
+        assert store.finish_publication(submission_id, claim["publication_attempt"],
+                                        "quarantined", message="boom", now=now)
+        now += delay
+    record = store.admin_get(submission_id)
+    assert record["status"] == "quarantined"
+    assert record["publication_failures"] == 2
+
+    assert store.reject(submission_id, "admin") == "rejected"
+    record = store.admin_get(submission_id)
+    assert record["status"] == "rejected"
+    assert "publication_failures" not in record
