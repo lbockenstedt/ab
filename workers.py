@@ -1269,7 +1269,38 @@ NONRECURRING_FIX_FAILURES = frozenset({
     "pr_closed_unmerged",
 })
 # Transient infrastructure failures that should retry with backoff, never needs_human.
-TRANSIENT_INFRA_FAILURES = frozenset({"empty_response", "lm_pool_deferred", "provider_timeout", "rate_limited"})
+# git_infra covers UNSTAMPED git/disk failures (the generic process_single_issue
+# handler records them with no failure_kind); sandbox_unavailable and
+# clone_disk_full are stamped kinds that are equally infra, not code, failures.
+TRANSIENT_INFRA_FAILURES = frozenset({
+    "empty_response", "lm_pool_deferred", "provider_timeout", "rate_limited",
+    "git_infra", "sandbox_unavailable", "clone_disk_full",
+})
+# Git/disk infrastructure failures recorded WITHOUT a failure_kind (the generic
+# error handler in process_single_issue does not stamp one). Classified from the
+# stored error text so existing stuck records re-enter the retry lane without a
+# data migration: a clone/push that failed on a full disk (exit 128 / ENOSPC)
+# is transient — once space is reclaimed the same clone succeeds.
+_GIT_INFRA_RE = re.compile(
+    r"git (clone|push|checkout|reset|fetch)|No space left on device|errno 28|ENOSPC",
+    re.IGNORECASE)
+
+
+def _transient_infra_kind(rec):
+    """The transient-infra failure kind for a record, or None.
+
+    Recognizes both stamped kinds (TRANSIENT_INFRA_FAILURES) and UNSTAMPED
+    git/disk infra errors via the stored error/reason text. Without this, a
+    git clone/push failure recorded with no failure_kind and no recurrence
+    stamp is neither "recurred" nor "recoverable" and waits forever — the
+    stuck mode behind the bulk of the failed bucket."""
+    kind = rec.get("failure_kind")
+    if kind in TRANSIENT_INFRA_FAILURES:
+        return kind
+    text = str(rec.get("error") or rec.get("reason") or "")
+    if text and _GIT_INFRA_RE.search(text):
+        return "git_infra"
+    return None
 
 
 def failed_retry_decision(rec, config, now=None):
@@ -1294,11 +1325,14 @@ def failed_retry_decision(rec, config, now=None):
     except ValueError:
         recurred_at = None
     recurred = recurred_at is not None and recurred_at > failed_at
-    recoverable = rec.get("status") == "failed" and rec.get("failure_kind") in (NONRECURRING_FIX_FAILURES | TRANSIENT_INFRA_FAILURES)
+    infra_kind = _transient_infra_kind(rec)
+    recoverable = rec.get("status") == "failed" and (
+        rec.get("failure_kind") in (NONRECURRING_FIX_FAILURES | TRANSIENT_INFRA_FAILURES)
+        or infra_kind is not None)
     if not recurred and not recoverable:
         return "wait"
     # Transient infra failures: retry with backoff, never needs_human.
-    if rec.get("failure_kind") in TRANSIENT_INFRA_FAILURES:
+    if infra_kind is not None:
         if int(rec.get("auto_retries") or 0) >= cap:
             # Apply backoff: hours * 3600 or minimum 3600s
             backoff = max(int(hours * 3600), 3600) if hours > 0 else 3600
