@@ -3061,6 +3061,10 @@ async def settings_page(request: Request):
     config.setdefault("ops_alerts_auto_dismiss", True)
     config.setdefault("fix_frontier_last_attempt", True)
     config.setdefault("openrouter_free_first", True)
+    # FIFO dispatch: when the per-cycle cap truncates the queue, the longest-
+    # waiting issues go first (GitHub returns newest-first, so without this the
+    # oldest stuck records never get a slot). On by default.
+    config.setdefault("fix_fifo_oldest_first", True)
     config.setdefault("escalation_specific_titles", True)
     # Project skills (skills_loader.py) — repo-committed recipes (add-simulation,
     # dual-copy-guard, ...) AppBuilder follows for fix/build work. Feature
@@ -4110,6 +4114,9 @@ async def save_settings(request: Request):
     config_data["ops_alerts_auto_dismiss"] = data.get("ops_alerts_auto_dismiss") == "on"
     config_data["fix_frontier_last_attempt"] = data.get("fix_frontier_last_attempt") == "on"
     config_data["openrouter_free_first"] = data.get("openrouter_free_first") == "on"
+    # FIFO dispatch: longest-waiting issues go first when the per-cycle cap
+    # truncates the queue (default on; see scan_repo_issues).
+    config_data["fix_fifo_oldest_first"] = data.get("fix_fifo_oldest_first", "on") == "on"
     # Title hub-escalated log issues after the actual problem (log_scan, default on).
     config_data["escalation_specific_titles"] = data.get("escalation_specific_titles") == "on"
     # Hub health check (health_check.py): on/off plus every threshold. A blank or
