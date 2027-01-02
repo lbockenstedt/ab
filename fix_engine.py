@@ -2278,7 +2278,7 @@ def identify_files_to_fix(repo_path, issue_body, error_context=None, retarget=Fa
         if is_llm_cooldown_error(e):
             logger.warning(f"File identification deferred — LLM providers cooling down: {e}")
         else:
-            logger.error(f"Error identifying files: {e}")
+            logger.error(f"Error identifying files: {e}", exc_info=True)
         # A grep hit alone is still a usable answer even if the LLM leg failed.
         return _lead(cited, grep_hits)
 
