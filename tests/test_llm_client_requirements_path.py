@@ -138,6 +138,10 @@ def _load_ns():
         "main": type("M", (), {"state": {}})(),
         "LLMCreditExhausted": LLMCreditExhausted,
         "LmPoolDispatchUnknown": type("LmPoolDispatchUnknown", (Exception,), {}),
+        # Busy is deliberately NOT an LmPoolUnavailable: _try_candidate trips a
+        # short cooldown and lets the chain overflow to the next seat.
+        "LmPoolBusy": type("LmPoolBusy", (Exception,), {}),
+        "LM_POOL_BUSY_COOLDOWN_S": 300,
         "LlmHumanEscalationNeeded": LlmHumanEscalationNeeded,
         "_call_provider_timed": _call_provider_timed,
         "llm_perf": type("FakeLlmPerf", (), {

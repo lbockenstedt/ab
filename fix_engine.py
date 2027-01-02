@@ -1880,7 +1880,6 @@ def _extract_issue_identifiers(issue_body):
     error-message captures, then quoted/backticked code-ish tokens, then bare
     code-like identifiers. Returns an ordered, de-duplicated, capped list."""
     # Work on the body text, never None.
-    import re
     text = issue_body or ""
     # Drop HTML-comment markers (<!-- bug-report-id: bd1f… -->, <!-- report-type: … -->,
     # <!-- bf-module: … -->) so their hex ids/values aren't mistaken for code symbols.
@@ -1968,7 +1967,6 @@ def _extract_error_symbols(issue_body):
     variable: X"). These pin the fix site precisely, unlike incidental code tokens that
     happen to appear in the report."""
     # Remove hidden HTML comments so their ids are not mistaken for symbols.
-    import re
     text = re.sub(r"<!--.*?-->", " ", issue_body or "", flags=re.DOTALL)
     out = []
     # Collect symbols captured by the error-message patterns, skipping noise and duplicates.
@@ -2011,7 +2009,6 @@ def _extract_cited_paths(feedback, all_files, avoid=None):
     suffix stripped) and, for a UNIQUE basename, bare filenames in prose/backticks
     ("target `self_update.py`"). Returns an ordered, de-duplicated list of real
     repo-relative paths; [] when nothing matches or feedback is empty."""
-    import re
     # No feedback: nothing cited.
     if not feedback:
         return []
@@ -7043,7 +7040,7 @@ def parse_and_apply(content, repo_path, *, feedback_out=None, repo_full_name=Non
                                     len(data.get("edits") or []), threading.get_ident())
                             else:
                                 # This is a syntax heuristic, not evidence of a token limit.
-                                # Retained only for logging; does not influence last_reason.
+                                # Drives the diagnostic log string and last_reason below.
                                 truncated = _looks_truncated_json(content)
                                 logger.error("Error parsing or applying JSON fix: %s (%d chars, thread=%s)",
                                              "unclosed JSON" if truncated else "invalid JSON",
