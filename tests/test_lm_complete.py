@@ -17,15 +17,18 @@ def _load(client):
     """Exec lm_complete and its map from llm_client.py with a fake hub client."""
     src = Path(__file__).resolve().parents[1].joinpath("llm_client.py").read_text(encoding="utf-8")
     segs = [ast.get_source_segment(src, n) for n in ast.parse(src).body
-            if (isinstance(n, ast.FunctionDef) and n.name in ("lm_complete", "_lm_hub_request", "_lm_try", "_fit_lm_prompt"))
-            or (isinstance(n, ast.ClassDef) and n.name in ("LmPoolUnavailable", "LmPoolDeferred", "LmPoolDispatchUnknown"))
+            if (isinstance(n, ast.FunctionDef) and n.name in ("lm_complete", "_lm_hub_request", "_lm_try", "_fit_lm_prompt", "_lm_pool_queue_wait_s"))
+            or (isinstance(n, ast.ClassDef) and n.name in ("LmPoolUnavailable", "LmPoolDeferred", "LmPoolDispatchUnknown", "LmPoolBusy"))
             or (isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") in
-                ("LM_COMPLETE_TIMEOUT_S", "DEFAULT_LM_TASKS", "LM_PROMPT_MAX_BYTES"))]
+                ("LM_COMPLETE_TIMEOUT_S", "DEFAULT_LM_TASKS", "LM_PROMPT_MAX_BYTES",
+                 "LM_POOL_QUEUE_WAIT_DEFAULT_S", "_LM_QUEUE_POLL_S"))]
     workers = types.ModuleType("workers")
     workers._get_hub_agent_client = lambda: client
     ns = {"logger": types.SimpleNamespace(info=lambda *a, **k: None),
           "config_store": types.SimpleNamespace(ProcessedStoreError=type("ProcessedStoreError", (Exception,), {})),
           "threading": threading,
+          "contextvars": __import__("contextvars"),
+          "load_config": lambda: {},
           "time": types.SimpleNamespace(monotonic=_time.monotonic, sleep=lambda s: None)}
     exec("\n".join(segs), ns)
 

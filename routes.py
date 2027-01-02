@@ -2956,8 +2956,11 @@ def ensure_config_defaults(config):
     config.setdefault("pr_review_state_panel_waits", True)
     # How many times fix_one_pr may regenerate a fix, each retry told exactly why
     # the previous one failed (parse reason / panel critique / verification
-    # error). Capped at 5 in pr_review.fix_one_pr.
-    config.setdefault("pr_fix_max_attempts", 3)
+    # error). Capped at pr_review.MAX_FIX_ATTEMPTS_CAP in pr_review.fix_one_pr;
+    # the registered default is pr_review.DEFAULT_PR_FIX_MAX_ATTEMPTS (#1110),
+    # imported lazily for the same start-up reason as pr_remediate above.
+    from pr_review import DEFAULT_PR_FIX_MAX_ATTEMPTS
+    config.setdefault("pr_fix_max_attempts", DEFAULT_PR_FIX_MAX_ATTEMPTS)
     # Return the same dict.
     return config
 
@@ -3031,7 +3034,10 @@ async def settings_page(request: Request):
     # Attested local review (scripts/local_review.py) replaces AB's paid panels for dev PRs.
     config.setdefault("pr_review_trust_local_review", True)
     config.setdefault("pr_review_local_review_branches", ["dev"])
-    config.setdefault("pr_fix_max_attempts", 3)
+    # Default owned by pr_review (#1110); lazy import keeps pr_review off the
+    # start-up chain, same as ensure_config_defaults above.
+    from pr_review import DEFAULT_PR_FIX_MAX_ATTEMPTS
+    config.setdefault("pr_fix_max_attempts", DEFAULT_PR_FIX_MAX_ATTEMPTS)
     # Batch API off, prompt caching on.
     config.setdefault("batch_enabled", False)
     config.setdefault("prompt_caching_enabled", True)
