@@ -2686,6 +2686,10 @@
                                     <label for="openrouter_free_first" class="text-xs font-medium text-slate-700" title="Try OpenRouter :free models (Nemotron first) for eligible non-review tasks until exhausted or cooling down, then fall back to LabManager LLM workers. Review filters use the LM pool.">Prefer OpenRouter :free (Nemotron) before LM workers</label>
                                 </div>
                                 <div class="flex items-center gap-3">
+                                    <input type="checkbox" name="fix_fifo_oldest_first" id="fix_fifo_oldest_first" title="When the per-cycle cap truncates the issue queue, dispatch the longest-waiting issues first (FIFO). Off lets GitHub's newest-first order starve the oldest stuck records." {{ 'checked' if settings.get('fix_fifo_oldest_first', True) else '' }} class="w-4 h-4 text-primary-text focus:ring-brand">
+                                    <label for="fix_fifo_oldest_first" class="text-xs font-medium text-slate-700" title="Dispatch the longest-waiting issues first when the per-cycle cap truncates the queue. Prevents the oldest stuck records (hub-outage waits, failed retries) from being starved by newer issues.">FIFO: oldest issues first when capped</label>
+                                </div>
+                                <div class="flex items-center gap-3">
                                     <input type="checkbox" name="perf_reject_to_ops" id="perf_reject_to_ops" title="Hand a rejected health-check timing finding to ops after the run's final attempt" {{ 'checked' if settings.get('perf_reject_to_ops', True) else '' }} class="w-4 h-4 text-primary-text focus:ring-brand">
                                     <label for="perf_reject_to_ops" class="text-xs font-medium text-slate-700" title="A health-check timeout or slowness finding whose code fix a reviewer rejected goes to ops (ops-alert) instead of more fix attempts.">Hand rejected timeout findings to ops</label>
                                 </div>
