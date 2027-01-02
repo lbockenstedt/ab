@@ -20,9 +20,36 @@ def _clone_calls(filename, function):
             and isinstance(n.func, ast.Attribute) and n.func.attr == "clone_from"]
 
 
+def _fix_clone_calls_via_helper():
+    """The fix clone lives in _clone_fix_repo (disk guard + bounded retry,
+    #1196-class); process_single_issue calls it with base_branch. Follow the
+    call so the integration-branch guard still covers the real clone site."""
+    tree = ast.parse(Path(FIX_ENGINE).read_text())
+    helper = next(n for n in ast.walk(tree)
+                  if isinstance(n, ast.FunctionDef) and n.name == "_clone_fix_repo")
+    proc = next(n for n in ast.walk(tree)
+                if isinstance(n, ast.FunctionDef) and n.name == "process_single_issue")
+    calls = [n for n in ast.walk(helper) if isinstance(n, ast.Call)
+             and isinstance(n.func, ast.Attribute) and n.func.attr == "clone_from"]
+    assert calls, "the fix clone must live in _clone_fix_repo"
+    for call in calls:
+        branch = [k.value for k in call.keywords if k.arg == "branch"]
+        assert branch and getattr(branch[0], "id", None) == "branch", (
+            f"fix_engine.py:{call.lineno} clones the default branch (main)")
+    # process_single_issue must route through the helper with base_branch.
+    routed = [n for n in ast.walk(proc) if isinstance(n, ast.Call)
+              and isinstance(n.func, ast.Name) and n.func.id == "_clone_fix_repo"]
+    assert routed, "process_single_issue must clone via _clone_fix_repo"
+    for call in routed:
+        # Positional args: (url, path, branch, issue_id); branch is index 2.
+        assert len(call.args) >= 3 and isinstance(call.args[2], ast.Name) \
+            and call.args[2].id == "base_branch", (
+                "process_single_issue must pass base_branch to _clone_fix_repo")
+
+
 def test_fix_and_feature_builds_clone_the_integration_branch():
-    for filename, function in (("fix_engine.py", "process_single_issue"),
-                               ("feature_build.py", "_build_feature")):
+    _fix_clone_calls_via_helper()
+    for filename, function in (("feature_build.py", "_build_feature"),):
         calls = _clone_calls(filename, function)
         assert calls, (filename, function)
         for call in calls:

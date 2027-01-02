@@ -150,6 +150,100 @@ def _reset_failed_checkout(repo_git, issue_id, *, attempts=3, delay=1.0, sleep=t
         "Could not reset the failed fix checkout; no retry was run") from last
 
 
+class CloneDiskSpaceError(RuntimeError):
+    """The fix checkout cannot be cloned: the target filesystem is out of space.
+
+    Raised by _clone_fix_repo when the temporary directory's filesystem has
+    less free space than the _CLONE_MIN_FREE_MB floor, or when git itself
+    reports ENOSPC. Distinguished from a transient clone failure so the caller
+    can hold for a human/disk-reclaim instead of retrying against a full disk.
+    """
+
+
+# A clone of the integration branch lands in a fresh tempfile.TemporaryDirectory
+# on the same filesystem as /tmp (a size-limited tmpfs on LM-AB). #1196 filled
+# that tmpfs with a pip cache and killed whole fix chains with ENOSPC; the fix
+# clone itself is the other large writer. A clone that cannot start because the
+# disk is full must be told apart from a transient network/404 clone failure so
+# the run can be held for a disk reclaim rather than retried into a full disk.
+_CLONE_MIN_FREE_MB = 512
+_CLONE_ATTEMPTS = 3
+
+
+def _tmp_dir_free_mb(path):
+    """Free megabytes on the filesystem holding `path`, or None if unknown."""
+    try:
+        usage = shutil.disk_usage(path)
+    except OSError:
+        return None
+    return usage.free // (1024 * 1024)
+
+
+def _clone_fix_repo(url, path, branch, issue_id, *, attempts=_CLONE_ATTEMPTS,
+                   delay=1.0, sleep=time.sleep, min_free_mb=_CLONE_MIN_FREE_MB):
+    """Clone the integration branch into `path`, recovering from ENOSPC and
+    transient failures (#1196-class; the dominant fix-pipeline failure mode).
+
+    Stages, mirroring _reset_failed_checkout's bounded-recovery contract:
+
+    1. Disk-capacity guard: before cloning, check free space on the temporary
+       directory's filesystem. Below `min_free_mb`, raise CloneDiskSpaceError
+       immediately -- a clone started against a full tmpfs fails partway and
+       leaves a partial checkout, which is worse than not starting.
+    2. Clone with bounded retries and exponential backoff. A transient network
+       or auth blip usually clears on the next try; a failed attempt's partial
+       directory is removed first (git clone refuses a non-empty destination).
+    3. If git itself reports ENOSPC ("No space left on device"), stop retrying
+       and raise CloneDiskSpaceError -- the disk is full, another attempt just
+       repeats the failure.
+
+    Returns the cloned git.Repo. The caller strips the token from the remote
+    URL right after (see the clone site in process_single_issue).
+    """
+    parent = os.path.dirname(path) or "."
+    free_mb = _tmp_dir_free_mb(parent)
+    if free_mb is not None and free_mb < min_free_mb:
+        raise CloneDiskSpaceError(
+            f"only {free_mb} MB free on the fix checkout filesystem "
+            f"(need >= {min_free_mb} MB); refusing to clone into a full disk")
+    last = None
+    for attempt in range(1, attempts + 1):
+        try:
+            repo_git = git.Repo.clone_from(url, path, branch=branch)
+            if attempt > 1:
+                logger.info(f"Clone for {issue_id} recovered on attempt {attempt}/{attempts}")
+            return repo_git
+        except Exception as e:
+            # Any clone failure lands here: a transient network/auth blip is
+            # retried, ENOSPC is surfaced as CloneDiskSpaceError below.
+            last = e
+            message = str(e)
+            if "No space left on device" in message or "errno 28" in message.lower():
+                logger.error(
+                    f"Clone for {issue_id} hit ENOSPC on attempt {attempt}/{attempts} "
+                    f"({free_mb if free_mb is not None else '?'} MB free at start)")
+                raise CloneDiskSpaceError(
+                    f"git clone ran out of disk space for {issue_id}") from e
+            # A partial clone is left behind on failure; git clone refuses a
+            # non-empty destination, so clear it before the next attempt.
+            try:
+                if os.path.exists(path):
+                    shutil.rmtree(path, ignore_errors=True)
+            except OSError:
+                # Best-effort cleanup: a leftover partial clone only means the
+                # next attempt fails again and is surfaced, never a crash.
+                pass
+            logger.error(
+                f"Clone failed for {issue_id} "
+                f"(attempt {attempt}/{attempts}) ({type(e).__name__}): {message}")
+            if attempt == attempts:
+                break
+            sleep(delay * (2 ** (attempt - 1)))
+    raise RuntimeError(
+        f"Could not clone the repository for {issue_id} after {attempts} "
+        f"attempts; last error: {type(last).__name__}") from last
+
+
 # Hidden bug-report id in an issue body, and the commit hash in a fix comment.
 _BUG_REPORT_ID_RE = re.compile(r'<!--\s*bug-report-id:\s*([0-9a-fA-F]+)\s*-->')
 _FIX_COMMIT_RE = re.compile(r'Commit:\s*`?([0-9a-f]{7,40})`?')
@@ -7918,7 +8012,10 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
             # Clone the integration branch: the default branch is main, and a fix
             # made on main carries main's VERSION and history into dev.
             base_branch, base_why = integration_branch(config, repo_obj)
-            repo_git = git.Repo.clone_from(url, path, branch=base_branch)
+            # Disk-capacity guard + bounded retry + ENOSPC-aware error surface
+            # (#1196-class): a full or flaky clone used to end the run with a
+            # bare GitCommandError and no recovery.
+            repo_git = _clone_fix_repo(url, path, base_branch, issue_id)
             # Strip the token back out of .git/config right after cloning. The AI
             # fix, review, and test/verify steps below run untrusted repository code
             # inside run_sandboxed_command()'s Docker container, which mounts this
@@ -9155,6 +9252,35 @@ def process_single_issue(repo_name, issue_num, llm_preference=None, preserve_clo
             update_task_state(task_id=issue_id, action="end")
         except Exception as cleanup_err:
             logger.error(f"Failed to clean up task state for {issue_id}: {cleanup_err}")
+        return False, message
+    except CloneDiskSpaceError as e:
+        # The fix checkout filesystem is out of space (#1196-class). Retry
+        # cannot help — another clone just fills the disk again — so surface
+        # it as a distinct, retry-blocked failure with the disk reclaimed as
+        # the remedy, instead of a generic clone error that invites a retry.
+        message = (f"Clone blocked: fix-checkout disk full ({e}). "
+                   "Reclaim space on the LM-AB /tmp filesystem (see #1196), "
+                   "then Retry this issue.")
+        logger.error(f"{issue_id}: {message}")
+        try:
+            update_task_state(task_id=issue_id, action="end")
+        except Exception as cleanup_err:
+            logger.error(f"Failed to clean up task state for {issue_id}: {cleanup_err}")
+        try:
+            error = str(e)[:500]
+            stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+            def record_clone_disk_full(current):
+                """Patch current fields, not the snapshot held by the failed attempt."""
+                current[issue_id] = {
+                    **current.get(issue_id, {}), "status": "failed",
+                    "error": error, "failure_kind": "clone_disk_full",
+                    "timestamp": stamp,
+                }
+
+            update_processed(record_clone_disk_full)
+        except Exception as rec_err:  # noqa: BLE001
+            logger.error(f"Failed to record clone-disk-full status for {issue_id}: {rec_err}")
         return False, message
     except Exception as e:
         # Flatten embedded newlines into the single ERROR line — the self-log
