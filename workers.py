@@ -1980,6 +1980,24 @@ def _can_attempt_local_issue(config):
     return any(mapping.get(key) for key in ("triage", "identify_files", "fix"))
 
 
+def _fifo_apply(config, critical_to_fix, bug_to_fix, to_fix):
+    """Order each fix tier oldest-first (FIFO) when the knob is on (default).
+
+    GitHub returns issues newest-first, so without this the per-cycle cap
+    (MAX_ISSUES_PER_CYCLE) always picks the NEWEST issues and the oldest stuck
+    records — an awaiting_local wait from a hub outage, a bounded failed retry —
+    never get a slot; 151 records sat for 13+ days while newer issues cycled
+    ahead of them. Sorting each tier by issue number (a stable proxy for
+    creation time) makes the longest-waiting work dispatch first. Critical stays
+    outside the cap; bugs still take cap slots ahead of normal. The lists are
+    sorted in place; a no-op when the knob is off.
+    """
+    if not config.get("fix_fifo_oldest_first", True):
+        return
+    for tier in (critical_to_fix, bug_to_fix, to_fix):
+        tier.sort(key=lambda t: t[1])
+
+
 def scan_repo_issues(gh_current, config, processed):
     """Phase: Scan monitored repos for issues and attempt fixes concurrently."""
     global state
@@ -2088,6 +2106,12 @@ def scan_repo_issues(gh_current, config, processed):
                                 retrying.add(issue_id)
                             elif status in ["fixed", "awaiting_prod_verification", "awaiting_human"]:
                                 continue
+                            elif status == "processing":
+                                # Already claimed by a live worker this cycle (or an
+                                # interrupted run awaiting reconciliation); re-collecting
+                                # it only burns a claim slot. The _processing_unfinished
+                                # reconciliation in process_single_issue owns it.
+                                continue
                             elif status == "pr_opened" and processed[issue_id].get("commit"):
                                 continue
                             else:
@@ -2145,6 +2169,13 @@ def scan_repo_issues(gh_current, config, processed):
                         f"Bug-label override: processing {len(bug_to_fix)} bug(s) in {repo_name} "
                         f"regardless of schedule (bugs bypass the scheduler)."
                     )
+                # FIFO within each tier: GitHub returns issues newest-first, so
+                # without this the per-cycle cap always picks the NEWEST issues and
+                # the oldest stuck records (awaiting_local from a hub outage, a
+                # failed retry) never get a slot — 151 records sat for 13+ days
+                # while newer issues cycled ahead of them.
+                _fifo_apply(config, critical_to_fix, bug_to_fix, to_fix)
+
                 # Critical first, then bugs, then normal issues.
                 all_to_fix = critical_to_fix + bug_to_fix + to_fix
 
