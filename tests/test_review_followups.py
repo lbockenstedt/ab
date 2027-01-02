@@ -23,6 +23,9 @@ Run: pytest tests/test_review_followups.py -q
 import main  # noqa: F401  (import order: main before fix_engine)
 import fix_engine
 import github_ops
+import workers
+from types import SimpleNamespace as N
+from unittest.mock import Mock
 
 
 # ---------------------------------------------------------------------------
@@ -260,3 +263,93 @@ def test_filed_substantive_followup_is_not_junk():
     issue = _FiledIssue(_filed_followup_body(
         "The ranks dict should be serialized alongside the events data."))
     assert fix_engine._is_junk_review_followup(issue) is False
+
+
+# ---------------------------------------------------------------------------
+# The scan-cycle on-sight sweep — an already-triaged junk artifact must be
+# closed whatever its record says (#1113).
+#
+# A junk follow-up can never be fixed: no reporter can ever supply the
+# "missing details" the non-actionable triage asks for, so its record stays
+# "non-actionable" and the bounded retry lane waits on it forever (no
+# recurrence restamp, no failure_kind). The junk check inside
+# process_single_issue only runs on dispatch — which the scan never performs
+# for such a record — so the artifact stays open (#1113, seven siblings).
+# The sweep closes it on sight, before the record gate, with the same
+# canonical close the dispatch path uses.
+# ---------------------------------------------------------------------------
+def _junk_scan(monkeypatch, record, body, number=1113):
+    """Run the real scan_repo_issues over one issue with the given record.
+
+    Returns (store, closed, commented, dispatched) after one full scan cycle.
+    Only GitHub, storage and the model dispatch are fakes — the junk detector
+    and close run for real, writing through fix_engine's own globals.
+    """
+    closed, commented, dispatched = [], [], []
+    issue = N(state="open", pull_request=None, number=number, body=body,
+              labels=[N(name="automated-fix"), N(name="review-followup")],
+              edit=lambda **kw: closed.append(kw),
+              create_comment=lambda text: commented.append(text))
+    repo = N(owner=N(login="bot"), get_issues=lambda **kwargs: [issue])
+    gh = N(get_user=lambda: N(login="bot"), get_repo=lambda name: repo)
+    store = {f"o/r:{number}": dict(record)}
+    monkeypatch.setattr(workers, "load_processed", lambda: dict(store))
+    monkeypatch.setattr(workers, "update_processed", lambda mutator: mutator(store))
+    monkeypatch.setattr(workers, "requeue_stale_holds", lambda *args: [])
+    monkeypatch.setattr(workers, "sync_github_issue_state", lambda *a, **k: None)
+    monkeypatch.setattr(workers, "close_shipped_features", lambda *a, **k: None)
+    monkeypatch.setattr(workers, "close_merged_ai_fixes", lambda *a, **k: None)
+    monkeypatch.setattr(workers, "reap_stale_issues", lambda *a, **k: None)
+    monkeypatch.setattr(workers, "update_task_state", Mock())
+    monkeypatch.setattr(workers, "_schedule_check",
+                        lambda config: {"allowed": True, "reason": "allowed"})
+    monkeypatch.setattr(workers, "_any_provider_available", lambda config: (True, 0))
+    monkeypatch.setattr(workers.main, "get_monitored_repos", lambda config: ["o/r"],
+                        raising=False)
+    monkeypatch.setattr(workers.main, "reclassify_ops_alerts", lambda *a, **k: None,
+                        raising=False)
+    monkeypatch.setattr(workers.main, "process_single_issue",
+                        lambda *a, **k: dispatched.append(a), raising=False)
+    # The real junk close writes through fix_engine's own globals.
+    monkeypatch.setattr(fix_engine, "update_processed", lambda mutator: mutator(store))
+    monkeypatch.setattr(fix_engine, "update_task_state", Mock())
+    monkeypatch.setattr(fix_engine, "_apply_closed_label", lambda *a, **k: None)
+    config = {"monitored_labels": ["ANY"], "ghost_close_enabled": False,
+              "MAX_CONCURRENT_FIXES": 1}
+    workers.scan_repo_issues(gh, config, store)
+    return store, closed, commented, dispatched
+
+
+def test_junk_with_non_actionable_record_is_closed_on_sight(monkeypatch):
+    """The #1113 regression: a junk artifact already triaged non-actionable
+    must be closed by the scan itself — the retry lane would wait on its
+    record forever, and the junk check inside process_single_issue never runs
+    for an issue the scan does not dispatch. The record gate must not protect
+    it, and it must not be re-dispatched for a model fix."""
+    store, closed, commented, dispatched = _junk_scan(
+        monkeypatch,
+        {"status": "non-actionable", "timestamp": "2026-12-27T09:20:33"},
+        _filed_followup_body("**"))
+    assert closed == [{"state": "closed"}]
+    assert len(commented) == 1
+    assert "Closing as an artifact" in commented[0]
+    rec = store["o/r:1113"]
+    assert rec["status"] == "closed"
+    assert rec["status_before_close"] == "non-actionable"
+    assert "Junk review-followup" in rec["reason"]
+    assert dispatched == []
+
+
+def test_substantive_followup_with_non_actionable_record_is_not_swept(monkeypatch):
+    """Counter-test: the sweep must not over-close. A substantive follow-up
+    with the same stuck record stays in the bounded retry lane — untouched,
+    undispatched and still waiting (no recurrence, nothing to recover)."""
+    store, closed, commented, dispatched = _junk_scan(
+        monkeypatch,
+        {"status": "non-actionable", "timestamp": "2026-12-27T09:20:33"},
+        _filed_followup_body(
+            "The ranks dict should be serialized alongside the events data."))
+    assert closed == []
+    assert commented == []
+    assert dispatched == []
+    assert store["o/r:1113"]["status"] == "non-actionable"

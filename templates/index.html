@@ -214,12 +214,18 @@
             background: var(--hpe-navy); border-top: 3px solid var(--hpe-green); color: #fff; font-size: .75rem; }
         .ab-footer .act-menu { margin-left: auto; }
         @media (max-width: 767px) {
+            html, body { overflow-x: hidden; }
+            main { padding: 1rem !important; overflow-x: hidden !important; }
+            .ab-wrap { max-width: 100%; overflow-x: hidden; }
+            .ab-wrap .flex.items-center.justify-between { flex-wrap: wrap; gap: 0.5rem; }
+            .ab-wrap input { min-width: 0 !important; max-width: 100%; }
             .ab-header-controls { width: 100%; margin-left: 0; justify-content: flex-start; }
             .ab-shell { flex-direction: column; }
             .ab-sidebar { width: 100%; padding: .5rem; overflow-x: auto; overflow-y: hidden;
                 border-right: 0; border-bottom: 1px solid var(--hpe-border); }
             .ab-nav { flex-direction: row; flex-wrap: wrap; }
-            .ab-footer { padding: .5rem .75rem; }
+            .ab-footer { padding: .5rem .75rem; gap: .375rem .5rem; }
+            .chat-fab { right: 12px; bottom: 12px; width: 42px; height: 42px; }
             #hub-status-tooltip { left: 0; right: auto; }
             #hdr-providers-group > div { left: auto; right: 0; top: auto; bottom: 100%; margin: 0 0 .5rem; max-height: 40vh; overflow-y: auto; }
             /* The Settings submenu wraps to its own row and scrolls sideways. */

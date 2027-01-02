@@ -18,6 +18,7 @@ call time, by which point main has re-exported app_state's `state`).
 """
 import collections
 import contextlib
+import contextvars
 import dataclasses
 import json
 import os
@@ -3396,6 +3397,13 @@ def _try_candidate(candidate, messages, tools, effective_stream, task_id, config
             raise
         except Exception as e:
             err_str = str(e)
+            # LM pool busy: overflow to the next candidate now and keep the
+            # picker off the saturated pool briefly, so the following call does
+            # not re-queue behind the same busy slots (chain keeps walking).
+            if isinstance(e, LmPoolBusy):
+                _cb_trip(_MODEL_RATE_CB, mk, f"LM pool busy: {err_str[:120]}",
+                         LM_POOL_BUSY_COOLDOWN_S, "rate_limit", provider)
+                return None, e
             # claude_cli session limit: pause this model.
             if err_str.startswith("claude_cli_rate_limit:"):
                 reason = err_str[len("claude_cli_rate_limit:"):]
@@ -3728,12 +3736,17 @@ def _lm_hub_request(task, prompt=None, response_format=None, request_scope=None,
         supports_progress = False
 
     last_logged = [None]
+    # Latest hub-reported queue state for this request; the dispatch wait below
+    # watches it to abandon a job that is still queued past the queue budget.
+    queue_watch = {"state": None, "since": None}
 
     def _handle_progress(info):
         """Log queue/running transitions and surface them on Mission Control's active task card."""
         if not isinstance(info, dict):
             return
         state = info.get("state") or info.get("queue_state")
+        if state in ("queued", "running"):
+            queue_watch["state"] = state
         if callable(on_progress):
             on_progress(info)
         if state == "queued":
@@ -3755,21 +3768,60 @@ def _lm_hub_request(task, prompt=None, response_format=None, request_scope=None,
                 pass
 
     max_total = LM_COMPLETE_TIMEOUT_S + 3600
-    if request_scope:
-        import local_requests
-        # Always hand over the callback: complete() puts it on the wire only when the client supports
-        # it, but a status reply can still deliver cached proof through it.
-        reply = local_requests.complete(client, payload, request_scope, LM_COMPLETE_TIMEOUT_S,
-                                        on_progress=_handle_progress, max_total_timeout=max_total)
-    elif supports_progress:
-        wire_payload = {**payload, "notify_progress": True}
-        reply = client.request_sync(
-            "LLM_COMPLETE", wire_payload, timeout=LM_COMPLETE_TIMEOUT_S, report_failure=True,
-            on_progress=_handle_progress, max_total_timeout=max_total,
-        )
-    else:
-        reply = client.request_sync("LLM_COMPLETE", payload,
-                                    timeout=LM_COMPLETE_TIMEOUT_S, report_failure=True)
+
+    def _dispatch():
+        """One blocking hub wait. Runs on a daemon thread so the queue budget
+        below can abandon a job that is still queued instead of idling here for
+        the hub's full bounded queue wait."""
+        if request_scope:
+            import local_requests
+            # Always hand over the callback: complete() puts it on the wire only when the client supports
+            # it, but a status reply can still deliver cached proof through it.
+            return local_requests.complete(client, payload, request_scope, LM_COMPLETE_TIMEOUT_S,
+                                           on_progress=_handle_progress, max_total_timeout=max_total)
+        if supports_progress:
+            wire_payload = {**payload, "notify_progress": True}
+            return client.request_sync(
+                "LLM_COMPLETE", wire_payload, timeout=LM_COMPLETE_TIMEOUT_S, report_failure=True,
+                on_progress=_handle_progress, max_total_timeout=max_total,
+            )
+        return client.request_sync("LLM_COMPLETE", payload,
+                                   timeout=LM_COMPLETE_TIMEOUT_S, report_failure=True)
+
+    box = {}
+    done = threading.Event()
+
+    def _run():
+        try:
+            box["reply"] = _dispatch()
+        except BaseException as exc:  # noqa: BLE001 — re-raised on the calling thread
+            box["error"] = exc
+        finally:
+            done.set()
+
+    # Carry the caller's context (worker_activity's _POOL_TOKEN) into the wait
+    # thread so journal writes made there still bind to this call's observer.
+    _ctx = contextvars.copy_context()
+    threading.Thread(target=lambda: _ctx.run(_run), name="lm-hub-dispatch",
+                     daemon=True).start()
+    budget_s = _lm_pool_queue_wait_s()
+    # Hard safety cap: the wire wait ends on its own well before this; the loop
+    # must never spin forever if a client misbehaves.
+    deadline = time.monotonic() + max_total + 60
+    while not done.wait(timeout=_LM_QUEUE_POLL_S):
+        if queue_watch["state"] == "queued":
+            if queue_watch["since"] is None:
+                queue_watch["since"] = time.monotonic()
+            waited = time.monotonic() - queue_watch["since"]
+            if waited >= budget_s:
+                raise LmPoolBusy(
+                    "LM pool %s busy: job queued %.0fs (budget %.0fs); overflowing to free cloud"
+                    % (task, waited, budget_s))
+        if time.monotonic() > deadline:
+            break
+    if "error" in box:
+        raise box["error"]
+    reply = box.get("reply")
     if isinstance(reply, dict) and (reply.get("status") == "SUCCESS"
                                     or reply.get("code") in ("truncated_response", "invalid_response", "invalid_python")):
         metrics = reply.get("metrics")
@@ -3874,12 +3926,19 @@ def _request_lm_pool(model, messages, *, task_id=None, tools=None):
             prompt = "\n\n".join(str(m.get("content") or "") for m in (messages or []) if isinstance(m, dict))
             opts = {"task_id": task_id} if task_id else {}
             reply = _lm_hub_request(model, prompt, **opts)
+    except LmPoolBusy:
+        # Already a typed busy signal (queue budget expired): let it overflow.
+        raise
     except Exception as e:
         raise LmPoolDispatchUnknown("LM pool %s dispatch outcome unknown" % model) from e
     if not isinstance(reply, dict) or reply.get("status") != "SUCCESS":
         code = reply.get("code") or reply.get("error") if isinstance(reply, dict) else "no hub connection"
         if code == "dispatch_outcome_unknown" or reply is None:
             raise LmPoolDispatchUnknown("LM pool %s dispatch outcome unknown" % model)
+        if _lm_busy_signal(code):
+            # Admission refused / throttled: the picker overflows to free cloud
+            # rather than retrying behind the same busy slots.
+            raise LmPoolBusy("LM pool %s busy: %s" % (model, code))
         raise Exception(f"LM pool {model} unavailable: {code}")
     msg = reply.get("message")
     if isinstance(msg, dict):
@@ -3913,6 +3972,57 @@ class LmPoolDeferred(LmPoolUnavailable):
     """No eligible local capacity was available; the caller can queue this work."""
 
 
+class LmPoolBusy(Exception):
+    """The LM pool's worker slots are busy: the hub admitted the job to its queue
+    (or answered a busy code / 429 / 503) and AB should NOT keep waiting there.
+
+    Deliberately NOT a subclass of LmPoolUnavailable — the pool-only guards
+    (feature_build, fix_engine) must not swallow it. The picker chain treats it
+    as an ordinary per-candidate failure and overflows to the next seat
+    (NVIDIA NIM / OpenRouter :free) instead of idling behind the hub queue."""
+
+
+# Hub reply codes (and error-text markers) that mean "slots busy — overflow,
+# don't queue". A job the hub already dispatched stays in the unknown-outcome
+# lane (LmPoolDispatchUnknown); these are admission refusals / throttles.
+_LM_BUSY_CODES = frozenset(("no_capacity", "pool_busy", "llm_pool_busy", "queue_full",
+                            "workers_busy", "request_running"))
+_LM_BUSY_MARKERS = ("429", "503")
+
+
+def _lm_busy_signal(code):
+    """True when a hub reply code / error text means the pool is busy."""
+    s = str(code or "").lower()
+    if s in _LM_BUSY_CODES:
+        return True
+    return any(marker in s for marker in _LM_BUSY_MARKERS)
+
+
+# How long a job may sit in the hub queue before AB abandons the wait and
+# overflows to free cloud (config: LM_POOL_QUEUE_WAIT_S; 0 overflows on the
+# first queued heartbeat). The wire wait itself is unchanged — the abandoned
+# daemon wait may still complete on the hub; a completion has no AB state to
+# corrupt, so dropping it only costs the queued inference.
+LM_POOL_QUEUE_WAIT_DEFAULT_S = 300
+_LM_QUEUE_POLL_S = 0.5
+# Keep the picker off a saturated pool this long after a busy overflow, so the
+# next call does not re-queue behind the same busy slots (breaker-scoped).
+LM_POOL_BUSY_COOLDOWN_S = 300
+
+
+def _lm_pool_queue_wait_s():
+    """The configured queue budget in seconds (never negative)."""
+    try:
+        cfg = load_config() or {}
+    except Exception:  # noqa: BLE001 — a config read failure must not strand the pool
+        cfg = {}
+    try:
+        value = float(cfg.get("LM_POOL_QUEUE_WAIT_S", LM_POOL_QUEUE_WAIT_DEFAULT_S))
+    except (TypeError, ValueError):
+        value = LM_POOL_QUEUE_WAIT_DEFAULT_S
+    return max(0.0, value)
+
+
 def _lm_try(target, prompt, response_format=None, request_scope=None, *, task_id=None):
     """One hub attempt: (text, code); text is None on any miss."""
     try:
@@ -3924,6 +4034,10 @@ def _lm_try(target, prompt, response_format=None, request_scope=None, *, task_id
         if task_id:
             options["task_id"] = task_id
         reply = _lm_hub_request(target, prompt, **options)
+    except LmPoolBusy:
+        # Busy is a known, side-effect-free miss: report it as such so the
+        # caller overflows to free cloud instead of treating it as unknown.
+        return None, "pool_busy"
     except config_store.ProcessedStoreError:
         raise
     except Exception as e:  # noqa: BLE001
@@ -3996,6 +4110,13 @@ def lm_complete(lm_task, prompt, system_prompt, config, defer_local=False,
         return text
     if code == "dispatch_outcome_unknown":
         raise LmPoolDispatchUnknown("LM pool %s dispatch outcome unknown" % target)
+    if code == "pool_busy":
+        # Slots busy / queue budget expired: overflow to free cloud (None lets
+        # call_llm fall through to the picker) instead of queue-waiting. A
+        # defer_local caller (the repo-tool loop) gets the busy signal typed.
+        if defer_local:
+            raise LmPoolBusy("LM pool %s busy; queue work overflowed to free cloud" % target)
+        return None
     if defer_local and code in (
             "no_capacity", "no_hub", "request_running", "request_status_unavailable"):
         raise LmPoolDeferred("Waiting for eligible local capacity for %s (%s)" % (target, code))

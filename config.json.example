@@ -38,8 +38,8 @@
     "qa"
   ],
   "auto_branch_prefixes": [
-    "ai-fix-issue-",
-    "ai-feature-issue-",
+    "bug/",
+    "ai-feature/",
     "ab-submission/"
   ]
 }

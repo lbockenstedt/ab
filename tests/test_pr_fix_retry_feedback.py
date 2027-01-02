@@ -308,7 +308,9 @@ class Harness:
         }
         exec(_extract_assigns("pr_review.py",
                               {"_DESC_NOUN_RE", "_DESC_COMPLAINT_RE",
-                               "_DESC_OBJECTION_WINDOW", "_LOCAL_OUTCOME_STATUSES"}), ns)
+                               "_DESC_OBJECTION_WINDOW", "_LOCAL_OUTCOME_STATUSES",
+                               "MIN_FIX_ATTEMPTS", "MAX_FIX_ATTEMPTS_CAP",
+                               "DEFAULT_PR_FIX_MAX_ATTEMPTS"}), ns)
         exec(_extract("pr_review.py",
                       {"fix_one_pr", "_panel_objects_to_description", "_FixMarker",
                        "_pool_status"}), ns)
@@ -502,6 +504,110 @@ def test_attempt_count_is_bounded(configured, expected):
     h = Harness(parse_results=[True], reviews=[_reject()], max_attempts=configured)
     h.run()
     assert len(h.error_contexts) == expected
+
+
+# The attempt clamp's bounds must stay a single named source of truth so the
+# magic 1/5 cannot be re-inlined in a second site (#1077, #1112).
+def _constant_value(name):
+    """Read a module-level constant from pr_review.py without importing it.
+
+    pr_review.py cannot be imported standalone (see the module docstring), so
+    execute the single assignment in isolation -- the same technique the
+    _extract_assigns harness uses to hand fix_one_pr its closed-over constants."""
+    src = Path("pr_review.py").read_text(encoding="utf-8")
+    ns = {}
+    for node in ast.parse(src).body:
+        if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", None) == name:
+            exec(ast.get_source_segment(src, node), ns)
+    return ns.get(name)
+
+
+def _fix_one_pr_source():
+    src = Path("pr_review.py").read_text(encoding="utf-8")
+    for node in ast.parse(src).body:
+        if isinstance(node, ast.FunctionDef) and node.name == "fix_one_pr":
+            return ast.get_source_segment(src, node)
+    raise AssertionError("fix_one_pr not found in pr_review.py")
+
+
+def test_fix_attempt_bounds_are_named_constants():
+    """The clamp's bounds are module-level named constants, not inline magic."""
+    assert _constant_value("MIN_FIX_ATTEMPTS") == 1
+    assert _constant_value("MAX_FIX_ATTEMPTS_CAP") == 5
+
+
+def test_fix_attempt_default_is_a_named_constant():
+    """The unset-knob default is pr_review.DEFAULT_PR_FIX_MAX_ATTEMPTS (#1110):
+    the review follow-up to #1077 asked that every site re-inlining the literal
+    3 reference the constant instead."""
+    assert _constant_value("DEFAULT_PR_FIX_MAX_ATTEMPTS") == 3
+
+
+def test_fix_one_pr_clamp_uses_the_constants_not_literals():
+    """The clamp must reference the named bounds; the bare magic literal is gone."""
+    src = _fix_one_pr_source()
+    assert "MAX_FIX_ATTEMPTS_CAP" in src
+    assert "MIN_FIX_ATTEMPTS" in src
+    assert "min(max_attempts, 5)" not in src
+    # The config-read default and its parse-failure fallback both come from the
+    # named constant, not a second inline 3 (#1110).
+    assert "DEFAULT_PR_FIX_MAX_ATTEMPTS" in src
+    assert 'config.get(\n                    "pr_fix_max_attempts", 3)' not in src
+    assert '"pr_fix_max_attempts", 3' not in src
+
+
+def test_routes_registers_the_default_by_name_not_literal():
+    """routes.py's two parallel default blocks (ensure_config_defaults and
+    settings_page) must setdefault pr_fix_max_attempts from the pr_review
+    constant, never re-inline the literal 3 (#1110)."""
+    src = Path("routes.py").read_text(encoding="utf-8")
+    assert '"pr_fix_max_attempts", 3' not in src
+    for fname in ("ensure_config_defaults", "settings_page"):
+        block = _function_source(src, fname)
+        assert "from pr_review import DEFAULT_PR_FIX_MAX_ATTEMPTS" in block, fname
+        assert 'config.setdefault("pr_fix_max_attempts", DEFAULT_PR_FIX_MAX_ATTEMPTS)' in block, fname
+
+
+def test_no_attempt_clamp_literal_reinlined_filewide():
+    """#1107 class guard: a FILE-WIDE grep of pr_review.py must find no site
+    re-inlining the attempt ceiling, floor, or default as a bare literal. The
+    existing guards are fix_one_pr-scoped, so a re-inline in any other function
+    (a future helper that clamps attempts) would slip past them -- this one runs
+    over the whole module so the named constants stay the single source of truth
+    everywhere, not just in the function the original diff touched."""
+    import re
+    src = Path("pr_review.py").read_text(encoding="utf-8")
+    # Re-inlined ceiling: min(max_attempts, <digit>)
+    assert not re.search(r"min\(\s*max_attempts\s*,\s*\d", src), \
+        "pr_review.py re-inlines the attempt ceiling as a literal"
+    # Re-inlined floor+ceiling: max(<digit>, min(max_attempts ...)
+    assert not re.search(r"max\(\s*\d+\s*,\s*min\(\s*max_attempts", src), \
+        "pr_review.py re-inlines the attempt floor as a literal"
+    # Re-inlined default in a config read: "pr_fix_max_attempts", <digit>
+    assert not re.search(r'"pr_fix_max_attempts"\s*,\s*\d', src), \
+        "pr_review.py re-inlines the attempt default as a literal"
+
+
+def _function_source(src, name):
+    """Source segment of a top-level function in `src`."""
+    for node in ast.parse(src).body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
+            return ast.get_source_segment(src, node)
+    raise AssertionError("%s not found" % name)
+
+
+def test_configured_attempt_clamp_tracks_the_named_constants():
+    """A hostile/misconfigured pr_fix_max_attempts is clamped to the named
+    bounds, so the constant -- not a second literal -- owns the ceiling and
+    the floor."""
+    high = _constant_value("MAX_FIX_ATTEMPTS_CAP")
+    low = _constant_value("MIN_FIX_ATTEMPTS")
+    h = Harness(parse_results=[True], reviews=[_reject()], max_attempts=999)
+    h.run()
+    assert len(h.error_contexts) == high
+    h2 = Harness(parse_results=[True], reviews=[_reject()], max_attempts=0)
+    h2.run()
+    assert len(h2.error_contexts) == low
 
 
 def test_panel_outage_does_not_burn_retries():
